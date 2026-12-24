@@ -13,14 +13,14 @@ import struct
 import pytest
 
 from pynmap.constants import PortState, Reason, ScanType, TcpFlags
-from pynmap.engine import Launch, ScanOptions, is_root
+from pynmap.engine import Launch, ScanOptions, raw_scan_available
 from pynmap.scan_syn import SynScanner, syn_scan
 from pynmap.targets import Target
 from pynmap.tcpip import build_ip_header, icmp_error_reason, parse_ip_header, parse_tcp_header
 from pynmap.timing import TIMING_TEMPLATES
 
 requires_raw = pytest.mark.skipif(
-    not is_root(), reason="SYN scan wymaga CAP_NET_RAW (uruchom jako root)"
+    not raw_scan_available(), reason="wymaga Linuksa z CAP_NET_RAW (uruchom jako root)"
 )
 
 CEL, MY, ROUTER = "192.0.2.1", "192.0.2.254", "198.51.100.1"

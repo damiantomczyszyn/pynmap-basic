@@ -1,14 +1,14 @@
 """
 Testy zachowania zależnego od systemu.
 
-Wszystkie udają platformę przez sys.platform, więc przechodzą na każdym
-systemie — inaczej ścieżka windowsowa nie miałaby pokrycia w CI, które
-chodzi wyłącznie na Linuksie. Dokładnie tam urwał się komunikat radzący
-użytkownikowi Windowsa `sudo setcap`.
+CI chodzi na Linuksie, Windowsie i macOS. Tam, gdzie liczy się tylko decyzja
+programu, test udaje platformę przez sys.platform, żeby przechodził wszędzie.
+Zachowanie prawdziwych stosów TCP mierzy ci/platform_probe.py.
 """
 
 import errno
 import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -16,6 +16,11 @@ from pathlib import Path
 import pytest
 
 from pynmap.constants import WINDOWS_MAX_SOCKETS, PortState, Reason
+from pynmap.engine import ScanOptions, raw_scan_available
+from pynmap.scan_connect import connect_scan
+from pynmap.scan_syn import RawSocketError, raw_socket_hint, syn_scan
+from pynmap.targets import Target
+from pynmap.winsock import disable_syn_retransmissions
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -42,58 +47,72 @@ def as_platform(monkeypatch):
 
 
 def test_linux_hint_mentions_setcap(as_platform):
-    from pynmap.scan_syn import _raw_socket_hint
-
     as_platform("linux")
-    hint = _raw_socket_hint()
+    hint = raw_socket_hint()
     assert "setcap" in hint
     assert "-sT" in hint
 
 
-def test_windows_hint_does_not_tell_user_to_run_setcap(as_platform):
+@pytest.mark.parametrize("platform, tool", [("win32", "Npcap"), ("darwin", "/dev/bpf"),
+                                            ("freebsd14", "/dev/bpf")])
+def test_no_privilege_helps_outside_linux(as_platform, platform, tool):
     """
-    To jest regresja na realne zgloszenie: na Windowsie `-sS` radzilo
-    `sudo setcap cap_net_raw+ep $(readlink -f $(which python3))`, czyli
-    polecenie, ktorego na tym systemie nie da sie wykonac — i sugerujace,
-    ze po jego wykonaniu -sS zadziala. Nie zadziala.
+    Zmierzone w CI: macOS nie przekazuje surowym socketom żadnego segmentu
+    TCP, także rootowi, więc `sudo pynmap -sS` pokazywał wszystkie porty jako
+    filtered. Windows blokuje samą wysyłkę. Rada "uruchom jako root" jest na
+    obu bezużyteczna, a skan musi odmówić, zanim cokolwiek wyśle.
     """
-    from pynmap.scan_syn import _raw_socket_hint
-
-    as_platform("win32")
-    hint = _raw_socket_hint()
+    as_platform(platform)
+    hint = raw_socket_hint()
     assert "setcap" not in hint
     assert "sudo" not in hint
-    assert "Npcap" in hint
+    assert tool in hint
     assert "-sT" in hint
 
-
-def test_macos_hint_mentions_sudo_not_setcap(as_platform):
-    from pynmap.scan_syn import _raw_socket_hint
-
-    as_platform("darwin")
-    hint = _raw_socket_hint()
-    assert "setcap" not in hint
-    assert "sudo" in hint
+    assert raw_scan_available() is False
+    with pytest.raises(RawSocketError, match="tylko na Linuksie"):
+        syn_scan([Target(ip="127.0.0.1")], ScanOptions(ports=[80]))
 
 
-def test_windows_syn_scan_refuses_before_opening_sockets(as_platform):
+def test_root_without_the_capability_gets_a_connect_scan(monkeypatch):
+    """Root w kontenerze zwykle nie ma CAP_NET_RAW; uid 0 o niczym nie świadczy."""
+    def refuse(*_args, **_kwargs):
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr("pynmap.engine.socket.socket", refuse)
+    assert raw_scan_available() is False
+
+
+# ---------------------------------------------------------------------------
+# Windows ponawia SYN po odmowie
+# ---------------------------------------------------------------------------
+
+
+def test_every_probe_turns_off_kernel_syn_retries(monkeypatch, closed_port):
     """
-    Na Windowsie nie probujemy nawet otwierac socketow: nawet gdy sie otworza
-    (z prawami Administratora), sendto() z segmentem TCP zwroci WSAEACCES,
-    bo Windows blokuje to celowo od XP SP2.
+    Bez tego Windows zgłasza odmowę dopiero po 2 s, a skaner tyle nie czeka
+    i każdy zamknięty port wychodzi jako filtered. Skutek widać tylko na
+    Windowsie (tam sprawdza go test_connect_scan_detects_open_and_closed);
+    tu pilnujemy, że wywołanie w ogóle następuje, i to przed connect().
     """
-    from pynmap.engine import ScanOptions
-    from pynmap.scan_syn import RawSocketError, SynScanner
-    from pynmap.timing import TIMING_TEMPLATES
+    calls = []
+    monkeypatch.setattr("pynmap.scan_connect.disable_syn_retransmissions",
+                        lambda sock: calls.append(sock.getsockname()[1]))
+    connect_scan([Target(ip="127.0.0.1")], ScanOptions(ports=[closed_port]))
+    assert calls == [0], "gniazdo ma nie mieć jeszcze portu, czyli być przed connect()"
 
-    scanner = SynScanner(
-        ScanOptions(ports=[80], timing=TIMING_TEMPLATES[3], resolve_dns=False)
-    )
-    as_platform("win32")
-    with pytest.raises(RawSocketError) as exc:
-        scanner._open_sockets()
-    assert "Npcap" in str(exc.value)
-    assert "-sT" in str(exc.value)
+
+@pytest.mark.skipif(sys.platform != "win32", reason="dotyczy tylko Windowsa")
+def test_windows_accepts_the_option():
+    with socket.socket() as sock:
+        assert disable_syn_retransmissions(sock) is True
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="dotyczy pozostałych systemów")
+def test_option_is_a_no_op_elsewhere():
+    with socket.socket() as sock:
+        assert disable_syn_retransmissions(sock) is False
 
 
 # ---------------------------------------------------------------------------

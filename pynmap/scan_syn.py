@@ -10,7 +10,7 @@ Wysyłamy sam SYN i patrzymy, co wróci:
 
 nmap wysyła pakiety przez libdnet i słucha przez libpcap. Tutaj robią to
 surowe sockety, więc nie ma zależności, ale działa to tylko na Linuksie
-(i częściowo macOS), i tylko z CAP_NET_RAW.
+i tylko z CAP_NET_RAW (powody: raw_socket_hint()).
 
 Kolejkowaniem portów, retransmisjami i tempem zajmuje się UltraScan
 (engine.py). Tutaj jest tylko to, co dotyczy pakietów.
@@ -86,32 +86,32 @@ class RawSocketError(RuntimeError):
     """Brak uprawnień lub wsparcia dla surowych socketów."""
 
 
-def _raw_socket_hint() -> str:
+def raw_socket_hint() -> str:
     """
-    Podpowiedź zależna od systemu.
+    Co zrobić, gdy -sS nie działa — zależnie od systemu.
 
-    Dotąd komunikat mówił "sudo setcap ..." na każdej platformie, więc
-    użytkownik Windowsa dostawał radę, której nie da się wykonać — i, co
-    gorsza, sugerującą, że po jej wykonaniu -sS zadziała. Nie zadziała.
+    Tylko na Linuksie brakuje uprawnień. Gdzie indziej surowe sockety nie
+    wystarczą nikomu, więc rada "uruchom jako root" prowadziłaby w ślepy
+    zaułek albo, jak na macOS, do skanu, w którym każdy port jest filtered.
     """
     if sys.platform == "win32":
-        return (
+        reason = (
             "Windows blokuje wysyłanie segmentów TCP przez surowe sockety "
-            "(od XP SP2) — i nie zmienia tego uruchomienie jako Administrator. "
-            "Użyj -sT (connect scan), który na Windowsie działa normalnie. "
-            "Pełny -sS wymagałby sterownika Npcap, tak jak w nmapie; "
-            "pynmap-basic go nie używa."
+            "(od XP SP2), także Administratorowi. nmap używa tu sterownika Npcap."
         )
-    if sys.platform == "darwin":
+    elif not sys.platform.startswith("linux"):
+        reason = (
+            "Jądro macOS i systemów BSD nie przekazuje odebranych segmentów TCP "
+            "surowym socketom, także rootowi, więc skaner nie zobaczyłby żadnej "
+            "odpowiedzi. nmap czyta tu pakiety przez /dev/bpf."
+        )
+    else:
         return (
-            "macOS wymaga tu uprawnień roota: sudo python3 -m pynmap -sS ... "
+            "Uruchom jako root albo nadaj uprawnienie: "
+            "sudo setcap cap_net_raw+ep \"$(readlink -f \"$(which python3)\")\". "
             "Alternatywa bez roota: -sT (connect scan)."
         )
-    return (
-        "Uruchom jako root albo nadaj uprawnienie: "
-        "sudo setcap cap_net_raw+ep \"$(readlink -f \"$(which python3)\")\". "
-        "Alternatywa bez roota: -sT (connect scan)."
-    )
+    return f"{reason} Użyj -sT (connect scan), który na tym systemie działa normalnie."
 
 
 class SynScanner(UltraScan):
@@ -138,12 +138,10 @@ class SynScanner(UltraScan):
     # -- cykl życia ---------------------------------------------------------
 
     def _open_sockets(self) -> None:
-        if sys.platform == "win32":
-            # Nie próbujemy nawet otwierać socketów: nawet gdy się otworzą
-            # (z prawami Administratora), sendto() z segmentem TCP zwróci
-            # WSAEACCES, bo Windows blokuje to celowo. Lepiej powiedzieć to
-            # od razu, niż wywrócić się w połowie skanu.
-            raise RawSocketError(f"SYN scan (-sS) nie jest wspierany. {_raw_socket_hint()}")
+        if not sys.platform.startswith("linux"):
+            # Gniazda by się otworzyły, ale skan albo wywróciłby się przy
+            # wysyłce (Windows), albo skłamał (macOS). Lepiej odmówić od razu.
+            raise RawSocketError(f"SYN scan (-sS) działa tylko na Linuksie. {raw_socket_hint()}")
 
         try:
             self._send_sock = socket.socket(
@@ -164,13 +162,13 @@ class SynScanner(UltraScan):
             self._close_sockets()
             raise RawSocketError(
                 "SYN scan (-sS) wymaga uprawnień do surowych socketów "
-                f"(CAP_NET_RAW). {_raw_socket_hint()}"
+                f"(CAP_NET_RAW). {raw_socket_hint()}"
             ) from exc
         except OSError as exc:
             self._close_sockets()
             if exc.errno in (errno.EPERM, errno.EACCES):
                 raise RawSocketError(
-                    f"Brak uprawnień do surowych socketów. {_raw_socket_hint()}"
+                    f"Brak uprawnień do surowych socketów. {raw_socket_hint()}"
                 ) from exc
             raise RawSocketError(f"Nie udało się otworzyć surowych socketów: {exc}") from exc
 

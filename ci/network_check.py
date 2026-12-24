@@ -29,7 +29,7 @@ from collections import defaultdict
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from pynmap.constants import PortState, ScanType          # noqa: E402
-from pynmap.engine import ScanOptions, is_root            # noqa: E402
+from pynmap.engine import ScanOptions, raw_scan_available  # noqa: E402
 from pynmap.scan_connect import connect_scan              # noqa: E402
 from pynmap.scan_syn import RawSocketError, syn_scan      # noqa: E402
 from pynmap.services import ServiceDB                     # noqa: E402
@@ -200,7 +200,7 @@ def main() -> int:
         # Skan podany przez --scan jest ZAMOWIONY. Pominiecie go po cichu
         # oznaczalo, ze polowa testu sieciowego cicho znika, a build i tak
         # swieci na zielono — czyli test, ktory nie potrafi oblac.
-        if label == "sS" and not is_root():
+        if label == "sS" and not raw_scan_available():
             msg = f"[{label}] brak CAP_NET_RAW — zamówiony skan nie wykonał się"
             print(f"network_check: {msg}", file=sys.stderr)
             all_failures.append(msg)

@@ -103,37 +103,30 @@ Bez tych uprawnień `-sT` działa normalnie i nie wymaga niczego.
 | | `-sT` | `-sS` |
 |---|---|---|
 | Linux | działa | wymaga `CAP_NET_RAW` |
-| macOS | działa | wymaga `sudo` |
-| Windows | działa | **niedostępny** — patrz niżej |
+| macOS | działa | **niedostępny** |
+| Windows | działa | **niedostępny** |
 
-Na Windowsie `-sS` nie jest i nie będzie wspierany bez Npcapa: system
-blokuje wysyłanie segmentów TCP przez surowe sockety od XP SP2 i nie zmienia
-tego uruchomienie jako Administrator. `pynmap -sS` mówi to wprost, zamiast
-podsuwać linuksowe `setcap`.
+`-sS` działa tylko na Linuksie i gdzie indziej od razu odmawia, z podaniem
+powodu. Uprawnienia administratora nic tu nie zmieniają: Windows blokuje
+wysyłanie segmentów TCP przez surowe sockety, a macOS nie przekazuje im
+odebranych, więc każdy port wychodziłby jako `filtered`. nmap używa na tych
+systemach Npcapa i `/dev/bpf`.
 
-Dwie rzeczy, które na Windowsie zachowują się inaczej, niż podpowiada
-intuicja z Linuksa — obie zmierzone, obie obsłużone:
+Na Windowsie `-sT` wyłącza ponawianie SYN przez system. Windows ponawia SYN
+także po odmowie, więc `connect()` do zamkniętego portu zgłasza błąd dopiero
+po dwóch sekundach (zmierzone: 2005–2030 ms, bez ponowień 0,1–0,2 ms). Skaner
+tyle nie czeka i zamknięty port wychodziłby jako `filtered`. Wymaga to Windows
+10 1709 lub nowszego; na starszym zamknięte porty mogą wyglądać na filtrowane.
 
-* **`errno` dla socketów ma tam wartości Winsock.** `errno.ECONNREFUSED`
-  to `10061`, a nie POSIX-owe `111`. Z tego wynika, że
-  `errno.EWOULDBLOCK == WSAEWOULDBLOCK == 10035`, czyli kod „`connect()`
-  w toku" — więc linuksowy quirk `EAGAIN → open` **nie może** tam
-  obowiązywać, bo zamieniłby każde trwające połączenie w port otwarty.
-* **`SO_ERROR == 0` nie dowodzi, że połączenie istnieje.** Zmierzono
-  gniazdo zgłoszone jako gotowe do zapisu, z `SO_ERROR` równym 0, dla portu
-  zamkniętego. Ponieważ `0` mapuje się na `open`, zaufanie samemu `SO_ERROR`
-  dawało **fałszywą usługę** w raporcie. Potwierdzamy więc połączenie
-  przez `getpeername()`.
-
-Jeśli coś zachowuje się inaczej niż tutaj opisane, pomaga wynik:
+Oba zachowania sprawdza CI na prawdziwym Windowsie i macOS. Jeśli u Ciebie
+wynik się nie zgadza, uruchom:
 
 ```bash
 python3 ci/platform_probe.py
 ```
 
-Skrypt wypisuje kody błędów `connect()`, wsparcie surowych socketów, typ
-selektora i układ `struct linger` na danym systemie. Nie wymaga uprawnień
-i nie wysyła pakietów poza `localhost`.
+Skrypt mierzy, co system zgłasza dla `connect()`, i skanuje porty, których
+stan sam ustawił. Nie wymaga uprawnień i nie wysyła pakietów poza `localhost`.
 
 ---
 

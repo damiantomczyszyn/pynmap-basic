@@ -59,6 +59,7 @@ from .engine import (
 )
 from .targets import Target
 from .timing import ScanPerformanceVars
+from .winsock import disable_syn_retransmissions
 
 # ---------------------------------------------------------------------------
 # Mapowanie errno -> (stan, powód)
@@ -318,6 +319,7 @@ class ConnectScanner(UltraScan):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, _LINGER_RST)
         except OSError:
             pass
+        disable_syn_retransmissions(sock)   # tylko Windows
 
         if self.opts.source_ip or self.opts.source_port:
             # wiele gniazd naraz ma wychodzić z tego samego portu źródłowego

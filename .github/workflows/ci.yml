@@ -87,12 +87,10 @@ jobs:
           python-version: "3.12"
 
       - name: Skaner kontra ten system
-        continue-on-error: true
         run: python ci/platform_probe.py
 
-      - name: To samo jako root (sprawdza też -sS)
+      - name: To samo jako root (-sS musi odmówić, a nie skłamać)
         if: runner.os == 'macOS'
-        continue-on-error: true
         run: sudo "$(which python)" ci/platform_probe.py
 
       - name: Testy

@@ -17,7 +17,7 @@ import sys
 import time
 
 from .constants import ScanType
-from .engine import ScanOptions, ScanReport, is_root
+from .engine import ScanOptions, ScanReport, raw_scan_available
 from .output import VERSION, format_grepable, format_json, format_normal
 from .ports import PortSpecError, parse_port_spec
 from .scan_connect import connect_scan
@@ -307,8 +307,10 @@ def main(argv: list[str] | None = None) -> int:
         print("pynmap: brak celów po zastosowaniu --exclude", file=sys.stderr)
         return 2
 
-    # domyślny typ skanu jak w nmapie: root dostaje -sS, reszta -sT
-    scan_type = args.scan_type or (ScanType.SYN if is_root() else ScanType.CONNECT)
+    # domyślny typ skanu jak w nmapie: -sS, jeśli tylko się da
+    scan_type = args.scan_type or (
+        ScanType.SYN if raw_scan_available() else ScanType.CONNECT
+    )
 
     opts = ScanOptions(
         scan_type=scan_type,

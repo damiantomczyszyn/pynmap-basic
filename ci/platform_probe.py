@@ -9,9 +9,9 @@ wprost, a na końcu skanuje porty, których stan sam ustawił.
 
     python3 ci/platform_probe.py
 
-Nie wymaga uprawnień administratora i nie wysyła nic poza localhost.
-Uruchomiony jako root sprawdza dodatkowo -sS. Kod wyjścia 1 znaczy, że
-skaner podał nieprawdziwy stan portu.
+Nie wymaga uprawnień administratora i nie wysyła nic poza localhost. Jako
+root na Linuksie sprawdza też -sS, a gdzie indziej to, czy -sS odmawia. Kod
+wyjścia 1 znaczy, że skaner podał nieprawdziwy stan portu.
 """
 
 from __future__ import annotations
@@ -31,7 +31,11 @@ from collections import Counter
 # uruchamiany jako `python3 ci/platform_probe.py`, więc sys.path[0] to ci/
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from pynmap.engine import ScanOptions, is_root, max_sockets_allowed    # noqa: E402
+from pynmap.engine import (                                             # noqa: E402
+    ScanOptions,
+    max_sockets_allowed,
+    raw_scan_available,
+)
 from pynmap.scan_connect import connect_scan                           # noqa: E402
 from pynmap.scan_syn import RawSocketError, syn_scan                   # noqa: E402
 from pynmap.targets import Target                                      # noqa: E402
@@ -83,7 +87,9 @@ def accept(_conn) -> None:
 
 
 def accept_and_reset(conn) -> None:
-    conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, LINGER_RST)
+    # macOS zgłasza EINVAL, gdy klient zdążył się już rozłączyć
+    with contextlib.suppress(OSError):
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, LINGER_RST)
 
 
 def closed_port() -> int:
@@ -198,13 +204,16 @@ def main() -> int:
 
     section("skaner kontra rzeczywistość")
     truthful = check_scanner("-sT", connect_scan)
-    if is_root():
+    if raw_scan_available():
+        truthful &= check_scanner("-sS", syn_scan)
+    else:
         try:
-            truthful &= check_scanner("-sS", syn_scan)
+            syn_scan([Target(ip=LOCAL)], ScanOptions(ports=[80]))
         except RawSocketError as exc:
             line("-sS", f"odmowa: {exc}")
-    else:
-        line("-sS", "pominięte (wymaga roota)")
+        else:
+            truthful = False
+            line("-sS", "NIEPRAWDA: skan ruszył, choć nie ma prawa działać")
 
     print("\nSkaner podaje prawdziwe stany portów." if truthful
           else "\nSKANER PODAJE NIEPRAWDZIWE STANY PORTÓW na tym systemie.")

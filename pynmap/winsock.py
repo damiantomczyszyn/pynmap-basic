@@ -21,9 +21,10 @@ def disable_syn_retransmissions(sock: socket.socket) -> bool:
     Każe Windowsowi nie ponawiać SYN dla tego gniazda.
 
     Windows, inaczej niż Linux, ponawia SYN także po odmowie (RST), więc
-    connect() do zamkniętego portu zgłasza błąd dopiero po około dwóch
-    sekundach. Skaner tyle nie czeka i zamknięty port wychodził jako
-    `filtered`. Ponowieniami zajmuje się i tak silnik skanu.
+    connect() do zamkniętego portu zgłasza błąd dopiero po 2 sekundach
+    (zmierzone: 2005-2030 ms, po wyłączeniu ponowień 0,1-0,2 ms). Skaner
+    tyle nie czeka, więc KAŻDY zamknięty port wychodził jako `filtered`.
+    Ponowieniami i tak zajmuje się silnik skanu.
 
     Zwraca False, gdy system tego nie obsługuje (przed Windows 10 1709).
     Skan działa wtedy dalej, tylko z gorszym rozróżnieniem stanów.

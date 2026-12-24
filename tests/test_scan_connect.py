@@ -3,6 +3,7 @@ Testy connect scanu (-sT): tłumaczenie errno, obsługa gniazd i skany
 prawdziwych lokalnych serwerów. Tempo i retransmisje: test_engine.py.
 """
 
+import contextlib
 import errno
 import os
 import socket
@@ -263,7 +264,8 @@ def test_port_that_accepts_and_resets_is_open():
                 conn, _ = srv.accept()
             except OSError:
                 return
-            conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(layout, 1, 0))
+            with contextlib.suppress(OSError):   # macOS, gdy klient już się rozłączył
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(layout, 1, 0))
             conn.close()
 
     threading.Thread(target=reset_everyone, daemon=True).start()
