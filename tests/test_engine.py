@@ -10,7 +10,14 @@ import pytest
 from simnet import SimNet, closed, icmp_error, opened
 
 from pynmap.constants import PortState, Reason
-from pynmap.engine import MAX_BURST, HostScanStats, Launch, Probe, ScanOptions
+from pynmap.engine import (
+    MAX_BURST,
+    HostScanStats,
+    Launch,
+    Probe,
+    ScanInterrupted,
+    ScanOptions,
+)
 from pynmap.targets import Target
 from pynmap.timing import TIMING_TEMPLATES, TimeoutInfo
 
@@ -326,13 +333,14 @@ def test_rtt_is_learned_from_retransmissions_too():
 
 def test_host_unreachable_says_nothing_about_the_round_trip():
     """
-    Router odsyła ten błąd po 3 s czekania na ARP nieistniejącego sąsiada.
+    Router odsyła ten błąd po 1-3 s czekania na ARP nieistniejącego sąsiada.
     Wzięte za RTT podnosiło timeout całej grupy do kilku sekund i wykrywanie
-    /27 trwało raz 1,8 s, a raz 13 s.
+    /27 trwało raz 1,8 s, a raz 13 s. Próbek powyżej 1,5 s pilnuje już kontrola
+    wartości odstających w estymatorze, krótsze przez nią przechodzą.
     """
     host = _host([80, 81, 82])
     host.register_reply(_send(host, 80), PortState.CLOSED, Reason.RESETPEER, now=0.001)
-    host.register_reply(_send(host, 81), PortState.FILTERED, Reason.HOSTUNREACH, now=3.0)
+    host.register_reply(_send(host, 81), PortState.FILTERED, Reason.HOSTUNREACH, now=1.2)
     assert host.group.to.srtt == 1000
     # inne błędy ICMP wysyła firewall od razu, więc mierzą drogę jak każda odpowiedź
     host.register_reply(_send(host, 82), PortState.FILTERED, Reason.ADMINPROHIBITED, now=0.009)
@@ -425,6 +433,7 @@ def test_finished_host_keeps_measuring_for_the_silent_ones():
     assert net.max_in_flight >= 50
     assert net.elapsed < 3          # bez pingów 4,8 s
     assert reports[7].probes_sent == 1, "raport nie liczy pingów wysłanych po skanie"
+    assert reports[7].rtt is not net.scanner._ping_host.to, "ani nie zmienia przez nie RTT"
 
 
 def test_silence_of_the_finished_host_shrinks_the_group_window():
@@ -728,6 +737,25 @@ def test_large_groups_are_worked_through_a_sliding_set(monkeypatch):
     assert [r.portlist.count_by_state() for r in reports[1:]] == [{PortState.CLOSED: 1}] * 59
     last = max(s.at for s in net.sent if s.ip != ips[0])
     assert last - net.start < 0.2, "wolny host wstrzymał kolejkę"
+
+
+def test_ctrl_c_reports_every_host(monkeypatch):
+    """Zmierzone zostaje, przerwane i nietknięte są opisane, a nikt nie znika."""
+    monkeypatch.setattr("pynmap.engine.MAX_ACTIVE_HOSTS", 2)
+    ips = [f"192.0.2.{i}" for i in range(1, 6)]
+
+    def behaviour(sent):
+        if sent.ip == ips[2]:
+            raise KeyboardInterrupt
+        return closed(0.001) if sent.ip == ips[0] else None
+
+    with pytest.raises(ScanInterrupted) as interrupted:
+        SimNet(behaviour).scan(ips, ports=[80], timing=T4)
+    reports = interrupted.value.reports
+    assert [r.target.ip for r in reports] == ips
+    assert reports[0].portlist.get(80).state is PortState.CLOSED
+    assert [r.skip_reason for r in reports] == [None] + ["przerwano przez użytkownika"] * 4
+    assert not any(r.portlist.results for r in reports[1:]), "bez zmyślonych stanów"
 
 
 def test_reports_keep_the_order_of_targets():

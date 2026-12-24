@@ -15,7 +15,8 @@ sondy, a pierwsza odpowiedź kończy pracę nad hostem. Trzy sposoby pytania:
     RawPing      dalej niż sieć lokalna: ICMP echo (-PE), ICMP timestamp
                  (-PP), TCP SYN (-PS), TCP ACK (-PA)
     ConnectPing  bez uprawnień: zwykłe connect(). Odmowa też dowodzi, że
-                 host żyje.
+                 host żyje. Na Windowsie równolegle pytamy o sieć lokalną
+                 przez systemowe ARP.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ import socket
 import struct
 import sys
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from enum import Enum
 
@@ -42,8 +43,9 @@ from .engine import (
 )
 from .scan_connect import ConnectScanner
 from .scan_raw import RawScanner
-from .targets import Target
+from .targets import Target, ask_in_background
 from .tcpip import build_icmp_query, get_source_address, random_seq
+from .winsock import arp_lookup, best_route
 
 
 class PingKind(str, Enum):
@@ -88,7 +90,7 @@ class _StopAtFirstAnswer:
 
     def _answer(self, host, probe, state, reason, now, reason_ttl=None):
         super()._answer(host, probe, state, reason, now, reason_ttl=reason_ttl)
-        if state is not PortState.FILTERED and not probe.ping:
+        if state is not PortState.FILTERED:
             self._abandon(host)
 
     def _host_done(self, host: HostScanStats) -> None:
@@ -324,6 +326,41 @@ def local_interface(ip: str, routes: str | None = None) -> str | None:
     return best[2] if best and best[3] else None
 
 
+# Ile pytań naraz zadajemy systemowi i ile najdłużej trwa jedno (SendARP)
+_SYSTEM_ARP_WORKERS = 256
+_SYSTEM_ARP_ANSWER_S = 4.0
+
+
+def ask_system_arp(targets: list[Target]) -> Callable[[], None]:
+    """
+    Pytania ARP zadane przez system, gdy sami nie możemy wysłać ramki (Windows).
+
+    Bez tego na Windowsie ginęłoby każde urządzenie, które blokuje porty 80
+    i 443. Zwraca funkcję, która zbiera odpowiedzi; w międzyczasie działa
+    connect(). Brak odpowiedzi nic nie zmienia, bo sieć lokalna bez adresów
+    MAC (np. VPN) wygląda dla nas tak samo jak martwy host.
+    """
+    local = [t for t in targets if not t.is_ipv6 and (best_route(t.ip) or (False,))[0]]
+    found: dict[str, str] = {}
+
+    def ask(target: Target) -> None:
+        mac = arp_lookup(target.ip)
+        if mac:
+            found[target.ip] = mac
+
+    wait = ask_in_background(local, ask, _SYSTEM_ARP_WORKERS)
+
+    def collect() -> None:
+        wait(_SYSTEM_ARP_ANSWER_S * (len(local) // _SYSTEM_ARP_WORKERS + 1))
+        for target in local:
+            if target.ip in found:
+                target.mac = found[target.ip]
+                if not target.up:
+                    target.up, target.up_reason = True, Reason.ARPRESPONSE
+
+    return collect
+
+
 # ---------------------------------------------------------------------------
 # Wejście
 # ---------------------------------------------------------------------------
@@ -379,7 +416,9 @@ def discover(
             by_raw.append(target)
 
     if by_connect:
+        collect_arp = ask_system_arp(by_connect if use_arp else [])
         ConnectPing(_ping_options(opts, connect_ports(probes))).scan(by_connect)
+        collect_arp()
     if by_raw:
         RawPing(_ping_options(opts, probes or DEFAULT_PROBES)).scan(by_raw)
     for interface, group in by_arp.items():

@@ -1,7 +1,8 @@
 """
-Funkcje Winsock, których moduł `socket` nie udostępnia.
+Funkcje sieciowe Windowsa, których moduł `socket` nie udostępnia.
 
-Importowalne na każdym systemie, ale działają tylko na Windowsie.
+Importowalne na każdym systemie, ale działają tylko na Windowsie. Gdzie
+indziej zwracają odpowiedź "nie umiem": False albo None.
 """
 
 from __future__ import annotations
@@ -50,3 +51,50 @@ def disable_syn_retransmissions(sock: socket.socket) -> bool:
         None,
     )
     return status == 0
+
+
+_ROUTE_DIRECT = 3    # MIB_IPROUTE_TYPE_DIRECT
+
+
+def _in_addr(ip: str):
+    import ctypes
+
+    return ctypes.c_ulong(struct.unpack("=L", socket.inet_aton(ip))[0])
+
+
+def best_route(ip: str) -> tuple[bool, str] | None:
+    """
+    Którędy system wyśle pakiet na ten adres IPv4: (czy bez routera, następny
+    skok). None, gdy nie ma trasy.
+    """
+    if sys.platform != "win32":
+        return None
+
+    import ctypes
+
+    row = (ctypes.c_ulong * 14)()    # MIB_IPFORWARDROW: 14 pól DWORD
+    if ctypes.windll.iphlpapi.GetBestRoute(_in_addr(ip), ctypes.c_ulong(0), ctypes.byref(row)):
+        return None
+    return row[5] == _ROUTE_DIRECT, socket.inet_ntoa(struct.pack("=L", row[3]))
+
+
+def arp_lookup(ip: str) -> str | None:
+    """
+    Adres MAC hosta z sieci lokalnej albo None, gdy nikt nie odpowiada.
+
+    Własnej ramki ARP bez Npcapa nie wyślemy, ale SendARP() robi to w naszym
+    imieniu. Czeka na odpowiedź do kilku sekund.
+    """
+    if sys.platform != "win32":
+        return None
+
+    import ctypes
+
+    mac = (ctypes.c_ubyte * 8)()
+    length = ctypes.c_ulong(len(mac))
+    status = ctypes.windll.iphlpapi.SendARP(
+        _in_addr(ip), ctypes.c_ulong(0), ctypes.byref(mac), ctypes.byref(length)
+    )
+    if status != 0 or length.value != 6:
+        return None
+    return ":".join(f"{byte:02X}" for byte in mac[:6])

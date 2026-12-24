@@ -8,6 +8,7 @@ Zachowanie prawdziwych stosów TCP mierzy ci/platform_probe.py.
 
 import errno
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -20,7 +21,7 @@ from pynmap.engine import ScanOptions, raw_scan_available
 from pynmap.scan_connect import connect_scan
 from pynmap.scan_raw import RawSocketError, raw_socket_hint, syn_scan
 from pynmap.targets import Target
-from pynmap.winsock import disable_syn_retransmissions
+from pynmap.winsock import arp_lookup, best_route, disable_syn_retransmissions
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -117,10 +118,25 @@ def test_windows_accepts_the_option():
         assert disable_syn_retransmissions(sock) is True
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="dotyczy tylko Windowsa")
+def test_windows_reaches_the_router_through_system_arp():
+    """Pyta o router, bo to jedyny sąsiad, o którym wiadomo, że istnieje."""
+    route = best_route("192.0.2.1")
+    if route is None:
+        pytest.skip("maszyna nie ma trasy domyślnej")
+    direct, router = route
+    assert not direct
+    assert best_route(router) is not None and best_route(router)[0]
+    mac = arp_lookup(router)
+    assert mac is not None and re.fullmatch("([0-9A-F]{2}:){5}[0-9A-F]{2}", mac)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="dotyczy pozostałych systemów")
-def test_option_is_a_no_op_elsewhere():
+def test_windows_functions_do_nothing_elsewhere():
     with socket.socket() as sock:
         assert disable_syn_retransmissions(sock) is False
+    assert best_route("192.0.2.1") is None
+    assert arp_lookup("192.0.2.1") is None
 
 
 # ---------------------------------------------------------------------------

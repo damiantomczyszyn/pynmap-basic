@@ -264,7 +264,8 @@ def methods(monkeypatch):
     monkeypatch.setattr(discovery, "raw_scan_available", lambda: True)
     monkeypatch.setattr(discovery, "get_source_address", lambda _ip: "192.168.1.5")
     monkeypatch.setattr(discovery, "local_interface",
-                        lambda ip: {"192.168.1": "eth0", "10.8.0": "tun0"}.get(ip[:ip.rfind(".")]))
+                        # rindex: jak prawdziwa funkcja, nie przyjmuje adresów IPv6
+                        lambda ip: {"192.168.1": "eth0", "10.8.0": "tun0"}.get(ip[:ip.rindex(".")]))
     monkeypatch.setattr(discovery, "_speaks_arp", lambda interface: interface == "eth0")
     return asked
 
@@ -317,6 +318,52 @@ def test_without_privileges_everything_goes_through_connect(methods, monkeypatch
     monkeypatch.setattr(discovery, "raw_scan_available", lambda: False)
     discover([Target(ip="192.168.1.20")], OPTS, probes=[SYN443, ACK80, ECHO])
     assert methods == {"192.168.1.20": ("ConnectPing", (443, 80))}
+
+
+@pytest.fixture
+def windows(methods, monkeypatch):
+    """Windows w sieci 192.168.1.0/24. Zwraca listę adresów, o które pytano przez ARP."""
+    asked = []
+
+    def arp_lookup(ip):
+        asked.append(ip)
+        return "AA:BB:CC:00:00:01" if ip == "192.168.1.20" else None
+
+    monkeypatch.setattr(discovery, "raw_scan_available", lambda: False)
+    monkeypatch.setattr(discovery, "best_route",
+                        lambda ip: (ip[:ip.rindex(".")] == "192.168.1", "192.168.1.1"))
+    monkeypatch.setattr(discovery, "arp_lookup", arp_lookup)
+    return asked
+
+
+def test_windows_finds_devices_that_ignore_tcp(windows):
+    """Urządzenie, które blokuje porty 80 i 443, zdradza się tylko przez ARP."""
+    silent, nobody, behind_router, ipv6 = targets = [
+        Target(ip="192.168.1.20"), Target(ip="192.168.1.21"), Target(ip="203.0.113.9"),
+        Target(ip="2001:db8::1", family=socket.AF_INET6),
+    ]
+    discover(targets, OPTS)
+    assert sorted(windows) == ["192.168.1.20", "192.168.1.21"], "tylko sieć lokalna, tylko IPv4"
+    assert (silent.up, silent.up_reason, silent.mac) == (
+        True, Reason.ARPRESPONSE, "AA:BB:CC:00:00:01")
+    assert [t.up for t in (nobody, behind_router, ipv6)] == [False] * 3
+
+
+def test_windows_arp_only_adds_the_mac_when_tcp_answered(windows, monkeypatch):
+    def scan(_self, targets):
+        for target in targets:
+            target.up, target.up_reason = True, Reason.CONREFUSED
+
+    monkeypatch.setattr(ConnectPing, "scan", scan)
+    target = Target(ip="192.168.1.20")
+    discover([target], OPTS)
+    assert (target.up_reason, target.mac) == (Reason.CONREFUSED, "AA:BB:CC:00:00:01")
+
+
+def test_windows_respects_disable_arp_ping(windows):
+    target = Target(ip="192.168.1.20")
+    discover([target], OPTS, use_arp=False)
+    assert (windows, target.up) == ([], False)
 
 
 @pytest.mark.parametrize(

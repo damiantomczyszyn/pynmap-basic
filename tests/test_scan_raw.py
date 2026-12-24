@@ -110,6 +110,24 @@ def test_reply_decides_the_port(flags, state, reason):
     assert host.in_flight == 0
 
 
+def test_ping_of_a_finished_host_is_recognised():
+    """
+    Ukończony host znika z tablicy skanowanych, ale może służyć za punkt
+    odniesienia dla pozostałych. Nierozpoznana odpowiedź liczyłaby się jako
+    zgubiony ping i zwijała okno całej grupie.
+    """
+    scanner, host = _scanner()
+    probe = _launch(scanner, host)
+    scanner._handle_tcp_packet(
+        _tcp(80, probe.sport, RST | ACK, ack=probe.seq + 1), now=probe.sent_at)
+    scanner._host_done(host)
+    scanner._consider_ping_host(host)
+    assert scanner._launch(host, 80, 0, ping=True) is Launch.SENT
+    ping = next(iter(host.active.values()))
+    scanner._handle_tcp_packet(_tcp(80, ping.sport, RST | ACK, ack=ping.seq + 1), now=ping.sent_at)
+    assert host.in_flight == 0
+
+
 def test_bare_syn_is_a_split_handshake():
     scanner, host = _scanner()
     probe = _launch(scanner, host)
@@ -525,6 +543,14 @@ def test_syn_scan_end_to_end(listener, closed_port, silent_port):
     assert report.portlist.get(silent_port).state is PortState.FILTERED
     # po jednej na odpowiadające i dwie na milczący
     assert report.probes_sent == 4
+
+
+@requires_raw
+def test_broadcast_address_is_not_refused_by_the_kernel():
+    """Bez SO_BROADCAST jądro nie wysyła pakietu, co wyglądało jak firewall celu."""
+    opts = _opts([80], max_retries=0)
+    report = syn_scan([Target(ip="127.255.255.255")], opts)[0]
+    assert report.portlist.get(80).reason is Reason.NORESPONSE
 
 
 @requires_raw

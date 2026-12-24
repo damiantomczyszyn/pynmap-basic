@@ -9,9 +9,10 @@ wprost, a na końcu skanuje porty, których stan sam ustawił.
 
     python3 ci/platform_probe.py
 
-Nie wymaga uprawnień administratora i nie wysyła nic poza localhost. Jako
-root na Linuksie sprawdza też -sS, a gdzie indziej to, czy -sS odmawia. Kod
-wyjścia 1 znaczy, że skaner podał nieprawdziwy stan portu.
+Nie wymaga uprawnień administratora. Poza localhost wysyła najwyżej jedno
+pytanie ARP do routera (tylko na Windowsie). Jako root na Linuksie sprawdza też
+-sS, a gdzie indziej to, czy -sS odmawia. Kod wyjścia 1 znaczy, że skaner podał
+nieprawdziwy stan portu.
 """
 
 from __future__ import annotations
@@ -40,7 +41,11 @@ from pynmap.scan_connect import connect_scan                           # noqa: E
 from pynmap.scan_raw import RawSocketError, syn_scan                   # noqa: E402
 from pynmap.targets import Target                                      # noqa: E402
 from pynmap.timing import TIMING_TEMPLATES                             # noqa: E402
-from pynmap.winsock import disable_syn_retransmissions                 # noqa: E402
+from pynmap.winsock import (                                           # noqa: E402
+    arp_lookup,
+    best_route,
+    disable_syn_retransmissions,
+)
 
 LOCAL = "127.0.0.1"
 LINGER_RST = struct.pack("hh" if sys.platform == "win32" else "ii", 1, 0)
@@ -169,6 +174,18 @@ def show_raw_sockets() -> None:
             line(name, f"{errno.errorcode.get(exc.errno, exc.errno)}: {exc.strerror}")
 
 
+def show_system_arp() -> None:
+    """Tak na Windowsie znajdujemy urządzenia, które nie odpowiadają na TCP."""
+    section("ARP przez system")
+    direct, router = best_route("192.0.2.1") or (False, None)
+    if router is None or direct:
+        line("router", "brak trasy domyślnej, nie ma kogo zapytać")
+        return
+    mac = arp_lookup(router)
+    # tylko producent karty: ten wynik bywa wklejany w publiczne miejsca
+    line("odpowiedź routera", f"{mac[:8]}:.." if mac else "BRAK")
+
+
 # ---------------------------------------------------------------------------
 # Skaner kontra rzeczywistość
 # ---------------------------------------------------------------------------
@@ -201,6 +218,8 @@ def main() -> int:
     show_system()
     show_connect_behaviour()
     show_raw_sockets()
+    if sys.platform == "win32":
+        show_system_arp()
 
     section("skaner kontra rzeczywistość")
     truthful = check_scanner("-sT", connect_scan)

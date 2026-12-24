@@ -304,6 +304,45 @@ def _safe_name(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9._~:=+*-]", "*", name)
 
 
+def ask_in_background(
+    targets: Iterable[Target], ask: Callable[[Target], None], workers: int
+) -> Callable[[float], None]:
+    """
+    Wywołuje ask(cel) dla każdego celu w wątkach i od razu wraca.
+
+    Dla pytań, na które system odpowiada po sekundach i których nie da się
+    przerwać (DNS, ARP). Zwraca funkcję, która czeka na odpowiedzi najwyżej
+    podaną liczbę sekund, a potem nie zadaje już nowych pytań. Wątki są typu
+    "daemon", żeby żadne pytanie nie wstrzymało wyjścia z programu.
+    """
+    pending: queue.SimpleQueue[Target] = queue.SimpleQueue()
+    for target in targets:
+        pending.put(target)
+    given_up = threading.Event()
+
+    def work() -> None:
+        while not given_up.is_set():
+            try:
+                target = pending.get_nowait()
+            except queue.Empty:
+                return
+            ask(target)
+
+    threads = [
+        threading.Thread(target=work, daemon=True) for _ in range(min(workers, pending.qsize()))
+    ]
+    for thread in threads:
+        thread.start()
+
+    def wait(timeout_s: float) -> None:
+        deadline = time.monotonic() + timeout_s
+        for thread in threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        given_up.set()
+
+    return wait
+
+
 def reverse_lookup(targets: Iterable[Target], timeout_s: float = 10.0, workers: int = 32) -> None:
     """
     Uzupełnia reverse_dns, pytając o wiele adresów naraz.
@@ -312,30 +351,11 @@ def reverse_lookup(targets: Iterable[Target], timeout_s: float = 10.0, workers: 
     odpowiada wcale, a wtedy każde z osobna trwa kilka sekund. Po timeout_s
     idziemy dalej z tym, co jest: nazwa to ozdoba, nie wynik skanu.
     """
-    pending: queue.SimpleQueue[Target] = queue.SimpleQueue()
-    count = 0
-    for target in targets:
-        if not target.hostname:
-            pending.put(target)
-            count += 1
+    def ask(target: Target) -> None:
+        try:
+            name = socket.getnameinfo((target.ip, 0), socket.NI_NAMEREQD)[0]
+        except OSError:
+            return
+        target.reverse_dns = _safe_name(name)
 
-    def work() -> None:
-        while True:
-            try:
-                target = pending.get_nowait()
-            except queue.Empty:
-                return
-            try:
-                name = socket.getnameinfo((target.ip, 0), socket.NI_NAMEREQD)[0]
-            except OSError:
-                continue
-            target.reverse_dns = _safe_name(name)
-
-    # wątki "daemon", bo zapytania DNS nie da się przerwać, a nie może ono
-    # wstrzymać wyjścia z programu
-    threads = [threading.Thread(target=work, daemon=True) for _ in range(min(workers, count))]
-    deadline = time.monotonic() + timeout_s
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(max(0.0, deadline - time.monotonic()))
+    ask_in_background((t for t in targets if not t.hostname), ask, workers)(timeout_s)

@@ -908,9 +908,10 @@ class UltraScan:
                 self._process_timeouts()
                 self._reap(reports)
         except KeyboardInterrupt:
-            for host in [*self.incomplete, *self._queue]:
-                self._skip_host(host, "przerwano przez użytkownika")
-            self._reap(reports)
+            for host in hosts:
+                if id(host) not in reports:
+                    self._skip_host(host, "przerwano przez użytkownika")
+                    self._finish(host, reports)
             raise ScanInterrupted([reports[id(host)] for host in hosts]) from None
         return [reports[id(host)] for host in hosts]
 
@@ -1124,21 +1125,24 @@ class UltraScan:
         candidates = deque(self.incomplete)
         while candidates or (self._queue and len(still_running) < MAX_ACTIVE_HOSTS):
             host = candidates.popleft() if candidates else self._queue.popleft()
-            if not host.completed():
+            if host.completed():
+                self._finish(host, reports)
+            else:
                 still_running.append(host)
-                continue
-            for probe in host.outstanding_probes():
-                self._release(probe)
-            self._host_done(host)
-            # Host przerwany (--host-timeout) ani pominięty NIE dostaje stanu
-            # domyślnego dla reszty portów: byłyby to wyniki zmyślone, a -oG
-            # i -oJ, które się parsuje, nie odróżniłyby ich od zmierzonych.
-            if host.skip_reason is None and not host.timed_out:
-                host.finalize()
-            reports[id(host)] = self._build_report(host)
-            self._consider_ping_host(host)
         self.incomplete = still_running
         self.group.hosts_left = len(still_running) + len(self._queue)
+
+    def _finish(self, host: HostScanStats, reports: dict[int, HostReport]) -> None:
+        for probe in host.outstanding_probes():
+            self._release(probe)
+        self._host_done(host)
+        # Host przerwany (--host-timeout) ani pominięty NIE dostaje stanu
+        # domyślnego dla reszty portów: byłyby to wyniki zmyślone, a -oG
+        # i -oJ, które się parsuje, nie odróżniłyby ich od zmierzonych.
+        if host.skip_reason is None and not host.timed_out:
+            host.finalize()
+        reports[id(host)] = self._build_report(host)
+        self._consider_ping_host(host)
 
     def _consider_ping_host(self, host: HostScanStats) -> None:
         """Świeżo ukończony host zastępuje poprzedniego, jeśli jest nie gorszy."""

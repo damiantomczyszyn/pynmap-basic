@@ -10,6 +10,7 @@ import pytest
 from pynmap.targets import (
     Target,
     TargetSpecError,
+    ask_in_background,
     expand_spec,
     expand_specs,
     iter_targets,
@@ -222,6 +223,20 @@ def test_reverse_lookup_asks_many_at_once_and_gives_up(monkeypatch):
     assert targets[1].reverse_dns == "host-2"
     assert targets[59].reverse_dns == "host-60"
     assert (targets[6].reverse_dns, targets[12].reverse_dns) == (None, None)
+
+
+def test_background_questions_stop_after_the_deadline():
+    """Kto przestał czekać, nie chce, żeby w tle szło jeszcze 49 zapytań."""
+    asked = []
+
+    def ask(target):
+        asked.append(target.ip)
+        time.sleep(0.2)
+
+    wait = ask_in_background(expand_specs(["10.0.0.1-50"]), ask, workers=1)
+    wait(0.05)
+    time.sleep(0.4)
+    assert asked == ["10.0.0.1"]
 
 
 @pytest.mark.parametrize(
