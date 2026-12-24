@@ -88,7 +88,7 @@ class _StopAtFirstAnswer:
 
     def _answer(self, host, probe, state, reason, now, reason_ttl=None):
         super()._answer(host, probe, state, reason, now, reason_ttl=reason_ttl)
-        if state is not PortState.FILTERED:
+        if state is not PortState.FILTERED and not probe.ping:
             self._abandon(host)
 
     def _host_done(self, host: HostScanStats) -> None:
@@ -103,7 +103,7 @@ class _StopAtFirstAnswer:
             target.up_reason = results[0].reason
             target.up_reason_ttl = results[0].reason_ttl
         if target.up and host.to.srtt >= 0:
-            target.rtt = host.to
+            target.rtt = replace(host.to)
         target.problem = host.skip_reason
 
 
@@ -153,7 +153,7 @@ class RawPing(_StopAtFirstAnswer, RawScanner):
         if kind is None:
             super()._handle_icmp(ip, icmp, body, now)
             return
-        host = self._hosts.get(ip.src)
+        host = self._host_at(ip.src)
         if host is None:
             return
         ident = struct.unpack("!H", icmp.rest[:2])[0]
@@ -219,7 +219,11 @@ class ArpPing(_StopAtFirstAnswer, UltraScan):
 
     def __init__(self, opts: ScanOptions, interface: str):
         super().__init__(opts)
+        # W sieci lokalnej ćwierć sekundy ciszy to już długo (nmap: RLD_TIME / 4)
+        self.perf.pingtime_us = 250_000
         self.interface = interface
+        # Zostają tu też hosty ukończone, bo jeden z nich bywa pingowany.
+        # Druga odpowiedź tego samego hosta nic nie zmienia.
         self._hosts: dict[str, HostScanStats] = {}
         self._sock: socket.socket | None = None
         self._mac = b""
@@ -228,11 +232,16 @@ class ArpPing(_StopAtFirstAnswer, UltraScan):
         with _arp_socket(self.interface) as sock:
             self._sock = sock
             self._mac = sock.getsockname()[4]
-            hosts = [self._make_host(target) for target in targets]
-            for host in hosts:
-                host.source_ip = self.opts.source_ip or get_source_address(host.target.ip)
-                self._hosts[host.target.ip] = host
-            self._run(hosts)
+            self._run([self._make_host(target) for target in targets])
+
+    def _make_host(self, target: Target) -> HostScanStats:
+        host = super()._make_host(target)
+        host.source_ip = self.opts.source_ip or get_source_address(target.ip)
+        if host.source_ip is None:
+            self._skip_host(host, "brak trasy do tego adresu")
+        else:
+            self._hosts[target.ip] = host
+        return host
 
     def _launch(self, host, port, tryno, ping=False):
         probe = Probe(port=port, tryno=tryno, sent_at=clock(), ping=ping)
@@ -245,6 +254,9 @@ class ArpPing(_StopAtFirstAnswer, UltraScan):
             return Launch.HOST_LOST
         host.register_sent(probe, probe.sent_at)
         return Launch.SENT
+
+    def _ping_score(self, port, state) -> int:
+        return 40
 
     def _poll(self, timeout: float) -> None:
         while select.select([self._sock], [], [], timeout)[0]:

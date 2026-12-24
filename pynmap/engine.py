@@ -77,6 +77,11 @@ RATE_LIMIT_WAIT_S = 1.0
 # spędzony na wysyłaniu.
 MAX_BURST = 50
 
+# Nad tyloma hostami pracujemy naraz; następne wchodzą w miejsce ukończonych.
+# Pętla ogląda każdy z nich przy każdym obrocie, więc bez tej granicy koszt
+# rósł z kwadratem liczby hostów: przy 4096 procesor nie nadążał za siecią.
+MAX_ACTIVE_HOSTS = 512
+
 # Najdłuższy pojedynczy sen pętli, gdy nic konkretnego się nie szykuje.
 MAX_WAIT_S = 1.0
 
@@ -491,7 +496,10 @@ class HostScanStats:
         # straty, tylko tego, że poprzednia się spóźniła.
         already_known = self.portlist.has_result(probe.port)
 
-        rtt_us = self._learn_rtt(probe, now)
+        # "Host unreachable" wysyła zwykle ostatni router (albo nasze jądro),
+        # gdy nie doczeka się odpowiedzi ARP. To 1-3 s czekania na nikogo,
+        # a nie czas drogi: jedna taka próbka podnosiła timeout wszystkim.
+        rtt_us = self._register_answer(probe, now, learn=reason is not Reason.HOSTUNREACH)
         changed = self.portlist.update_state(
             probe.port, state,
             reason=reason, reason_ttl=reason_ttl, rtt_us=rtt_us, tryno=probe.tryno,
@@ -513,7 +521,7 @@ class HostScanStats:
 
     def register_ping_reply(self, probe: Probe, now: float) -> None:
         """Odpowiedź na ping czasowy: uczy RTT i okna, stanu portu nie zmienia."""
-        self._learn_rtt(probe, now)
+        self._register_answer(probe, now)
         self._adjust_timing(probe, True, now, lost=False)
         self._detach(probe)
 
@@ -557,6 +565,8 @@ class HostScanStats:
         zasoby (w -sT gniazdo).
         """
         expired: list[Probe] = []
+        if not (self.active or self.parked or self.bench or self.late):
+            return expired
         # To samo wyrażenie, z którego pętla liczy pobudkę. Drugi wzór na tę
         # samą chwilę (now - sent_at >= limit) przez zaokrąglenia potrafi się
         # z nim nie zgodzić, a wtedy pętla budzi się i nic nie znajduje.
@@ -608,17 +618,18 @@ class HostScanStats:
 
     # -- szczegóły ----------------------------------------------------------
 
-    def _learn_rtt(self, probe: Probe, now: float) -> int:
+    def _register_answer(self, probe: Probe, now: float, learn: bool = True) -> int:
         """
-        Próbka RTT dla hosta i grupy.
+        Zlicza odpowiedź i dodaje próbkę RTT do estymat hosta i grupy.
 
-        Także z retransmisji: TCP musi je pomijać (algorytm Karna), bo nie
-        wie, którą kopię segmentu potwierdza ACK. Tu każda próba ma własny
-        numer sekwencyjny albo gniazdo, więc tej niejednoznaczności nie ma.
+        Uczymy się też z retransmisji: TCP musi je pomijać (algorytm Karna),
+        bo nie wie, którą kopię segmentu potwierdza ACK. Tu każda próba ma
+        własny numer sekwencyjny albo gniazdo, więc nie ma tej wątpliwości.
         """
         rtt_us = int((now - probe.sent_at) * 1_000_000)
-        self.to.adjust(rtt_us)
-        self.group.to.adjust(rtt_us)
+        if learn:
+            self.to.adjust(rtt_us)
+            self.group.to.adjust(rtt_us)
         self.replies_received += 1
         self.last_reply_at = self.group.last_reply_at = now
         return rtt_us
@@ -839,12 +850,19 @@ class UltraScan:
         self.opts = opts
         self.perf = perf or opts.build_perf()
         self.group = GroupScanStats(opts, self.perf)
+        # hosty w trakcie skanowania i te, które czekają na swoją kolej
         self.incomplete: list[HostScanStats] = []
+        self._queue: deque[HostScanStats] = deque()
         # Kursor, a nie start od zera: okno grupy zamyka się w połowie obchodu
         # i bez pamięci, na kim przerwano, hosty z końca listy nie dostałyby
         # sondy, dopóki początek listy ma co wysyłać.
         self._cursor = 0
         self._deferred_until = float("-inf")
+        # Ukończony host, który odpowiadał: punkt odniesienia dla całej grupy,
+        # gdy wszystkie pozostałe milczą (patrz _send_group_ping)
+        self._ping_host: HostScanStats | None = None
+        self._last_group_ping_at = float("-inf")
+        self._probes_at_last_group_ping = 0
 
     # -- do zaimplementowania w podklasach ----------------------------------
 
@@ -878,19 +896,19 @@ class UltraScan:
     def _run(self, hosts: list[HostScanStats]) -> list[HostReport]:
         """Skanuje podane hosty i zwraca raporty w tej samej kolejności."""
         reports: dict[int, HostReport] = {}
-        self.incomplete = list(hosts)
+        self._queue.extend(hosts)
         self._reap(reports)
         try:
             while self.incomplete:
                 self._send_timing_pings()
-                self._round_robin(self._retransmit)
-                self._round_robin(self._send_from_retry_stack)
-                self._round_robin(self._send_fresh_port)
+                self._round_robin("waiting", self._retransmit)
+                self._round_robin("retry_stack", self._send_from_retry_stack)
+                self._round_robin("ports_todo", self._send_fresh_port)
                 self._wait_for_replies()
                 self._process_timeouts()
                 self._reap(reports)
         except KeyboardInterrupt:
-            for host in self.incomplete:
+            for host in [*self.incomplete, *self._queue]:
                 self._skip_host(host, "przerwano przez użytkownika")
             self._reap(reports)
             raise ScanInterrupted([reports[id(host)] for host in hosts]) from None
@@ -905,17 +923,32 @@ class UltraScan:
             and self.group.send_ok(now)
         )
 
-    def _round_robin(self, step) -> None:
-        """Obchodzi hosty w kółko, dopóki ktokolwiek wysyła i okno grupy pozwala."""
-        idle = 0
-        while idle < len(self.incomplete):
+    def _round_robin(self, queue: str, step) -> None:
+        """
+        Obchodzi w kółko hosty, które mają coś w podanej kolejce, po jednej
+        sondzie na zmianę, dopóki ktokolwiek wysyła i okno grupy pozwala.
+        """
+        if not self._can_send(clock()):
+            return
+        start = self._cursor
+        ring = deque(
+            host for host in self.incomplete[start:] + self.incomplete[:start]
+            if getattr(host, queue)
+        )
+        idle, last_sender = 0, None
+        while idle < len(ring):
             now = clock()
             if not self._can_send(now):
-                return
-            self._cursor %= len(self.incomplete)
-            host = self.incomplete[self._cursor]
-            self._cursor += 1
-            idle = 0 if step(host, now) else idle + 1
+                break
+            host = ring.popleft()
+            if step(host, now):
+                idle, last_sender = 0, host
+            else:
+                idle += 1
+            if getattr(host, queue):
+                ring.append(host)
+        if last_sender is not None:
+            self._cursor = self.incomplete.index(last_sender) + 1
 
     def _try_launch(self, host: HostScanStats, port: int, tryno: int, ping: bool = False) -> bool:
         outcome = self._launch(host, port, tryno, ping)
@@ -983,22 +1016,52 @@ class UltraScan:
                 host.pings_sent += 1
                 host.last_ping_at = now
                 host.probes_at_last_ping = host.probes_sent
+        self._send_group_ping(now, quiet_s)
+
+    def _send_group_ping(self, now: float, quiet_s: float) -> None:
+        """
+        Ping do hosta, który już skończył.
+
+        Przy wykrywaniu hostów żywe kończą od razu, a zostają adresy, które
+        milczą, bo nikogo tam nie ma. Bez tego pingu okno grupy zostałoby
+        takie, jakie było po ostatniej odpowiedzi, i /24 trwałoby kilka razy
+        dłużej.
+        """
+        host = self._ping_host
+        if (
+            host is None
+            or host.active
+            or self.group.probes_sent < self._probes_at_last_group_ping + 20
+            or now - self.group.last_reply_at <= quiet_s
+            or now - self._last_group_ping_at <= quiet_s
+            or not self._can_send(now)
+        ):
+            return
+        if self._try_launch(host, host.ping_port, host.pings_sent, ping=True):
+            host.pings_sent += 1
+            self._last_group_ping_at = now
+            self._probes_at_last_group_ping = self.group.probes_sent
 
     # -- nasłuch i timeouty -------------------------------------------------
 
     def _next_event_at(self, now: float) -> float:
         """Najbliższa chwila, w której pętla będzie miała co robić."""
         can_send = self._can_send(now)
+        has_deadline = self.opts.effective_host_timeout_s() > 0
         wake = now + MAX_WAIT_S
         for blocked_until in (self._deferred_until, self.group.send_no_earlier_than):
             if blocked_until > now:
                 wake = min(wake, blocked_until)
         if any(host.sendable() for host in self.incomplete):
             wake = min(wake, self.group.send_no_later_than)
+        if self._ping_host is not None:
+            wake = min(wake, self._ping_host.next_timeout_at())
         for host in self.incomplete:
             if host.completed():
                 return now
-            wake = min(wake, host.next_timeout_at(), host.deadline)
+            wake = min(wake, host.next_timeout_at())
+            if has_deadline:
+                wake = min(wake, host.deadline)
             if can_send:
                 wake = min(wake, host.next_send_at(now))
             if wake <= now:
@@ -1031,12 +1094,16 @@ class UltraScan:
 
     def _process_timeouts(self) -> None:
         now = clock()
+        has_deadline = self.opts.effective_host_timeout_s() > 0
         for host in self.incomplete:
-            if host.host_timed_out(now) and not host.completed():
+            if has_deadline and host.host_timed_out(now) and not host.completed():
                 host.timed_out = True
                 self._abandon(host)
                 continue
             for probe in host.process_timeouts(now):
+                self._release(probe)
+        if self._ping_host is not None:
+            for probe in self._ping_host.process_timeouts(now):
                 self._release(probe)
 
     # -- koniec pracy nad hostem --------------------------------------------
@@ -1052,9 +1119,11 @@ class UltraScan:
         self._abandon(host)
 
     def _reap(self, reports: dict[int, HostReport]) -> None:
-        """Zdejmuje z pętli hosty, z którymi skończyliśmy."""
+        """Zdejmuje z pętli hosty, z którymi skończyliśmy, i dobiera następne."""
         still_running = []
-        for host in self.incomplete:
+        candidates = deque(self.incomplete)
+        while candidates or (self._queue and len(still_running) < MAX_ACTIVE_HOSTS):
+            host = candidates.popleft() if candidates else self._queue.popleft()
             if not host.completed():
                 still_running.append(host)
                 continue
@@ -1067,8 +1136,17 @@ class UltraScan:
             if host.skip_reason is None and not host.timed_out:
                 host.finalize()
             reports[id(host)] = self._build_report(host)
+            self._consider_ping_host(host)
         self.incomplete = still_running
-        self.group.hosts_left = len(still_running)
+        self.group.hosts_left = len(still_running) + len(self._queue)
+
+    def _consider_ping_host(self, host: HostScanStats) -> None:
+        """Świeżo ukończony host zastępuje poprzedniego, jeśli jest nie gorszy."""
+        current = self._ping_host
+        if host.ping_port is not None and not host.skip_reason and (
+            current is None or (not current.active and host.ping_score >= current.ping_score)
+        ):
+            self._ping_host = host
 
     def _build_report(self, host: HostScanStats) -> HostReport:
         now = clock()
@@ -1084,7 +1162,7 @@ class UltraScan:
             timed_out=host.timed_out,
             host_up=host.skip_reason is None,
             skip_reason=host.skip_reason,
-            rtt=host.to,
+            rtt=replace(host.to),     # kopia: ukończony host może być jeszcze pingowany
             notes=list(host.notes),
         )
 

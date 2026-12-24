@@ -262,6 +262,14 @@ def test_get_source_address_for_loopback():
     assert get_source_address("127.0.0.1") == "127.0.0.1"
 
 
+def test_get_source_address_for_broadcast():
+    """
+    Każde /24 kończy się adresem rozgłoszeniowym. Bez SO_BROADCAST connect()
+    odmawia, co wyglądało jak brak trasy i wywracało skan całej sieci.
+    """
+    assert get_source_address("127.255.255.255") == "127.0.0.1"
+
+
 def test_random_seq_in_range_and_varies():
     values = {random_seq() for _ in range(50)}
     assert all(0 <= v <= 0xFFFFFFFF for v in values)

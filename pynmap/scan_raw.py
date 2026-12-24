@@ -262,6 +262,13 @@ class RawScanner(UltraScan):
     def _host_done(self, host: HostScanStats) -> None:
         self._hosts.pop(host.target.ip, None)
 
+    def _host_at(self, ip: str) -> HostScanStats | None:
+        """Host o tym adresie: skanowany albo ukończony, ale nadal pingowany."""
+        host = self._hosts.get(ip)
+        if host is None and self._ping_host and self._ping_host.target.ip == ip:
+            return self._ping_host
+        return host
+
     # -- wysyłanie ----------------------------------------------------------
 
     def _probe_source_port(self, tryno: int, ping: bool) -> int:
@@ -338,7 +345,7 @@ class RawScanner(UltraScan):
         ip = parse_ip_header(data)
         if ip is None or ip.proto != socket.IPPROTO_TCP:
             return
-        host = self._hosts.get(ip.src)
+        host = self._host_at(ip.src)
         if host is None:
             return
         tcp = parse_tcp_header(data[ip.header_len:])
@@ -412,7 +419,7 @@ class RawScanner(UltraScan):
     def _handle_icmp(self, ip: IPHeader, icmp: ICMPHeader, body: bytes, now: float) -> None:
         reason = icmp_error_reason(icmp.type, icmp.code)
         quote = parse_icmp_quote(body) if reason else None
-        host = self._hosts.get(quote.ip.dst) if quote else None
+        host = self._host_at(quote.ip.dst) if quote else None
         probe = self._match_quote(host, quote) if host else None
         if probe is not None:
             self._icmp_error(host, probe, ip, icmp, reason, now)

@@ -23,6 +23,10 @@ from .targets import Target, reverse_lookup
 # Tyle adresów naraz pytamy, czy żyją (nmap.h: PING_GROUP_SZ)
 PING_BLOCK = 4096
 
+# Najwięcej wyników portów trzymanych w pamięci (ok. 170 bajtów każdy).
+# Przy -p- jeden host to 11 MB, a grupa 64 hostów byłaby już 700 MB.
+MAX_PORTS_IN_GROUP = 1_000_000
+
 
 @dataclass
 class Plan:
@@ -47,8 +51,9 @@ def host_group_size(plan: Plan, opts: ScanOptions, first: bool) -> int:
     skończy najwolniejszy host. Przy dużej liczbie portów pierwsza grupa jest
     mała, żeby szybko było co oglądać.
     """
-    size = max(1024 // max(len(opts.ports), 1), 64)
-    if first and len(opts.ports) > 1000 and opts.timing.level <= 4:
+    ports = max(len(opts.ports), 1)
+    size = min(max(1024 // ports, 64), MAX_PORTS_IN_GROUP // ports)
+    if first and ports > 1000 and opts.timing.level <= 4:
         size = 8 if opts.timing.level == 4 else 4
     return max(plan.min_hostgroup, min(size, plan.max_hostgroup))
 

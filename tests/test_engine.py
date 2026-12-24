@@ -324,6 +324,21 @@ def test_rtt_is_learned_from_retransmissions_too():
     assert host.group.to.srtt == 250_000
 
 
+def test_host_unreachable_says_nothing_about_the_round_trip():
+    """
+    Router odsyła ten błąd po 3 s czekania na ARP nieistniejącego sąsiada.
+    Wzięte za RTT podnosiło timeout całej grupy do kilku sekund i wykrywanie
+    /27 trwało raz 1,8 s, a raz 13 s.
+    """
+    host = _host([80, 81, 82])
+    host.register_reply(_send(host, 80), PortState.CLOSED, Reason.RESETPEER, now=0.001)
+    host.register_reply(_send(host, 81), PortState.FILTERED, Reason.HOSTUNREACH, now=3.0)
+    assert host.group.to.srtt == 1000
+    # inne błędy ICMP wysyła firewall od razu, więc mierzą drogę jak każda odpowiedź
+    host.register_reply(_send(host, 82), PortState.FILTERED, Reason.ADMINPROHIBITED, now=0.009)
+    assert host.group.to.srtt == 2000
+
+
 def test_silent_host_borrows_the_timeout_from_the_group():
     """Host, który milczy, dostaje timeout zmierzony na sąsiadach."""
     net = SimNet(lambda s: closed(0.001) if s.ip.endswith(".1") else None)
@@ -394,6 +409,30 @@ def test_timing_ping_probes_a_port_that_already_answered():
     assert {p.port for p in pings} == {1}
     gaps = [b.at - a.at for a, b in zip(pings, pings[1:], strict=False)]
     assert all(gap >= 1.25 for gap in gaps)
+
+
+def test_finished_host_keeps_measuring_for_the_silent_ones():
+    """
+    Sieć /24 z jednym żywym hostem. Żywy kończy od razu, a okno grupy ma
+    dalej rosnąć dzięki pingom do niego. Bez nich zostaje około 10 i na
+    martwe adresy trzeba czekać kilka razy dłużej.
+    """
+    alive = "192.0.2.7"
+    net = SimNet(lambda s: closed(0.001) if s.ip == alive else None)
+    reports = net.scan([f"192.0.2.{i}" for i in range(256)], ports=[80], timing=T4)
+    pings = [s for s in net.sent if s.ping]
+    assert pings and {s.ip for s in pings} == {alive}
+    assert net.max_in_flight >= 50
+    assert net.elapsed < 3          # bez pingów 4,8 s
+    assert reports[7].probes_sent == 1, "raport nie liczy pingów wysłanych po skanie"
+
+
+def test_silence_of_the_finished_host_shrinks_the_group_window():
+    alive = "192.0.2.7"
+    net = SimNet(lambda s: closed(0.001) if s.ip == alive and not s.ping else None)
+    net.scan([f"192.0.2.{i}" for i in range(256)], ports=[80], timing=T4)
+    assert any(s.ping for s in net.sent)
+    assert net.scanner.group.timing.last_drop > net.start
 
 
 def test_lost_timing_ping_shrinks_the_window():
@@ -668,6 +707,27 @@ def test_ports_given_up_before_the_timeout_keep_their_state():
     assert set(host.portlist.results) == {80}
     assert host.completed()
     assert host.group.in_flight == 0
+
+
+def test_large_groups_are_worked_through_a_sliding_set(monkeypatch):
+    """
+    Pętla ogląda każdy pracujący host przy każdym obrocie. Bez granicy skan
+    4096 hostów zużywał więcej procesora niż czasu sieci. Następne hosty
+    wchodzą po jednym, a nie paczkami, więc wolny host nie wstrzymuje kolejki.
+    """
+    monkeypatch.setattr("pynmap.engine.MAX_ACTIVE_HOSTS", 10)
+    ips = [f"192.0.2.{i}" for i in range(1, 61)]
+    # host .1 milczy i trzyma swoje miejsce przez 2 s, reszta odpowiada od razu
+    net = SimNet(lambda s: closed(0.01) if s.ip != ips[0] else None)
+    busy = []
+    behaviour = net.behaviour
+    net.behaviour = lambda s: busy.append(len(net.scanner.incomplete)) or behaviour(s)
+    reports = net.scan(ips, ports=[80], timing=T4)
+    assert max(busy) == 10
+    assert [r.target.ip for r in reports] == ips
+    assert [r.portlist.count_by_state() for r in reports[1:]] == [{PortState.CLOSED: 1}] * 59
+    last = max(s.at for s in net.sent if s.ip != ips[0])
+    assert last - net.start < 0.2, "wolny host wstrzymał kolejkę"
 
 
 def test_reports_keep_the_order_of_targets():

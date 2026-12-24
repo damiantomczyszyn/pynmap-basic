@@ -175,6 +175,14 @@ def test_silence_means_down():
 MAC = bytes.fromhex("0a1b2c3d4e5f")
 
 
+def test_arp_without_a_route_skips_the_host(monkeypatch):
+    monkeypatch.setattr(discovery, "get_source_address", lambda _ip: None)
+    scanner = ArpPing(discovery._ping_options(OPTS, ["arp"]), "eth0")
+    host = scanner._make_host(Target(ip=CEL))
+    scanner._run([host])
+    assert (host.target.up, host.target.problem) == (False, "brak trasy do tego adresu")
+
+
 def test_arp_request_and_reply():
     request = build_arp_request(MAC, "10.0.0.1", "10.0.0.7")
     assert request[:6] == b"\xff" * 6

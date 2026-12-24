@@ -75,13 +75,13 @@ mówią tylko, jak wysłać sondę i jak zrozumieć odpowiedź:
 
 ```python
 while self.incomplete:
-    self._send_timing_pings()                      # doAnyPings
-    self._round_robin(self._retransmit)            # doAnyOutstandingRetransmits
-    self._round_robin(self._send_from_retry_stack) # doAnyRetryStackRetransmits
-    self._round_robin(self._send_fresh_port)       # doAnyNewProbes
-    self._wait_for_replies()                       # waitForResponses
-    self._process_timeouts()                       # processData
-    self._reap(reports)                            # removeCompletedHosts
+    self._send_timing_pings()                                      # doAnyPings
+    self._round_robin("waiting", self._retransmit)                 # doAnyOutstandingRetransmits
+    self._round_robin("retry_stack", self._send_from_retry_stack)  # doAnyRetryStackRetransmits
+    self._round_robin("ports_todo", self._send_fresh_port)         # doAnyNewProbes
+    self._wait_for_replies()                                       # waitForResponses
+    self._process_timeouts()                                       # processData
+    self._reap(reports)                                            # removeCompletedHosts
 ```
 
 ---

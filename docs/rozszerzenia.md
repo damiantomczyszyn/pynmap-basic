@@ -384,10 +384,6 @@ Rzeczy, które nie dodają trybów, ale zmieniają to, ile można kodowi zaufać
 
 - **`mypy --strict`.** Adnotacje są w całym kodzie, ale nikt ich nie
   weryfikuje. W projekcie, który ma uczyć, typ jest częścią dokumentacji.
-- **Globalny ping czasowy.** nmap trzyma jeden zakończony host jako punkt
-  odniesienia dla całej grupy (`doAnyPings()`, część druga). U nas pinguje
-  się tylko hosty jeszcze skanowane. Różnica jest widoczna dopiero przy
-  `-Pn` na dużej, rzadko zaludnionej sieci.
 
 ### Dane
 

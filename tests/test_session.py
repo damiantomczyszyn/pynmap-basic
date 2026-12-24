@@ -97,6 +97,8 @@ def test_results_come_group_by_group(world):
         (1, 4, False, 1024), (16, 3, True, 64), (100, 3, True, 64), (1000, 4, True, 64),
         # wiele portów: mała pierwsza grupa, żeby szybko było co oglądać
         (1001, 4, True, 8), (1001, 3, True, 4), (1001, 5, True, 64), (1001, 4, False, 64),
+        # -p-: najwyżej milion wyników w pamięci
+        (65535, 4, False, 15),
     ],
 )
 def test_host_group_size(ports, level, first, size):
