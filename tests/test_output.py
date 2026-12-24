@@ -246,7 +246,7 @@ def _partial(**fields):
     "fields, note, status",
     [
         ({"timed_out": True}, "Host timeout; zmierzono 2 z 40 portów.", "Timeout"),
-        ({"host_up": False, "skip_reason": "sendto(): zły adres"},
+        ({"skip_reason": "sendto(): zły adres"},
          "Skan przerwany (sendto(): zły adres); zmierzono 2 z 40 portów.", "Aborted"),
     ],
 )

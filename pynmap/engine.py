@@ -1164,7 +1164,8 @@ class UltraScan:
             probes_sent=host.probes_sent,
             replies_received=host.replies_received,
             timed_out=host.timed_out,
-            host_up=host.skip_reason is None,
+            # przerwany w połowie też żyje: coś już na nim zmierzyliśmy
+            host_up=host.skip_reason is None or bool(host.portlist.results),
             skip_reason=host.skip_reason,
             rtt=replace(host.to),     # kopia: ukończony host może być jeszcze pingowany
             notes=list(host.notes),

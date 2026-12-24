@@ -742,20 +742,21 @@ def test_large_groups_are_worked_through_a_sliding_set(monkeypatch):
 def test_ctrl_c_reports_every_host(monkeypatch):
     """Zmierzone zostaje, przerwane i nietknięte są opisane, a nikt nie znika."""
     monkeypatch.setattr("pynmap.engine.MAX_ACTIVE_HOSTS", 2)
-    ips = [f"192.0.2.{i}" for i in range(1, 6)]
+    done, half_done, interrupted_at, *untouched = ips = [f"192.0.2.{i}" for i in range(1, 6)]
 
     def behaviour(sent):
-        if sent.ip == ips[2]:
+        if sent.ip == interrupted_at:
             raise KeyboardInterrupt
-        return closed(0.001) if sent.ip == ips[0] else None
+        return closed(0.001) if (sent.ip, sent.port) != (half_done, 81) else None
 
     with pytest.raises(ScanInterrupted) as interrupted:
-        SimNet(behaviour).scan(ips, ports=[80], timing=T4)
+        SimNet(behaviour).scan(ips, ports=[80, 81], timing=T4)
     reports = interrupted.value.reports
     assert [r.target.ip for r in reports] == ips
-    assert reports[0].portlist.get(80).state is PortState.CLOSED
     assert [r.skip_reason for r in reports] == [None] + ["przerwano przez użytkownika"] * 4
-    assert not any(r.portlist.results for r in reports[1:]), "bez zmyślonych stanów"
+    # tylko to, co naprawdę zmierzono, bez dopisywania `filtered` reszcie
+    assert [sorted(r.portlist.results) for r in reports] == [[80, 81], [80], [], [], []]
+    assert [r.host_up for r in reports] == [True, True, False, False, False]
 
 
 def test_reports_keep_the_order_of_targets():

@@ -171,7 +171,7 @@ class NormalFormat(_Format):
         name = host.target.display_name
         if host.listed:
             return f"{TOOL} scan report for {name}\n"
-        if not host.host_up and not host.portlist.results:
+        if not host.host_up:
             if host.skip_reason:
                 return f"Skipping {name} ({host.skip_reason})\n"
             why = f", received {host.target.up_reason}" if self.show_reason else ""
@@ -283,7 +283,7 @@ class GrepableFormat(_Format):
             return ""
         prefix = f"Host: {host.target.ip} ({host.target.name or ''})\t"
         lines = [f"{prefix}Status: {self._status(host)}"]
-        if host.scanned_ports and (host.host_up or host.portlist.results):
+        if host.scanned_ports and host.host_up:
             shown, hidden = self._split(host)
             ports = ", ".join(
                 f"{r.port}/{r.state}/tcp//{self.services.service_name(r.port)}///" for r in shown
@@ -303,7 +303,7 @@ class GrepableFormat(_Format):
         if host.timed_out:
             return "Timeout"
         if host.skip_reason:
-            return "Aborted" if host.portlist.results else "Skipped"
+            return "Aborted" if host.host_up else "Skipped"
         return "Up" if host.host_up else "Down"
 
     def end(self, report: ScanReport) -> str:
@@ -358,10 +358,10 @@ class XmlFormat(_Format):
         return "\n".join(lines) + "\n"
 
     def host(self, host: HostReport) -> str:
-        if self._omit(host) or (host.skip_reason and not host.portlist.results):
+        if self._omit(host) or (host.skip_reason and not host.host_up):
             return ""
         target = host.target
-        state = "unknown" if host.listed else "up" if host.host_up or host.scanned_ports else "down"
+        state = "unknown" if host.listed else "up" if host.host_up else "down"
         names = [
             _element("hostname", name=name, type=kind)
             for name, kind in ((target.hostname, "user"), (target.reverse_dns, "PTR")) if name

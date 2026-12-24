@@ -73,6 +73,14 @@ def test_ip_header_length_and_roundtrip():
     assert ip.proto == socket.IPPROTO_TCP
 
 
+@pytest.mark.parametrize("bsd, byte_order", [(False, "!H"), (True, "=H")])
+def test_total_length_is_written_the_way_the_kernel_expects(monkeypatch, bsd, byte_order):
+    """macOS i BSD chcą tego pola w kolejności bajtów maszyny, a nie sieciowej."""
+    monkeypatch.setattr("pynmap.tcpip._BSD_LENGTH_QUIRK", bsd)
+    raw = build_ip_header("10.0.0.1", "10.0.0.2", payload_len=20)
+    assert struct.unpack_from(byte_order, raw, 2)[0] == 40
+
+
 def test_ip_header_checksum_is_valid():
     raw = build_ip_header("192.168.0.10", "192.168.0.20", payload_len=24)
     assert checksum(raw) == 0
@@ -228,8 +236,7 @@ def test_icmp_query_is_well_formed(icmp_type, length):
     packet = build_icmp_query("10.0.0.1", "10.0.0.2", icmp_type, ident=0xBEEF, ttl=33)
     ip = parse_ip_header(packet)
     icmp = packet[ip.header_len:]
-    assert (ip.proto, ip.ttl, ip.total_length) == (socket.IPPROTO_ICMP, 33, len(packet))
-    assert len(icmp) == length
+    assert (ip.proto, ip.ttl, len(icmp)) == (socket.IPPROTO_ICMP, 33, length)
     assert checksum(icmp) == 0
     assert icmp[0] == icmp_type
 
