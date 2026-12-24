@@ -8,11 +8,16 @@ użytkownikowi Windowsa `sudo setcap`.
 """
 
 import errno
+import os
+import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
 from pynmap.constants import WINDOWS_MAX_SOCKETS, PortState, Reason
+
+ROOT = Path(__file__).resolve().parent.parent
 
 
 @pytest.fixture
@@ -197,3 +202,32 @@ def test_errno_aliasing_does_not_break_posix_mapping():
             PortState.CLOSED,
             Reason.CONREFUSED,
         ), code
+
+
+# ---------------------------------------------------------------------------
+# Wyjście przekierowane do pliku
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("encoding", ["cp1252", "cp1250", "ascii", "utf-8"])
+def test_report_survives_a_narrow_output_encoding(encoding, tmp_path):
+    """
+    `pynmap ... > plik.txt` na Windowsie używa strony kodowej systemu. Polska
+    litera spoza niej kończyła program wyjątkiem już po skanie, więc raport
+    przepadał.
+    """
+    command = [sys.executable, "-m", "pynmap", "-sT", "-n", "-p", "80", "127.0.0.1"]
+    done = subprocess.run(
+        [*command, "--services", str(tmp_path / "brak-żółtego-pliku")],
+        capture_output=True, cwd=ROOT, env={**os.environ, "PYTHONIOENCODING": encoding},
+        timeout=30,
+    )
+    assert b"Traceback" not in done.stderr, done.stderr.decode(errors="replace")
+    assert done.returncode == 2          # zwykły komunikat o błędnej bazie usług
+
+    done = subprocess.run(
+        [*command[:3], "--help"],
+        capture_output=True, cwd=ROOT, env={**os.environ, "PYTHONIOENCODING": encoding},
+        timeout=30,
+    )
+    assert done.returncode == 0, done.stderr.decode(errors="replace")

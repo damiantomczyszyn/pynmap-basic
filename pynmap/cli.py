@@ -215,6 +215,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _never_fail_on_encoding() -> None:
+    """
+    Znak, którego strumień nie umie zapisać, ma stać się "?", a nie wyjątkiem.
+
+    Na Windowsie `pynmap ... > plik.txt` koduje wyjście stroną kodową systemu.
+    Jedna polska litera w cp1252 wywracała program po zakończonym skanie,
+    czyli gubiła gotowy raport.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+
+
 DEFAULT_TOP_PORTS = 100
 
 
@@ -247,6 +260,7 @@ def resolve_ports(args, services: ServiceDB) -> list[int]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _never_fail_on_encoding()
     parser = build_parser()
     args = parser.parse_args(argv)
 

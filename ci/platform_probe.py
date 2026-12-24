@@ -1,253 +1,214 @@
 #!/usr/bin/env python3
 """
-Diagnostyka zależna od systemu — do uruchomienia na maszynie, której nie mam.
+Jak ten system odpowiada skanerowi — i czy skaner mówi o nim prawdę.
 
-pynmap-basic jest rozwijany i testowany na Linuksie, a CI chodzi wyłącznie
-na ubuntu-latest. Kilka rzeczy różni się na Windowsie i macOS na tyle, że
-decydują o POPRAWNOŚCI wyniku skanu, a nie tylko o wygodzie:
+Windows i macOS różnią się od Linuksa w szczegółach, które decydują o
+POPRAWNOŚCI wyniku, a nie tylko o wygodzie: kody błędów connect(), czas, po
+którym widać odmowę, dostęp do surowych pakietów. Ten skrypt mierzy je
+wprost, a na końcu skanuje porty, których stan sam ustawił.
 
-  * connect_ex() na Windowsie zwraca kody Winsock (10061), a nie POSIX (111),
-    więc tabela errno -> stan portu musi znać oba zestawy,
-  * select() przyjmuje tam najwyżej FD_SETSIZE gniazd na zbiór,
-  * struct linger ma inny układ (dwa u_short zamiast dwóch int),
-  * surowe sockety nie pozwalają wysyłać segmentów TCP (stąd brak -sS).
+    python3 ci/platform_probe.py
 
-Uruchom:  python3 ci/platform_probe.py
-i wklej wynik do zgłoszenia — nie wymaga uprawnień administratora
-i nie wysyła ani jednego pakietu poza localhost.
+Nie wymaga uprawnień administratora i nie wysyła nic poza localhost.
+Uruchomiony jako root sprawdza dodatkowo -sS. Kod wyjścia 1 znaczy, że
+skaner podał nieprawdziwy stan portu.
 """
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
+import platform
 import selectors
 import socket
 import struct
 import sys
+import threading
+import time
+from collections import Counter
 
-# uruchamiany jako `python3 ci/platform_probe.py`, wiec sys.path[0] to ci/
+# uruchamiany jako `python3 ci/platform_probe.py`, więc sys.path[0] to ci/
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from pynmap.engine import ScanOptions, is_root, max_sockets_allowed    # noqa: E402
+from pynmap.scan_connect import connect_scan                           # noqa: E402
+from pynmap.scan_syn import RawSocketError, syn_scan                   # noqa: E402
+from pynmap.targets import Target                                      # noqa: E402
+from pynmap.timing import TIMING_TEMPLATES                             # noqa: E402
+from pynmap.winsock import disable_syn_retransmissions                 # noqa: E402
 
-def line(label: str, value: object) -> None:
-    print(f"  {label:<34} {value}")
+LOCAL = "127.0.0.1"
+LINGER_RST = struct.pack("hh" if sys.platform == "win32" else "ii", 1, 0)
 
 
 def section(title: str) -> None:
-    print()
-    print(f"--- {title} ---")
+    print(f"\n--- {title} ---")
 
 
-def _probe_connect(host: str, port: int, label: str) -> None:
-    """
-    Pelny przebieg nieblokujacego connect(), z zapisem KAZDEGO kroku.
-
-    Poprzednia wersja ignorowala to, czy select() w ogole sie odezwal,
-    i czytala SO_ERROR bezwarunkowo — wiec "SO_ERROR 0" moglo znaczyc
-    albo "polaczenie nawiazane", albo "nic sie jeszcze nie stalo".
-    Te dwa przypadki trzeba rozdzielic: pierwszy to port otwarty,
-    drugi nie znaczy nic.
-    """
-    section(f"connect() -> {label} ({host}:{port})")
-
-    sock = socket.socket()
-    sock.setblocking(False)
-    code = sock.connect_ex((host, port))
-    line("connect_ex()", code)
-
-    if code != 0:
-        sel = selectors.DefaultSelector()
-        sel.register(sock, selectors.EVENT_WRITE)
-        fired = []
-        for _ in range(20):          # petla, bo jedno select() moze wrocic puste
-            fired = sel.select(0.25)
-            if fired:
-                break
-        sel.close()
-        line("select() odezwal sie?", bool(fired))
-        if not fired:
-            line("WNIOSEK", "select() NIE zasygnalizowal gotowosci w 5 s")
-            sock.close()
-            return
-
-    err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
-    line("SO_ERROR (1. czytanie)", err)
-    line("SO_ERROR (2. czytanie)", sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR))
-
-    try:
-        line("getpeername()", sock.getpeername())
-        established = True
-    except OSError as exc:
-        line("getpeername()", f"OSError errno={exc.errno} "
-                              f"winerror={getattr(exc, 'winerror', None)}: {exc.strerror}")
-        established = False
-
-    line("POLACZENIE ISTNIEJE?", established)
-    if err == 0 and not established:
-        print("  => TO JEST TEN PRZYPADEK: SO_ERROR mowi 0, a polaczenia NIE MA.")
-        print("     Bez sprawdzenia getpeername() port bylby zaraportowany jako OPEN.")
-    sock.close()
+def line(label: str, value: object) -> None:
+    print(f"  {label:<38} {value}")
 
 
-def closed_port_errno() -> None:
-    """Co connect() zwraca dla portu zamknietego, a co dla otwartego."""
-    probe = socket.socket()
-    probe.bind(("127.0.0.1", 0))
-    closed = probe.getsockname()[1]
-    probe.close()
-    _probe_connect("127.0.0.1", closed, "port ZAMKNIETY")
+# ---------------------------------------------------------------------------
+# Porty o znanym stanie
+# ---------------------------------------------------------------------------
 
+
+@contextlib.contextmanager
+def server(on_connection):
+    """Serwer w wątku; zwraca numer portu."""
     srv = socket.socket()
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("127.0.0.1", 0))
-    srv.listen(1)
+    srv.bind((LOCAL, 0))
+    srv.listen(64)
+
+    def loop():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            on_connection(conn)
+            conn.close()
+
+    threading.Thread(target=loop, daemon=True).start()
     try:
-        _probe_connect("127.0.0.1", srv.getsockname()[1], "port OTWARTY")
+        yield srv.getsockname()[1]
     finally:
         srv.close()
 
-    section("wartosci stalych errno na tej platformie")
-    for name in ("ECONNREFUSED", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH",
-                 "EACCES", "EPERM", "EISCONN", "EAGAIN", "EWOULDBLOCK",
-                 "EINPROGRESS", "EALREADY", "ENOTCONN"):
-        line(f"errno.{name}", getattr(errno, name, "brak"))
-    print("  (na Windowsie Python aliasuje te nazwy na WARTOSCI Winsock,")
-    print("   np. ECONNREFUSED == 10061, a nie POSIX-owe 111)")
+
+def accept(_conn) -> None:
+    pass
 
 
-def scanner_sanity_check() -> None:
-    """
-    Najwazniejszy test: czy pynmap zgadza sie z rzeczywistoscia.
-
-    Stawia wlasny listener i skanuje go razem z portem zamknietym. Jesli
-    ktorykolwiek wiersz sie nie zgadza, wynik skanera na tej platformie jest
-    nieprawdziwy — i to jest informacja, po ktora ten skrypt istnieje.
-    """
-    section("pynmap -sT kontra rzeczywistosc")
-
-    srv = socket.socket()
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("127.0.0.1", 0))
-    srv.listen(8)
-    open_port = srv.getsockname()[1]
-
-    tmp = socket.socket()
-    tmp.bind(("127.0.0.1", 0))
-    closed_port = tmp.getsockname()[1]
-    tmp.close()
-
-    try:
-        from pynmap.engine import ScanOptions
-        from pynmap.scan_connect import connect_scan
-        from pynmap.targets import Target
-        from pynmap.timing import TIMING_TEMPLATES
-
-        opts = ScanOptions(
-            ports=[open_port, closed_port],
-            timing=TIMING_TEMPLATES[4],
-            randomize_ports=False,
-            resolve_dns=False,
-            max_retries=1,
-        )
-        report = connect_scan([Target(ip="127.0.0.1")], opts)[0]
-    except Exception as exc:  # noqa: BLE001 - diagnostyka nie moze sie wywalic
-        line("BLAD", f"{type(exc).__name__}: {exc}")
-        srv.close()
-        return
-    finally:
-        srv.close()
-
-    ok = True
-    for port, expected in ((open_port, "open"), (closed_port, "closed")):
-        entry = report.portlist.get(port)
-        got = str(entry.state)
-        if got != expected:
-            ok = False
-        line(f"{'OK ' if got == expected else 'ZLE'} port {port}",
-             f"oczekiwano {expected}, dostano {got} "
-             f"({entry.reason}, rtt={entry.rtt_us})")
-    print("  => skaner zgadza sie z rzeczywistoscia" if ok
-          else "  => SKANER KLAMIE na tej platformie")
+def accept_and_reset(conn) -> None:
+    conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, LINGER_RST)
 
 
-def raw_socket_support() -> None:
-    section("surowe sockety (-sS)")
-    for proto, name in ((socket.IPPROTO_RAW, "IPPROTO_RAW"),
-                        (socket.IPPROTO_TCP, "IPPROTO_TCP")):
+def closed_port() -> int:
+    with socket.socket() as tmp:
+        tmp.bind((LOCAL, 0))
+        return tmp.getsockname()[1]
+
+
+# ---------------------------------------------------------------------------
+# Pomiary
+# ---------------------------------------------------------------------------
+
+
+def watch_connect(port: int, prepare=None, patience_s: float = 5.0) -> tuple[str, float]:
+    """Nieblokujący connect() krok po kroku: (co zgłosił system, po jakim czasie)."""
+    with socket.socket() as sock, selectors.DefaultSelector() as selector:
+        sock.setblocking(False)
+        if prepare:
+            prepare(sock)
+        started = time.perf_counter()
+        code = sock.connect_ex((LOCAL, port))
+        steps = [f"connect_ex={errno.errorcode.get(code, code)}"]
+        if code != 0:
+            selector.register(sock, selectors.EVENT_WRITE)
+            if not selector.select(patience_s):
+                return f"{steps[0]}, cisza", time.perf_counter() - started
+            code = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            steps.append(f"SO_ERROR={errno.errorcode.get(code, code)}")
+        elapsed = time.perf_counter() - started
         try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_RAW, proto)
+            sock.getpeername()
+            steps.append("połączone")
         except OSError as exc:
-            line(f"SOCK_RAW/{name}", f"OSError errno={exc.errno} winerror="
-                                     f"{getattr(exc, 'winerror', None)}: {exc.strerror}")
-        else:
-            s.close()
-            line(f"SOCK_RAW/{name}", "otwarty OK")
+            steps.append(f"getpeername={errno.errorcode.get(exc.errno, exc.errno)}")
+        return ", ".join(steps), elapsed
 
 
-def selector_and_limits() -> None:
-    section("selektor i limity")
-    line("selectors.DefaultSelector", type(selectors.DefaultSelector()).__name__)
-    try:
-        import resource
-
-        line("RLIMIT_NOFILE", resource.getrlimit(resource.RLIMIT_NOFILE))
-    except ImportError:
-        line("RLIMIT_NOFILE", "modul resource niedostepny (Windows)")
-    try:
-        from pynmap.engine import max_sockets_allowed
-
-        line("max_sockets_allowed()", max_sockets_allowed())
-    except Exception as exc:  # noqa: BLE001
-        line("max_sockets_allowed()", f"{type(exc).__name__}: {exc}")
+def report_connect(label: str, port: int, repeats: int, prepare=None) -> None:
+    outcomes = [watch_connect(port, prepare) for _ in range(repeats)]
+    for text, count in Counter(text for text, _ in outcomes).most_common():
+        times = sorted(t for seen, t in outcomes if seen == text)
+        line(label if count else "", f"{count}x {text}  [{times[0] * 1000:.1f}"
+                                     f"–{times[-1] * 1000:.1f} ms]")
 
 
-def struct_layouts() -> None:
-    section("układy struktur")
-    line('struct.calcsize("ii")', struct.calcsize("ii"))
-    line('struct.calcsize("hh")', struct.calcsize("hh"))
-    s = socket.socket()
-    for layout in ("ii", "hh"):
+def show_system() -> None:
+    section("system")
+    line("platforma", platform.platform())
+    line("Python", sys.version.split()[0])
+    line("selektor", type(selectors.DefaultSelector()).__name__)
+    line("limit gniazd", max_sockets_allowed())
+    for name in ("monotonic", "perf_counter"):
+        line(f"ziarno time.{name}()", f"{time.get_clock_info(name).resolution * 1000:.4f} ms")
+
+
+def show_connect_behaviour() -> None:
+    section("co system zgłasza dla connect()")
+    with server(accept) as open_port:
+        report_connect("port otwarty", open_port, 5)
+    report_connect("port zamknięty", closed_port(), 3)
+    if sys.platform == "win32":
+        with socket.socket() as sock:
+            line("wyłączenie ponowień SYN", disable_syn_retransmissions(sock))
+        report_connect("zamknięty, bez ponowień SYN", closed_port(), 3,
+                       prepare=disable_syn_retransmissions)
+    with server(accept_and_reset) as port:
+        report_connect("port zrywający połączenie", port, 40)
+
+
+def show_raw_sockets() -> None:
+    section("surowe sockety")
+    for name in ("IPPROTO_RAW", "IPPROTO_TCP", "IPPROTO_ICMP"):
         try:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(layout, 1, 0))
-            line(f"SO_LINGER z {layout!r}", "przyjete")
+            socket.socket(socket.AF_INET, socket.SOCK_RAW, getattr(socket, name)).close()
+            line(name, "otwarty")
         except OSError as exc:
-            line(f"SO_LINGER z {layout!r}", f"OSError errno={exc.errno}: {exc.strerror}")
-    s.close()
+            line(name, f"{errno.errorcode.get(exc.errno, exc.errno)}: {exc.strerror}")
 
 
-def ipv6_support() -> None:
-    section("IPv6")
-    line("socket.has_ipv6", socket.has_ipv6)
-    try:
-        s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-    except OSError as exc:
-        line("AF_INET6", f"OSError errno={exc.errno}: {exc.strerror}")
-    else:
-        s.close()
-        line("AF_INET6", "OK")
+# ---------------------------------------------------------------------------
+# Skaner kontra rzeczywistość
+# ---------------------------------------------------------------------------
+
+
+def check_scanner(label: str, scan) -> bool:
+    """Skanuje porty o znanym stanie; True, jeśli wszystkie się zgadzają."""
+    truthful = True
+    for level in (3, 4, 5):
+        with server(accept) as open_port, server(accept_and_reset) as resetting:
+            expected = {open_port: "open", resetting: "open"}
+            expected.update((closed_port(), "closed") for _ in range(5))
+            options = ScanOptions(ports=list(expected), timing=TIMING_TEMPLATES[level])
+            started = time.perf_counter()
+            report = scan([Target(ip=LOCAL)], options)[0]
+            elapsed = time.perf_counter() - started
+        wrong = {
+            port: f"{report.portlist.get(port).state} ({report.portlist.get(port).reason})"
+            for port, state in expected.items()
+            if report.portlist.get(port).state.value != state
+        }
+        truthful &= not wrong
+        verdict = "zgodne" if not wrong else f"NIEPRAWDA: {wrong}, a miało być {expected}"
+        line(f"{label} -T{level}", f"{elapsed:.2f} s, sond {report.probes_sent}: {verdict}")
+    return truthful
 
 
 def main() -> int:
-    print("pynmap-basic — diagnostyka platformy")
-    section("system")
-    line("sys.platform", sys.platform)
-    line("sys.version", sys.version.split()[0])
-    line("os.name", os.name)
-    try:
-        line("os.uname().sysname", os.uname().sysname)
-    except AttributeError:
-        line("os.uname()", "niedostepne (Windows)")
+    sys.stdout.reconfigure(errors="replace")   # konsola może nie znać polskich liter
+    show_system()
+    show_connect_behaviour()
+    show_raw_sockets()
 
-    closed_port_errno()
-    scanner_sanity_check()
-    raw_socket_support()
-    selector_and_limits()
-    struct_layouts()
-    ipv6_support()
-    print()
-    print("Gotowe. Wklej całość do zgłoszenia.")
-    return 0
+    section("skaner kontra rzeczywistość")
+    truthful = check_scanner("-sT", connect_scan)
+    if is_root():
+        try:
+            truthful &= check_scanner("-sS", syn_scan)
+        except RawSocketError as exc:
+            line("-sS", f"odmowa: {exc}")
+    else:
+        line("-sS", "pominięte (wymaga roota)")
+
+    print("\nSkaner podaje prawdziwe stany portów." if truthful
+          else "\nSKANER PODAJE NIEPRAWDZIWE STANY PORTÓW na tym systemie.")
+    return 0 if truthful else 1
 
 
 if __name__ == "__main__":
