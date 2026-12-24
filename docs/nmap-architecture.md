@@ -1,10 +1,10 @@
-# Jak wygląda kod nmapa — architektura basic scan
+# Jak wygląda kod nmapa: od celu do stanu portu
 
 Analiza drzewa źródeł nmapa w wersji **7.993SVN** (commit `68739db`,
 2026-11-12, `github.com/nmap/nmap`).
 
-Celem jest zrozumienie, którędy przebiega ścieżka wykonania dla
-`nmap -sT` i `nmap -sS`, bo to właśnie ten fragment odtwarza `pynmap-basic`.
+Celem jest zrozumienie, którędy przebiega wykonanie `nmap -sT` i `nmap -sS`,
+od rozwinięcia celów po stan portu, bo tę część odtwarza `pynmap-basic`.
 
 ---
 
@@ -13,35 +13,35 @@ Celem jest zrozumienie, którędy przebiega ścieżka wykonania dla
 | Zakres | Linie |
 |---|---|
 | Główny katalog (105 plików `.cc` / `.h`) | ~59 300 |
-| Pliki istotne dla basic scan (13 plików, tabela niżej) | ~17 000 |
+| Pliki istotne dla skanu portów (13 plików, tabela niżej) | ~17 000 |
 | Wbudowane biblioteki (`libpcap`, `libdnet-stripped`, `liblua`, `libssh2`, `libpcre`, `libz`, `liblinear`, `libnetutil`) | dodatkowo dziesiątki tysięcy |
 
 nmap wozi własne, odchudzone kopie bibliotek (`libdnet-stripped`,
 `libpcap`), żeby zachować kontrolę nad zachowaniem na wszystkich
 platformach. To jedna z przyczyn rozmiaru drzewa.
 
-## 2. Pliki istotne dla basic scan
+## 2. Pliki istotne dla skanu portów
 
 | Plik | Linie | Rola | Odpowiednik w `pynmap` |
 |---|---|---|---|
-| `nmap.cc` | 2 902 | `main()`, parsowanie ~150 opcji, `getpts()` | `cli.py`, `ports.py` |
+| `nmap.cc` | 2 902 | `main()`, parsowanie ~150 opcji, `getpts()`, grupy hostów | `cli.py`, `ports.py`, `session.py` |
 | `scan_engine.cc` | 2 844 | `ultra_scan()` — wspólny silnik wszystkich skanów | `engine.py` |
 | `scan_engine.h` | 696 | `UltraScanInfo`, `HostScanStats`, `UltraProbe`, `GroupScanStats` | `engine.py` |
 | `scan_engine_connect.cc` | 664 | connect scan (`-sT`) | `scan_connect.py` |
-| `scan_engine_raw.cc` | 2 201 | skany na surowych pakietach (`-sS`, `-sU`, `-sA`, …) | `scan_syn.py` (tylko TCP SYN) |
+| `scan_engine_raw.cc` | 2 201 | skany na surowych pakietach (`-sS`, `-sU`, `-sA`, …) | `scan_raw.py` (siedem skanów TCP), `discovery.py` |
 | `timing.cc` | 796 | estymator RTT, okno zatłoczenia, `RateMeter` | `timing.py` |
 | `timing.h` | 254 | `timeout_info`, `scan_performance_vars`, `ultra_timing_vals` | `timing.py` |
-| `tcpip.cc` | 1 597 | budowanie i odbiór pakietów, pcap | `tcpip.py` |
+| `tcpip.cc` | 1 597 | budowanie i odbiór pakietów, pcap | `tcpip.py`, `bpf.py` |
 | `portlist.cc` | 967 | przechowywanie stanów portów | `ports.py` |
-| `targets.cc` | 622 | strumieniowanie celów, grupowanie | `targets.py` |
+| `targets.cc` | 622 | strumieniowanie celów, wykrywanie hostów | `targets.py`, `discovery.py` |
 | `TargetGroup.cc` | 204 | parsowanie `10.0.0-2.1-5`, CIDR | `targets.py` |
 | `Target.cc` | 555 | jeden cel: adresy, MAC, trasa, wyniki | `targets.py` |
 | `output.cc` | 2 699 | formaty normal / grepable / XML | `output.py` |
 
 **Obserwacja**: `scan_engine_connect.cc` ma tylko 664 linie, bo cała logika
 tempa, retransmisji i kolejkowania siedzi we wspólnym `scan_engine.cc`.
-Odtworzyłem ten sam podział: `scan_connect.py` (285 linii) zajmuje się
-socketami, a `engine.py` (287) trzyma stan skanu.
+Tutaj podział jest taki sam: `scan_connect.py` i `scan_raw.py` zajmują się
+gniazdami i pakietami, a kolejki, ponawianie i tempo są w `engine.py`.
 
 ---
 
@@ -70,7 +70,7 @@ main()                                  nmap.cc
 ```
 
 `pynmap-basic` też ma jedną pętlę dla wszystkich typów skanów:
-`UltraScan._run()` w `engine.py`. Podklasy (`ConnectScanner`, `SynScanner`)
+`UltraScan._run()` w `engine.py`. Podklasy (`ConnectScanner`, `RawScanner`)
 mówią tylko, jak wysłać sondę i jak zrozumieć odpowiedź:
 
 ```python
@@ -83,6 +83,22 @@ while self.incomplete:
     self._process_timeouts()                                       # processData
     self._reap(reports)                                            # removeCompletedHosts
 ```
+
+### Zanim ruszy skan portów
+
+`nmap_main()` nie wczytuje wszystkich celów naraz. Bierze blok do 4096 adresów
+(`PING_GROUP_SZ`), sprawdza, które żyją, i dopiero z żywych składa grupy do
+skanu portów. Dzięki temu `/16` nie zajmuje pamięci, a pierwsze wyniki widać
+szybko.
+
+Wykrywanie hostów to ten sam `ultra_scan()`, tylko elementem kolejki jest
+pytanie („echo", „SYN na 443"), a nie port. Pierwsza odpowiedź kończy pracę nad
+hostem. W sieci lokalnej nmap pyta przez ARP, także przy `-Pn`, bo i tak
+potrzebuje adresu MAC. RTT zmierzone przy okazji staje się początkowym
+timeoutem skanu portów.
+
+W `pynmap-basic` odpowiada za to `session.py` (bloki i grupy) oraz
+`discovery.py` (pytania).
 
 ---
 
@@ -232,25 +248,24 @@ Wszystkie te wartości są odwzorowane w `pynmap/timing.py`
 
 ## 6. Ciekawostki z kodu
 
-**Zaciemniona linia w parsowaniu `-T`** (`nmap.cc:1377`):
-
-```c
-p=optarg+1;*p=*p>'5'?*p:*(p-1)!=*p?'\0':*(p-1)='\0'==(*p-'1')?(error("%s",(char*)(k+8)),'5'):*p;
-```
-
-To żart autorów — obsługa `-T` zapisana celowo nieczytelnie. Nie ma
-odpowiednika w `pynmap` (u mnie to zwykły `choices=range(6)` w `argparse`).
+**Zaciemniona obsługa `-T`** (`nmap.cc:1377`). Autorzy zapisali ją żartem jako
+jedno wyrażenie z trzema zagnieżdżonymi operatorami `?:` i komunikatem
+wyciąganym ze środka innej zmiennej. Warto zerknąć na nią w źródle.
 
 **Skan samego siebie potrafi znaleźć port, którego nie ma.** Gdy jądro
 wybierze na port źródłowy dokładnie ten port, który badamy, `connect()`
 łączy gniazdo z nim samym. nmap porównuje więc adresy obu końców przy
 każdym otwartym porcie (`getsockname()` w `handleConnectResult()`).
 
-**`ENETDOWN` / `ENETRESET` / `ECONNABORTED` = `fatal()`.** nmap
-przerywa cały skan, uznając, że sieć padła i dalsze wyniki byłyby
-bezwartościowe. `pynmap-basic` jest tu łagodniejszy: traktuje nieznane
-`errno` jak brak odpowiedzi i kontynuuje — wolę skończyć skan
-z jednym portem oznaczonym `filtered` niż stracić całość.
+**`ENETDOWN` / `ENETRESET` / `ECONNABORTED` = `fatal()`.** nmap przerywa cały
+skan, uznając, że sieć padła i dalsze wyniki byłyby bezwartościowe.
+`pynmap-basic` jest łagodniejszy: nieznany błąd nie mówi nic o porcie, więc
+sonda jest ponawiana, a jeśli to pierwsza wiadomość o hoście, pomija się
+hosta i podaje powód. Pozostałe cele są skanowane dalej.
+
+**Wersja też ma znaczenie.** nmap 7.98 (Ubuntu 26.04) podaje wszystkie porty
+własnego adresu sieciowego maszyny jako `filtered`. Wersja 7.94 na tej samej
+maszynie podaje `closed`, zgodnie z prawdą. Znalazł to test porównawczy w CI.
 
 **Nie wysyłamy RST ręcznie.** Przy SYN scanie port źródłowy nie jest
 zabindowany, więc gdy przyjdzie `SYN/ACK`, jądro samo odpowiada `RST`

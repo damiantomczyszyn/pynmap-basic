@@ -1,116 +1,88 @@
 # pynmap-basic
 
-Nmapowy **basic scan** przepisany z C/C++ na Pythona — projekt edukacyjny
-z porównaniem obu implementacji.
-
-Zakres: **TCP connect scan (`-sT`)** i **TCP SYN scan (`-sS`)**, wraz
-z parsowaniem celów i portów, estymatorem RTT i oknem zatłoczenia
-odwzorowanymi z algorytmów nmapa (7.993SVN).
+Skaner portów **nmapa napisany od nowa w Pythonie**: te same opcje, te same
+algorytmy, bez zależności. Projekt edukacyjny, z drugą implementacją silnika
+w C do porównania.
 
 ```
-$ python3 -m pynmap -sS -p 22,443,2222,8080,8443,9999 -n --reason 127.0.0.1
-Starting pynmap-basic 0.1.0 ( https://github.com/damiantomczyszyn/pynmap-basic ) at 2026-11-14 07:56 CET
+$ sudo python3 -m pynmap -sS -T4 --reason -n -p 1-1100,3306 10.99.0.2
+Starting pynmap-basic 0.2.0 ( https://github.com/damiantomczyszyn/pynmap-basic ) at 2026-12-24 20:17 UTC
+pynmap-basic scan report for 10.99.0.2
+Host is up, received arp-response (0.00017s latency).
+Not shown: 1006 filtered tcp ports (no-response), 4 filtered tcp ports (admin-prohibited), 88 closed tcp ports (reset)
+PORT     STATE SERVICE REASON
+22/tcp   open  ssh     syn-ack ttl 64
+80/tcp   open  http    syn-ack ttl 64
+3306/tcp open  mysql   syn-ack ttl 64
+MAC Address: 82:3A:F3:F5:51:9C (Unknown)
 
-pynmap-basic scan report for 127.0.0.1
-Host is up (0.0003s latency).
-PORT      STATE           SERVICE           REASON
-22/tcp    closed          ssh               reset ttl 64
-443/tcp   closed          https             reset ttl 64
-2222/tcp  open            unknown           syn-ack ttl 64
-8080/tcp  open            http-proxy        syn-ack ttl 64
-8443/tcp  open            https-alt         syn-ack ttl 64
-9999/tcp  open            abyss             syn-ack ttl 64
-
-pynmap-basic done: 1 IP address (1 host up) scanned in 0.00 seconds
+pynmap-basic done: 1 IP address (1 host up) scanned in 3.75 seconds
 ```
 
----
-
-## Wypróbuj bez instalacji
-
-Trzy drogi, wszystkie darmowe, żadna nie wymaga klonowania repo:
-
-| Gdzie | Co dostajesz | Czego nie dostajesz |
-|---|---|---|
-| **[Demo w przeglądarce](https://damiantomczyszyn.github.io/pynmap-basic/)** | Estymator RTT, okno zatłoczenia i budowanie pakietów SYN, policzone przez ten sam kod przez Pyodide. Plus wynik ostatniego realnego skanu z CI. | Skanowania — przeglądarka nie ma socketów. |
-| **Codespaces** (`Code → Codespaces`) | Pełny skaner z `-sS` w terminalu w przeglądarce. Kontener ma `NET_RAW`, zbudowaną wersję C i nmapa do porównań. | Nic — to zwykły Linux. 120 core-godzin/mies. na koncie Free. |
-| **[GitHub Actions](https://github.com/damiantomczyszyn/pynmap-basic/actions)** | Realny skan nginxa i redisa w kontenerach, po IP mostka `docker0`. | Interaktywności — odpala się na push. |
-
-Dlaczego taki podział, a nie jeden hosting: skanera portów nie da się
-uruchomić na darmowym PaaS-ie. Brakuje `CAP_NET_RAW`, a skanowanie
-z infrastruktury dostawcy łamie regulamin. Szczegóły i mapa darmowych
-tierów: [`docs/darmowy-hosting.md`](docs/darmowy-hosting.md).
-
-### Co weryfikuje CI
-
-Na każdy push: `ruff`, `pytest` na Pythonie 3.10 i 3.13, testy jako root
-(włączają przypadki `-sS` na surowych socketach), build wersji C pod
-`-Wall -Wextra -Wpedantic` z zerową tolerancją na ostrzeżenia, przebieg pod
-AddressSanitizerem, a potem **realny test sieciowy**: nginx i redis stawiane
-w kontenerach i skanowane po IP mostka — czyli przez prawdziwy ARP, bridge
-i routing jądra, nie skrótem przez loopback. Build pada, jeśli
-którykolwiek port wyjdzie w innym stanie niż oczekiwany.
+Wyniki porównuje z prawdziwym nmapem test w CI:
+[Zgodność z nmapem](#zgodność-z-nmapem).
 
 ---
 
 ## ⚠️ Zanim uruchomisz
 
 **Skanuj wyłącznie hosty, których jesteś właścicielem albo na które masz
-pisemną zgodę właściciela.** Skanowanie obcej infrastruktury bez zgody
-może naruszać art. 267 k.k. (nieuprawniony dostęp do informacji) i
-regulaminy dostawców. Do nauki użyj własnego homelabu,
-`scanme.nmap.org` (host udostępniony przez autorów nmapa właśnie do tego
-celu, z limitem kilku skanów dziennie) albo celowo podatnych maszyn
-w izolowanej sieci.
+pisemną zgodę właściciela.** Skanowanie obcej infrastruktury bez zgody może
+naruszać art. 267 k.k. i regulaminy dostawców. Do nauki użyj własnego
+homelabu albo `scanme.nmap.org` (host udostępniony przez autorów nmapa
+właśnie do tego celu, z limitem kilku skanów dziennie).
 
-To narzędzie edukacyjne. Do pracy używaj nmapa — jest szybszy,
-przetestowany na milionach hostów i ma wszystkie tryby, których tu nie ma.
+To narzędzie edukacyjne. Do pracy używaj nmapa: jest przetestowany na
+milionach hostów i ma wszystkie tryby, których tu nie ma.
 
 ---
 
 ## Instalacja
 
-Nie ma zależności poza biblioteką standardową Pythona (3.10+).
+Wystarczy Python 3.10 lub nowszy. Nie ma żadnych zależności.
 
 ```bash
 git clone https://github.com/damiantomczyszyn/pynmap-basic.git
-cd pynmap-basic
-
-# uruchomienie bez instalacji
-python3 -m pynmap --help
-
-# albo instalacja w trybie edytowalnym
-pip install -e .
-pynmap --help
 ```
 
-### SYN scan bez roota
+```bash
+cd pynmap-basic && python3 -m pynmap --help
+```
 
-`-sS` wymaga `CAP_NET_RAW`. Zamiast `sudo` dla całego skanu:
+Można też zainstalować polecenie `pynmap` przez `pip install -e .`
+
+### Uprawnienia
+
+Bez uprawnień działają `-sT` i wykrywanie hostów przez `connect()`. Skany
+surowymi pakietami i ARP wymagają Linuksa oraz `CAP_NET_RAW`, czyli `sudo`
+albo polecenia poniżej. Bez podanego typu skanu program sam wybiera: `-sS`
+z uprawnieniami, `-sT` bez nich.
 
 ```bash
 sudo setcap cap_net_raw+ep "$(readlink -f "$(which python3)")"
 ```
 
-Uwaga: to nadaje uprawnienie **całemu interpreterowi**, więc każdy skrypt
-Pythona na tej maszynie będzie mógł otwierać surowe sockety. Na maszynie
-współdzielonej lepiej użyć `sudo` albo osobnego venv-a z własnym binarium.
-
-Bez tych uprawnień `-sT` działa normalnie i nie wymaga niczego.
+To nadaje uprawnienie **całemu interpreterowi**, więc każdy skrypt Pythona
+będzie mógł otwierać surowe sockety. Na maszynie współdzielonej lepsze jest
+`sudo`.
 
 ### Windows i macOS
 
-| | `-sT` | `-sS` |
-|---|---|---|
-| Linux | działa | wymaga `CAP_NET_RAW` |
-| macOS | działa | **niedostępny** |
-| Windows | działa | **niedostępny** |
+| | `-sT` | wykrywanie hostów | skany surowe (`-sS`, `-sA`, …) |
+|---|---|---|---|
+| Linux | działa | ARP, ICMP i TCP; bez uprawnień `connect()` | z `CAP_NET_RAW` |
+| Windows | działa | ARP w sieci lokalnej, dalej `connect()` | **niedostępne** |
+| macOS | działa | `connect()` | **niedostępne** |
 
-`-sS` działa tylko na Linuksie i gdzie indziej od razu odmawia, z podaniem
-powodu. Uprawnienia administratora nic tu nie zmieniają: Windows blokuje
-wysyłanie segmentów TCP przez surowe sockety, a macOS nie przekazuje im
-odebranych, więc każdy port wychodziłby jako `filtered`. nmap używa na tych
-systemach Npcapa i `/dev/bpf`.
+Poza Linuksem skany surowe od razu odmawiają, z podaniem powodu. Uprawnienia
+administratora nic tu nie zmieniają: Windows blokuje wysyłanie segmentów TCP
+przez surowe sockety, a macOS nie przekazuje im odebranych, więc każdy port
+wychodziłby jako `filtered`. nmap używa na tych systemach Npcapa i `/dev/bpf`.
+
+Wykrywanie przez `connect()` pyta porty 80 i 443. Host, który blokuje oba,
+wygląda na martwy, tak samo jak w nmapie bez uprawnień. `-Pn` skanuje go mimo
+to, a `-PS22,8080` pyta inne porty. Na Windowsie w sieci lokalnej tego problemu
+nie ma, bo o adres MAC pytamy tam przez funkcję systemową `SendARP`.
 
 Na Windowsie `-sT` wyłącza ponawianie SYN przez system. Windows ponawia SYN
 także po odmowie, więc `connect()` do zamkniętego portu zgłasza błąd dopiero
@@ -118,141 +90,156 @@ po dwóch sekundach (zmierzone: 2005–2030 ms, bez ponowień 0,1–0,2 ms). Ska
 tyle nie czeka i zamknięty port wychodziłby jako `filtered`. Wymaga to Windows
 10 1709 lub nowszego; na starszym zamknięte porty mogą wyglądać na filtrowane.
 
-Oba zachowania sprawdza CI na prawdziwym Windowsie i macOS. Jeśli u Ciebie
-wynik się nie zgadza, uruchom:
+CI sprawdza to na prawdziwym Windowsie i macOS. Jeśli u Ciebie wynik się nie
+zgadza, uruchom diagnostykę. Mierzy, co system zgłasza dla `connect()`,
+i skanuje na `localhost` porty, których stan sama ustawiła:
 
 ```bash
 python3 ci/platform_probe.py
 ```
 
-Skrypt mierzy, co system zgłasza dla `connect()`, i skanuje porty, których
-stan sam ustawił. Nie wymaga uprawnień i nie wysyła pakietów poza `localhost`.
-
 ---
 
 ## Użycie
 
-Flagi nazwane jak w nmapie, więc polecenia przekładają się 1:1:
+Opcje nazywają się jak w nmapie, więc polecenia przekładają się wprost. Domyślnie
+program robi to samo co nmap: sprawdza, czy host żyje, i skanuje 1000
+najpopularniejszych portów.
 
 ```bash
-# connect scan, konkretne porty
-python3 -m pynmap -sT -p 22,80,443 192.168.1.10
+# które hosty żyją w sieci domowej
+sudo python3 -m pynmap -sn 192.168.1.0/24
 
-# SYN scan, pierwsze 1000 portów, tylko otwarte, agresywny timing
+# otwarte porty na całej sieci, szybko
 sudo python3 -m pynmap -sS -p 1-1000 --open -T4 192.168.1.0/24
 
-# top 100 portów z powodem przypisania stanu
-python3 -m pynmap --top-ports 100 --reason 192.168.1.10
+# to samo na Windowsie albo bez uprawnień
+python3 -m pynmap -sT -p 1-1000 --open -T4 192.168.1.0/24
 
-# pełny zakres, bez losowania kolejności, zapis do JSON
-python3 -m pynmap -sT -p - -r -oJ wynik.json 192.168.1.10
+# jeden host, wszystkie porty
+python3 -m pynmap -sT -p- 192.168.1.10
 
-# zakresy w oktetach i wykluczenia
-python3 -m pynmap -sT -p 445 10.0.1-3.1-50 --exclude 10.0.2.15
+# delikatnie: urządzenie IoT, które gubi się przy szybkim skanie
+python3 -m pynmap -sT -F --max-rate 20 192.168.1.42
 
-# wymuszony port źródłowy (obejście reguł firewalla typu "allow from :53")
-sudo python3 -m pynmap -sS -g 53 -p 1-100 192.168.1.10
+# co przepuszcza firewall
+sudo python3 -m pynmap -sA -p 1-1024 --reason 192.168.1.1
+
+# raport dla innych narzędzi, np. ndiff albo python-libnmap
+sudo python3 -m pynmap -sS -oA raport 192.168.1.10
 ```
 
-### Najważniejsze opcje
-
-| Opcja | Znaczenie |
+| Grupa | Opcje |
 |---|---|
-| `-sT` / `-sS` | connect scan / SYN scan (domyślnie: `-sS` dla roota, `-sT` inaczej) |
-| `-p SPEC` | `80`, `1-1024`, `22,80,443`, `-` (wszystkie), `http,ssh` |
-| `--top-ports N` | N najczęstszych portów TCP |
-| `-T0..-T5` | szablon timingowy (0 paranoid … 5 insane, domyślnie 3) |
-| `--open` | pokaż tylko porty otwarte |
-| `--reason` | pokaż, dlaczego przypisano dany stan |
-| `-v` | nie zwijaj stanów w wyjściu (pokaż każdy port osobno) |
-| `-r` | nie losuj kolejności portów |
-| `-n` | bez odwrotnego DNS |
-| `--max-retries N` | limit retransmisji |
-| `--host-timeout CZAS` | np. `30s`, `5m` |
-| `--scan-delay CZAS` | minimalna przerwa między sondami |
-| `-g PORT` / `-S IP` | wymuszony port / adres źródłowy (`-sS`) |
-| `--services PLIK` | własna baza `nmap-services` (błąd, jeśli nieczytelna) |
-| `-oN` / `-oG` / `-oJ` | zapis: normal / grepable / JSON |
+| Cele | `10.0.0.1`, `10.0.0.0/24`, `10.0.0-3.1-50`, `nazwa.pl/28`, `-iL`, `--exclude`, `--excludefile`, `-6`, `-n`, `-R`, `--resolve-all` |
+| Wykrywanie hostów | `-sn`, `-sL`, `-Pn`, `-PE`, `-PP`, `-PS`, `-PA`, `--disable-arp-ping` |
+| Typ skanu | `-sS`, `-sT`, `-sA`, `-sW`, `-sF`, `-sN`, `-sX`, `-sM`, `--scanflags` |
+| Porty | `-p`, `-F`, `--top-ports`, `--exclude-ports`, `-r` |
+| Tempo | `-T0`…`-T5`, `--min-rate`, `--max-rate`, `--max-retries`, `--host-timeout`, `--scan-delay`, `--max-scan-delay`, `--{initial,min,max}-rtt-timeout`, `--{min,max}-parallelism`, `--{min,max}-hostgroup` |
+| Pakiety | `-g`, `-S`, `--ttl` |
+| Wyjście | `--open`, `--reason`, `-v`, `-oN`, `-oG`, `-oX`, `-oJ`, `-oA`, `--append-output` |
 
-Pełna lista: `python3 -m pynmap --help`.
+Opis każdej: `python3 -m pynmap --help`. Znaczenie stanów i powodów:
+[`docs/port-states.md`](docs/port-states.md).
 
-### Baza usług
-
-Domyślnie używana jest wbudowana lista dobrze znanych portów. Jeśli masz
-zainstalowanego nmapa, `pynmap` automatycznie wczyta jego `nmap-services`
-— wtedy `--top-ports` daje **dokładnie** te same porty co nmap. Można też
-wskazać plik ręcznie:
-
-```bash
-python3 -m pynmap --services /usr/share/nmap/nmap-services --top-ports 1000 cel
-# albo przez zmienną środowiskową
-PYNMAP_SERVICES=/usr/share/nmap/nmap-services python3 -m pynmap --top-ports 1000 cel
-```
-
-Plik `nmap-services` **nie jest** częścią tego repozytorium — jest objęty
-licencją nmapa.
+**Baza usług.** Nazwy usług i kolejność `--top-ports` pochodzą z pliku
+`nmap-services`, jeśli w systemie jest nmap, a bez niego z wbudowanej listy
+176 portów. Plik nmapa nie jest częścią tego repozytorium, bo ma własną
+licencję. Inny plik można wskazać opcją `--services`. Nazwy producentów kart
+sieciowych też pochodzą z plików systemowych, a bez nich przy adresie MAC jest
+`(Unknown)`.
 
 ---
 
-## Struktura projektu
+## Zgodność z nmapem
+
+`ci/nmap_diff.py` stawia odizolowaną sieć z hostem, którego porty zachowują
+się na rozmaite sposoby (usługi, RST, DROP, osiem rodzajów REJECT), uruchamia
+nmapa i pynmap **tymi samymi poleceniami** i porównuje wyniki `-oX`: stan
+i powód każdego portu, wykryte hosty, rozwinięte cele i listy portów oraz czas.
+Sprawdza też nasz XML ze schematem nmapa (`nmap.dtd`).
+
+**32 z 32 scenariuszy zgodne**, zarówno z nmapem 7.94, jak i 7.98. Test chodzi
+w CI, a skan wyraźnie wolniejszy niż w nmapie też go oblewa.
+
+| Skan (czas w sekundach) | nmap | pynmap |
+|---|---|---|
+| `-sS -T4 -p 1-1200`, 1000 portów za DROP | 3,7 | 3,7 |
+| `-sS -T3`, 100 cichych portów, bez pingu | 21,1 | 21,0 |
+| `-sn` na `/24` (ARP) | 1,9 | 1,2 |
+| `-sS -p 1-1000 --open -T4` na `/24` | 5,4 | 4,6 |
+
+Świadome różnice:
+
+- port, który przyjmuje połączenie i od razu je zrywa, jest w `-sT` otwarty
+  (nmap pisze „Strange read error" i ponawia),
+- `--max-rate` nie pozwala nadrabiać dłuższej ciszy jedną serią pakietów,
+- błędne `--scanflags` to błąd, a nie pakiety bez flag,
+- adres podany dwa razy jest skanowany raz,
+- `-oX` podpisuje się jako `pynmap-basic`, a nie `nmap` (jedyne odstępstwo
+  od `nmap.dtd`),
+- Ctrl+C wypisuje to, co już zmierzono.
+
+---
+
+## Wypróbuj bez instalacji
+
+| Gdzie | Co dostajesz | Czego nie dostajesz |
+|---|---|---|
+| **[Demo w przeglądarce](https://damiantomczyszyn.github.io/pynmap-basic/)** | Estymator RTT, okno zatłoczenia i budowanie pakietów SYN, policzone przez ten sam kod przez Pyodide. Plus wynik ostatniego skanu z CI. | Skanowania: przeglądarka nie ma socketów. |
+| **Codespaces** (`Code → Codespaces`) | Pełny skaner z `-sS` w terminalu w przeglądarce. | Nic, to zwykły Linux. 120 core-godzin/mies. na koncie Free. |
+| **[GitHub Actions](https://github.com/damiantomczyszyn/pynmap-basic/actions)** | Skan nginxa i redisa w kontenerach oraz porównanie z nmapem. | Interaktywności: odpala się na push. |
+
+Dlaczego nie zwykły hosting: [`docs/darmowy-hosting.md`](docs/darmowy-hosting.md).
+
+---
+
+## Jak to działa
+
+```
+cele ─> wykrywanie hostów ─> odwrotny DNS ─> skan portów ─> raport hosta
+        ARP / ICMP / TCP     tylko żywe      grupami
+```
+
+Jeden silnik (`engine.py`) kolejkuje sondy, ponawia je i steruje tempem.
+Rodzaje skanów mówią mu tylko, jak wysłać sondę i jak zrozumieć odpowiedź.
 
 ```
 pynmap/
-  constants.py     stany portów, powody, flagi TCP, limity   <- portlist.h, portreasons.h, nmap.h
-  timing.py        estymator RTT + okno zatłoczenia (AIMD)    <- timing.h, timing.cc
-  targets.py       parsowanie celów: CIDR, zakresy, DNS       <- Target.cc, TargetGroup.cc
-  ports.py         parsowanie -p + przechowywanie wyników     <- portlist.cc, getpts()
-  services.py      nazwy usług, --top-ports                   <- nmap-services, gettoppts()
-  tcpip.py         budowanie/parsowanie IP, TCP, ICMP         <- tcpip.cc, libnetutil/
-  engine.py        wspólny silnik: kolejki, cwnd, retransmisje <- scan_engine.cc/.h
-  scan_connect.py  connect scan przez selectors               <- scan_engine_connect.cc
-  scan_syn.py      SYN scan na surowych socketach             <- scan_engine_raw.cc
-  output.py        formaty normal / grepable / JSON           <- output.cc
-  cli.py           parsowanie opcji                            <- nmap.cc
+  cli.py           opcje wiersza poleceń                       <- nmap.cc
+  session.py       przebieg skanu, grupy hostów                <- nmap_main()
+  targets.py       cele: CIDR, zakresy, DNS                    <- TargetGroup.cc, targets.cc
+  discovery.py     wykrywanie hostów: ARP, ICMP, TCP           <- targets.cc
+  engine.py        kolejki, retransmisje, tempo                <- scan_engine.cc
+  timing.py        estymator RTT, okno zatłoczenia             <- timing.cc
+  scan_connect.py  -sT przez nieblokujące connect()            <- scan_engine_connect.cc
+  scan_raw.py      -sS -sA -sW -sF -sN -sX -sM                 <- scan_engine_raw.cc
+  tcpip.py bpf.py  budowanie i czytanie pakietów, filtr jądra  <- tcpip.cc, libnetutil/
+  output.py        ekran, -oN, -oG, -oX, -oJ                   <- output.cc
+  ports.py services.py vendors.py constants.py winsock.py
 
-c_reference/
-  connect_scan.c   ten sam algorytm w C11 — do porównania
-  Makefile         make | make debug | make asan
-
-docs/
-  nmap-architecture.md   jak zbudowany jest kod nmapa, ścieżka wykonania
-  c-vs-python.md         porównanie: wydajność, konstrukcje, wnioski
-  port-states.md         tablice decyzyjne errno/flagi -> stan portu
-  rozszerzenia.md        plan dojścia do nmapa: tryby, fazy, koszty
-
-tests/                   349 testów (pytest)
+c_reference/       silnik -sT w C11, do porównania
+ci/                porównanie z nmapem, skan kontenerów, diagnostyka systemu
+docs/              architektura nmapa, stany portów, C a Python, plan rozwoju
+tests/             testy (pytest); simnet.py to symulowana sieć z wirtualnym zegarem
 ```
 
----
+Od czego zacząć czytanie: [`docs/nmap-architecture.md`](docs/nmap-architecture.md)
+opisuje silnik nmapa, a nagłówek `engine.py` drogę portu przez kolejki.
 
-## Porównanie z C
+### Python a C
 
-Repo zawiera **drugą implementację tego samego algorytmu w C11**
-(`c_reference/connect_scan.c`) — napisaną od zera, nie skopiowaną z nmapa.
-Te same stałe, ta sama tabela `errno`, ten sam estymator RTT, to samo okno
-zatłoczenia. Różni się tylko językiem, więc wyniki są identyczne:
+`c_reference/connect_scan.c` to silnik `-sT` napisany drugi raz w C11: te same
+zasady i stałe, te same wyniki.
 
-```bash
-make -C c_reference
-./c_reference/connect_scan 127.0.0.1 22,80,443 --reason
-python3 -m pynmap -sT -p 22,80,443 -n --reason 127.0.0.1
-```
-
-Pomiary (1024 porty na `127.0.0.1`, `-T4`):
-
-| Metryka | C | Python | Stosunek |
+| `-sT -T4` na `127.0.0.1` | C | Python | nmap |
 |---|---|---|---|
-| Sam skan | ~8 ms | ~18–20 ms | ~2,3× |
-| Cały proces | ~12 ms | ~90 ms | ~7× |
-| LOC (bez komentarzy) | 634 | 285 (`scan_connect.py`) + moduły wspólne | — |
+| 1024 porty, cały proces | 6 ms | 111 ms | 25 ms |
+| 65 535 portów, sam skan | 0,31 s | 2,3 s | 0,38 s |
 
-Wniosek, który był dla mnie najciekawszy: **pętla skanowania jest
-syscall-bound, nie CPU-bound** — czas idzie na `socket()`/`connect()`/
-`select()`, a te kosztują tyle samo w obu językach. Prawdziwa przewaga C
-to narzut startu (~70 ms interpretera) i zużycie pamięci, a nie szybkość
-samej pętli.
-
-Szczegóły, przykłady kodu i wnioski: [`docs/c-vs-python.md`](docs/c-vs-python.md).
+W prawdziwej sieci ta różnica znika, bo o czasie decydują timeouty i RTT
+(patrz tabela wyżej).
+Szczegóły: [`docs/c-vs-python.md`](docs/c-vs-python.md).
 
 ---
 
@@ -260,74 +247,35 @@ Szczegóły, przykłady kodu i wnioski: [`docs/c-vs-python.md`](docs/c-vs-python
 
 ```bash
 pip install pytest
-python3 -m pytest tests/ -v
 ```
 
-349 testów. Pokrywają m.in.:
+```bash
+python3 -m pytest tests/
+```
 
-- zgodność estymatora RTT z wzorami z `timing.cc` (łącznie z zachowaniem
-  przesunięć bitowych na liczbach ujemnych),
-- parametry AIMD: slow start, congestion avoidance, `drop` vs `drop_group`,
-  limit `cc_scale`,
-- wartości szablonów `-T0..-T5`,
-- parsowanie `-p` i specyfikacji celów wraz z przypadkami błędnymi,
-- poprawność sum kontrolnych IP i TCP (weryfikacja „suma nad danymi
-  z sumą = 0"),
-- pełną tabelę `errno` → stan portu,
-- retransmisje: ponawianie do limitu, potem `filtered`,
-- skan end-to-end na prawdziwym listenerze lokalnym,
-- zwijanie stanów w wyjściu (`Not shown:`) wraz z regresją wydajnościową,
-- czekanie na `--scan-delay` bez kręcenia się na 100% CPU — w helperze
-  **oraz** w obu silnikach, bo testowanie mutacyjne pokazało, że sama
-  delegacja nie miała pokrycia,
-- pominięcie hosta, gdy `socket()` zawiedzie (np. wyłączony IPv6),
-- warstwę CLI: `-p ""`, `--top-ports 0` i ujemne `--min/--max-parallelism`
-  muszą być błędem, a nie cichym skanem domyślnych 100 portów albo pętlą
-  bez wyjścia,
-- że `--host-timeout` nie dopisuje wymyślonych stanów portom, do których
-  nie poszła żadna sonda — ale też że **nie gubi** tych, które zmierzył,
-- że jedna fala timeoutów zwija okno zatłoczenia raz, a nie raz na sondę,
-- że grupowe okno jest rozdawane po hostach rotacyjnie, a nie zawsze od
-  pierwszego z listy,
-- że grupowe okno zatłoczenia faktycznie rośnie, a nie stoi na wartości
-  początkowej,
-- że prefiks protokołu w `-p` jest „lepki" (`U:53,80` to dwa porty UDP, jak
-  w nmapie, a nie skan TCP/80),
-- że własna sonda SYN wrócona po loopbacku nie jest liczona jako odpowiedź
-  (`-g 9 -p 9` na zamkniętym porcie nie może dać `open`),
-- że trwały brak deskryptorów kończy hosta, a nie zapętla skan,
-- że wartości idące do pól nagłówka (`--ttl`, `-g`, `-S`) są walidowane,
-  zamiast kończyć skan tracebackiem,
-- że `SO_ERROR == 0` bez faktycznego połączenia **nie** daje `open` —
-  pomiar na Windowsie pokazał dokładnie taki przypadek.
+Testy surowych socketów są pomijane bez `CAP_NET_RAW`. Porównanie z nmapem
+wymaga roota oraz pakietów `nmap`, `nftables` i `iproute2`:
 
-Testy SYN scanu wymagające `CAP_NET_RAW` są automatycznie pomijane bez
-uprawnień, więc `pytest` przechodzi też na zwykłym koncie.
+```bash
+sudo python3 ci/nmap_diff.py
+```
+
+Na każdy push CI uruchamia testy na Linuksie (Python 3.10 i 3.13, zwykły
+użytkownik i root), Windowsie i macOS, porównanie z nmapem, skan prawdziwych
+usług w kontenerach oraz kompilację wersji C z AddressSanitizerem.
 
 ---
 
 ## Czego tu nie ma
 
-`pynmap-basic` to podzbiór dwóch z dwunastu trybów skanowania nmapa, bez
-żadnego z systemów detekcji. Brakuje:
+- skanu UDP (`-sU`), SCTP i protokołów IP, idle scanu,
+- wykrywania wersji (`-sV`) i systemu (`-O`), skryptów NSE,
+- IPv6 w skanach surowych (`-sT` obsługuje oba protokoły),
+- skanów surowych poza Linuksem,
+- fragmentacji, wabików i innych technik unikania wykrycia.
 
-- libpcap i filtrów BPF (filtrujemy w Pythonie — wolniej przy dużym ruchu)
-- host discovery (`-sn`), czyli zawsze działamy jak `-Pn`
-- detekcji usług i wersji (`-sV`) oraz OS fingerprintingu (`-O`)
-- NSE (skryptów Lua)
-- UDP, ACK, FIN/NULL/Xmas, idle scan
-- IPv6 w SYN scanie (`-sT` obsługuje oba)
-- rate limitingu (`--min-rate` / `--max-rate`)
-- wysyłania ramek ethernetowych i ARP
-- `-sS` na Windowsie — system blokuje wysyłanie segmentów TCP przez surowe
-  sockety od XP SP2, niezależnie od praw administratora, więc byłby potrzebny
-  Npcap (tak jak w nmapie). `-sT` na Windowsie działa.
-- wyjścia XML (`-oX`) — mamy JSON
-
-Pełna lista z uzasadnieniem: [`docs/c-vs-python.md`](docs/c-vs-python.md#4-czego-wersja-w-pythonie-nie-ma).
-
-Co z tego i w jakiej kolejności ma dojść — razem z kosztem każdego kroku
-i tym, co odblokowuje — opisuje [`docs/rozszerzenia.md`](docs/rozszerzenia.md).
+Program na opcję nmapa, której nie zna, odpowiada, czego mu brakuje. Plan
+rozwoju: [`docs/rozszerzenia.md`](docs/rozszerzenia.md).
 
 ---
 
@@ -336,19 +284,17 @@ i tym, co odblokowuje — opisuje [`docs/rozszerzenia.md`](docs/rozszerzenia.md)
 Kod w tym repozytorium: **MIT** (patrz [`LICENSE`](LICENSE)).
 
 Napisany od zera. Z nmapa pochodzą **algorytmy i stałe** (estymator RTT,
-parametry AIMD, tabele `errno` i ICMP → stan portu), odtworzone na
-podstawie analizy publicznie dostępnych źródeł i udokumentowane
-odwołaniami do plików i linii. Żaden kod źródłowy nmapa nie został
-skopiowany, podobnie jak żaden z jego plików danych (`nmap-services`).
+zasady retransmisji i sterowania tempem, tabele `errno` i ICMP → stan portu),
+odtworzone na podstawie publicznie dostępnych źródeł. Żaden kod źródłowy
+nmapa nie został skopiowany, podobnie jak żaden z jego plików danych.
 
-nmap jest objęty własną licencją (NPSL) — zobacz
-[nmap.org/npsl](https://nmap.org/npsl/).
+nmap ma własną licencję (NPSL): [nmap.org/npsl](https://nmap.org/npsl/).
 
 ## Źródła
 
-- `https://github.com/nmap/nmap` — źródła nmapa (7.993SVN, commit `68739db`)
+- `https://github.com/nmap/nmap` — źródła nmapa
 - `https://nmap.org/book/man-port-scanning-techniques.html` — techniki skanowania
 - `https://nmap.org/book/man-performance.html` — timing i wydajność
+- RFC 9293 (TCP), RFC 792 (ICMP), RFC 826 (ARP)
 - RFC 6298 — algorytm RTO w TCP (Jacobson/Karels)
 - RFC 5681 — slow start i congestion avoidance
-- RFC 1071 — suma kontrolna internetowa

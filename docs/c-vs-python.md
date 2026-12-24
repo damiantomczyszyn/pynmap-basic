@@ -1,122 +1,90 @@
-# C vs Python — porównanie implementacji skanera portów
+# C a Python: ten sam skaner w dwóch językach
 
-Dokument porównuje trzy implementacje tego samego algorytmu (TCP connect scan):
+W repozytorium są dwie implementacje silnika `-sT`: `pynmap/` w Pythonie
+i `c_reference/connect_scan.c` w C11. Mają te same stałe, tę samą tabelę
+`errno` → stan portu, ten sam estymator RTT i te same zasady retransmisji,
+więc różnice w kodzie wynikają z języka, a nie z projektu.
 
-| Implementacja | Język | Pliki | LOC (bez komentarzy) |
+| Implementacja | Język | Linie kodu* | Zakres |
 |---|---|---|---|
-| **nmap** (oryginał) | C++ | `scan_engine*.cc`, `timing.cc`, `tcpip.cc`, … | ~17 000 w plikach odpowiadających zakresowi, ~59 000 w całym drzewie |
-| **`c_reference/connect_scan.c`** | C11 | 1 plik | 634 |
-| **`pynmap/`** | Python 3.10+ | 13 modułów | 2 450 (z czego `scan_connect.py` = 285) |
+| **nmap** (oryginał) | C++ | ~17 000 w plikach o podobnym zakresie, ~59 000 w głównym katalogu | wszystko |
+| **`c_reference/connect_scan.c`** | C11 | 736 | `-sT`, jeden host, IPv4 |
+| **`pynmap/`** | Python 3.10+ | 3 727 w 18 modułach | [README](../README.md#użycie) |
+| z tego silnik `-sT` | | 1 425 | `engine`, `scan_connect`, `timing`, `ports`, `constants` |
 
-Wersja C w tym repo jest napisana od zera specjalnie do porównania: ten sam
-algorytm, te same stałe, ta sama tabela `errno` → stan portu, ten sam
-estymator RTT i to samo okno zatłoczenia. Różni się **tylko językiem**, więc
-różnice w kodzie są różnicami językowymi, a nie projektowymi.
+\* dla C i Pythona bez komentarzy, pustych linii i docstringów; dla nmapa
+wszystkie linie.
+
+Wersji w Pythonie nie należy czytać jako „dwa razy dłuższa niż C". Obsługuje
+grupy hostów, IPv6, Windows, pingi czasowe i skany surowe, a wersja w C żadnej
+z tych rzeczy.
 
 ---
 
-## 1. Wyniki są identyczne
+## 1. Wydajność
 
-```
-$ ./c_reference/connect_scan 127.0.0.1 2222,8080,8443,9999,7777,1234 --reason
-PORT      STATE       REASON
-1234/tcp  closed      conn-refused
-2222/tcp  open        syn-ack
-7777/tcp  closed      conn-refused
-8080/tcp  open        syn-ack
-8443/tcp  open        syn-ack
-9999/tcp  open        syn-ack
+`127.0.0.1`, wszystkie porty zamknięte, `-T4`, bez wykrywania hostów. Kontener
+z Linuksem, Python 3.13.18, gcc 13.3 `-O2`, nmap 7.94, mediana z 15 przebiegów
+(z 5 dla 65 535 portów).
 
-$ python3 -m pynmap -sT -p 2222,8080,8443,9999,7777,1234 -n --reason 127.0.0.1
-PORT      STATE           SERVICE           REASON
-1234/tcp  closed          hotline           conn-refused
-2222/tcp  open            unknown           syn-ack
-7777/tcp  closed          cbt               conn-refused
-8080/tcp  open            http-proxy        syn-ack
-8443/tcp  open            https-alt         syn-ack
-9999/tcp  open            abyss             syn-ack
-```
+| | C | pynmap `-sT` | pynmap `-sS` | nmap `-sT` |
+|---|---|---|---|---|
+| 1024 porty, sam skan | 5 ms | 20 ms | 26 ms | 20 ms |
+| 1024 porty, cały proces | 6 ms | 111 ms | 117 ms | 25 ms |
+| 65 535 portów, sam skan | 0,31 s | 2,3 s | 1,7 s | 0,38 s |
 
-To jest warunek wstępny całego porównania — gdyby wyniki się różniły,
-porównywalibyśmy dwa różne algorytmy.
+Na pętli lokalnej, gdzie odpowiedź przychodzi natychmiast, liczy się tylko
+koszt obsługi jednej sondy i Python jest **4–8 razy wolniejszy**. Przy krótkich
+skanach dochodzi start: z ok. 80 ms na uruchomienie i importy sam interpreter
+zajmuje 12.
 
----
+W sieci ta różnica znika, bo prawie cały czas to czekanie. Skan 1000 portów
+za firewallem trwa 3,7 s i w nmapie, i w pynmap.
 
-## 2. Wydajność
-
-Pomiary: 1024 porty na `127.0.0.1`, wszystkie `closed`, `-T4`, bez retransmisji.
-Maszyna: kontener Linux, Python 3.13.18, gcc `-O2`.
-
-| Metryka | C | Python | Stosunek |
-|---|---|---|---|
-| Sam skan (pętla select) | **~8 ms** | ~18–20 ms | **~2,3×** |
-| Cały proces (start → wynik) | **~12 ms** | ~90 ms | **~7×** |
-| Start interpretera + importy | — | ~70 ms | — |
-
-### Wniosek, który jest nieintuicyjny
-
-**Pętla skanowania jest syscall-bound, nie CPU-bound.** Czas idzie na
-`socket()`, `connect()`, `select()`, `getsockopt()`, `close()` — a te kosztują
-tyle samo w obu językach, bo to to samo jądro. Python traci ~2,3× na obsłudze
-pętli i tworzeniu obiektów, nie na I/O.
-
-Prawdziwa przewaga C w tym zadaniu to **narzut startu**: ~70 ms na uruchomienie
-interpretera i import modułów. Przy skanie jednego hosta to dominuje; przy
-skanie `/16` przez 20 minut jest nieistotne.
-
-### Kiedy różnica naprawdę boli
-
-| Scenariusz | Co dominuje | Czy Python wystarcza |
+| Scenariusz | O czasie decyduje | Czy Python wystarcza |
 |---|---|---|
-| 1 host, 100 portów | start interpretera | tak, ale narzut widoczny |
-| 1 host, 65535 portów | syscalle + pętla | tak |
-| /24, top 1000 portów | sieć i timeouty | tak, z dużym zapasem |
-| /16, pełny zakres, pakiety raw | przepustowość pakietów | **nie** — tu C/pcap wygrywa jakościowo |
-| Skan z rate 10k+ pakietów/s | koszt na pakiet | **nie** — `masscan`/nmap z pcap |
+| 1 host, 100 portów | start interpretera | tak |
+| `/24`, 1000 portów | timeouty i RTT | tak, czasy jak w nmapie |
+| wykrywanie 4096 hostów | w symulacji po równo sieć (22 s) i procesor (19 s) | tak, to już granica |
+| dziesiątki tysięcy pakietów na sekundę | koszt jednego pakietu | **nie**, to zadanie dla nmapa albo `masscan` |
 
-Dlatego nmap jest w C++: nie dla skanu jednego hosta, ale dla skanów, gdzie
-koszt na pakiet decyduje o tym, czy skan trwa godzinę czy tydzień.
+Złożoność algorytmu waży więcej niż język. Pierwsza wersja pętli oglądała
+wszystkie hosty przy każdym obrocie i dla 4096 hostów zużywała ponad 110 s
+procesora. Ograniczenie zbioru roboczego do 512 hostów i pomijanie tych, które
+nic nie mają do zrobienia, dało 19 s w tym samym języku.
 
 ---
 
-## 3. Różnice w konstrukcjach języka
+## 2. Różnice w konstrukcjach języka
 
-### 3.1 Tabela `errno` → stan portu
+### 2.1 Tabela `errno` → stan portu
 
-Ta sama logika, dwie zupełnie różne objętości.
-
-**C** — musi być funkcja ze `switch`, bo C nie ma literałów map:
+**C** nie ma literałów map, więc tabela jest kodem, a dwie wartości wracają
+przez wskaźniki:
 
 ```c
 static void classify_errno(int code, port_state_t *state, reason_t *reason)
 {
     switch (code) {
-    case 0:
-    case EISCONN:
-        *state = PORT_OPEN;      *reason = ER_CONACCEPT;       break;
     case ECONNREFUSED:
         *state = PORT_CLOSED;    *reason = ER_CONREFUSED;      break;
     case EACCES:
     case EPERM:
         *state = PORT_FILTERED;  *reason = ER_ADMINPROHIBITED; break;
-    /* ... 6 kolejnych przypadków ... */
+    /* ... */
     default:
         *state = PORT_UNKNOWN;   *reason = ER_UNKNOWN;         break;
     }
 }
 ```
 
-Zwrot przez wskaźniki, bo C nie zwraca krotek. 25 linii.
-
-**Python** — dane zamiast kodu:
+W **Pythonie** tabela jest danymi:
 
 ```python
 _ERRNO_MAP: dict[int, tuple[PortState, Reason]] = {
-    0:                  (PortState.OPEN,     Reason.CONACCEPT),
-    errno.EISCONN:      (PortState.OPEN,     Reason.CONACCEPT),
-    errno.ECONNREFUSED: (PortState.CLOSED,   Reason.CONREFUSED),
-    errno.EACCES:       (PortState.FILTERED, Reason.ADMINPROHIBITED),
-    errno.EPERM:        (PortState.FILTERED, Reason.ADMINPROHIBITED),
+    errno.ECONNREFUSED: (PortState.CLOSED, Reason.CONREFUSED),
+    errno.EACCES: (PortState.FILTERED, Reason.ADMINPROHIBITED),
+    errno.EPERM: (PortState.FILTERED, Reason.ADMINPROHIBITED),
     # ...
 }
 
@@ -124,142 +92,86 @@ def classify_connect_errno(code: int) -> tuple[PortState, Reason]:
     return _ERRNO_MAP.get(code, (PortState.UNKNOWN, Reason.UNKNOWN))
 ```
 
-12 linii i tabela jest danymi — da się ją wypisać, przetestować parametrycznie
-(`@pytest.mark.parametrize`) albo wygenerować. W C `switch` jest kodem i nie da
-się go iterować.
+Dane można sprawdzić testem parametrycznym, wypisać albo rozszerzyć w czasie
+działania. Kody Winsock to jedno `_ERRNO_MAP.update({...})`, w C byłby to drugi
+`switch` pod `#ifdef _WIN32`.
 
-**Ale**: `switch` w C kompiluje się do tablicy skoków — zero alokacji, zero
-hashowania. Python robi lookup w słowniku i tworzy krotkę. Przy milionach
-wywołań to mierzalne.
+### 2.2 Pamięć i zasoby
 
-### 3.2 Zarządzanie pamięcią
-
-To największa różnica w kodzie.
-
-**C** — każda alokacja ma parę:
+W **C** każda alokacja potrzebuje zwolnienia na każdej ścieżce wyjścia. Żeby
+nie powtarzać sprzątania przy każdym błędzie, cały stan skanera ma jedną
+funkcję zwalniającą. `free(NULL)` jest legalne, więc można ją zawołać także
+wtedy, gdy udała się tylko część alokacji:
 
 ```c
-sc.ports       = calloc(MAX_PORTS, sizeof(int));
-sc.retry_stack = calloc(MAX_PORTS, sizeof(int));
-sc.tryno       = calloc(MAX_PORTS + 1, sizeof(int));
-if (sc.ports == NULL || sc.retry_stack == NULL || sc.tryno == NULL) {
+if (!scanner_init(&sc)) {
     perror("calloc");
-    free(sc.ports); free(sc.retry_stack); free(sc.tryno);   /* cleanup */
+    scanner_free(&sc);
     return 1;
 }
-/* ... 200 linii dalej ... */
-free(sc.probes);
-free(sc.results);
-free(sc.tryno);
-free(sc.retry_stack);
-free(sc.ports);
 ```
 
-Zauważ wzorzec: **każda ścieżka błędu musi zwolnić to, co już zaalokowano.**
-W `connect_scan.c` jest 5 takich bloków cleanup. To klasyczne źródło wycieków
-— w tym pliku jest ich 0 (sprawdzone ASAN-em), ale utrzymanie tego stanu przy
-rozwoju kodu wymaga dyscypliny.
+Czy nic nie wycieka, sprawdza w CI AddressSanitizer.
 
-**Python** — alokacja nie istnieje jako pojęcie:
-
-```python
-self.ports_todo: deque[int] = deque(ordered)
-self.outstanding: dict[tuple[int, int], Probe] = {}
-self.retry_stack: list[int] = []
-self.tryno_by_port: dict[int, int] = {}
-```
-
-Brak `free`, brak ścieżek cleanup, brak sprawdzania `NULL`. Zamiast tego:
-GC działa niedeterministycznie, zużycie pamięci jest ~10–30× wyższe na obiekt,
-a `__del__` nie jest gwarantowany.
-
-**Istotny wyjątek — deskryptory plików.** GC nie pomaga: socket trzeba zamknąć
-jawnie, bo limit `RLIMIT_NOFILE` wyczerpie się, zanim GC zdecyduje się zebrać
-obiekty. Dlatego w `scan_connect.py` jest pełna obsługa zamykania, jak w C:
+W **Pythonie** pamięcią zajmuje się interpreter, ale tylko pamięcią. Gniazdo
+trzeba zamknąć samemu, bo limit deskryptorów skończy się na długo przed
+pamięcią. Dlatego każda sonda, która przestaje być potrzebna, przechodzi przez
+odpowiednik destruktora:
 
 ```python
-def _close_probe_socket(self, probe: Probe) -> None:
-    sock = probe.sock
+def _release(self, probe: Probe) -> None:
+    sock, probe.sock = probe.sock, None
     if sock is None:
         return
-    try:
-        fd = sock.fileno()
-    except OSError:
-        fd = -1
-    if fd >= 0:
-        self._pending.pop(fd, None)
-    self._safe_unregister(sock)
-    try:
-        sock.close()
-    except OSError:
-        pass
-    probe.sock = None
+    if self._pending.pop(sock.fileno(), None) is not None:
+        self._selector.unregister(sock)
+    sock.close()
 ```
 
-Lekcja: **GC zarządza pamięcią, nie zasobami systemowymi.** Przy skanerze
-portów to właśnie zasoby systemowe są wąskim gardłem.
+**Odśmiecanie zarządza pamięcią, nie zasobami systemowymi.**
 
-### 3.3 Multipleksowanie I/O
+### 2.3 Czekanie na wiele gniazd
 
-**C** — `fd_set` to tablica bitów o stałym rozmiarze (`FD_SETSIZE`, zwykle 1024):
+**C** używa `select()`. Zbiór trzeba budować od nowa przed każdym wywołaniem
+i pamiętać o najwyższym deskryptorze. `FD_SET()` na deskryptorze większym niż
+`FD_SETSIZE` (1024) to nie błąd, tylko zapis poza tablicą:
 
 ```c
-fd_set wfds;
-int maxfd = -1;
-
 FD_ZERO(&wfds);
 for (int i = 0; i < sc->probe_capacity; i++) {
-    struct probe *p = &sc->probes[i];
-    if (!p->active || p->fd < 0)
+    if (sc->probes[i].fd < 0)
         continue;
-    FD_SET(p->fd, &wfds);
-    if (p->fd > maxfd)
-        maxfd = p->fd;
+    FD_SET(sc->probes[i].fd, &wfds);
+    if (sc->probes[i].fd > maxfd)
+        maxfd = sc->probes[i].fd;
 }
-ready = select(maxfd + 1, NULL, &wfds, NULL, &tv);
+select(maxfd + 1, NULL, &wfds, NULL, &tv);
 ```
 
-Trzeba ręcznie śledzić `maxfd`, przebudowywać `fd_set` przy każdej iteracji
-(bo `select()` go modyfikuje) i pamiętać o limicie `FD_SETSIZE` — przekroczenie
-to **undefined behavior**, nie błąd.
-
-**Python** — `selectors` wybiera najlepszy mechanizm (epoll na Linuksie,
-kqueue na BSD) i trzyma rejestrację między wywołaniami:
+**Python** ma `selectors`, który sam wybiera epoll, kqueue albo select
+i pamięta rejestracje między wywołaniami:
 
 ```python
 self._selector.register(sock, selectors.EVENT_WRITE)
-# ...
 events = self._selector.select(timeout)
-for key, _mask in events:
-    sock = key.fileobj
 ```
 
-Brak `maxfd`, brak przebudowy, brak limitu 1024, i automatycznie dostajemy
-epoll (O(1)) zamiast select (O(n)). To przypadek, w którym **Python jest
-jakościowo lepszy**, nie tylko krótszy — nmap musiał to rozwiązać ręcznie
-(i rozwiązał, w `nsock`).
+To jedno z miejsc, w których wersja w Pythonie jest nie tylko krótsza, ale
+i lepsza. Wyjątkiem jest Windows, gdzie `selectors` spada do `select()`
+z limitem 512 gniazd (`max_sockets_allowed()`).
 
-### 3.4 Budowanie pakietów (SYN scan)
+### 2.4 Budowanie pakietów
 
-**C/nmap** — rzutowanie wskaźników na struktury:
+W **C** rzutuje się wskaźnik na strukturę i pilnuje kolejności bajtów przy
+każdym polu:
 
 ```c
-struct tcp_hdr {
-    uint16_t th_sport, th_dport;
-    uint32_t th_seq, th_ack;
-    uint8_t  th_off_x2, th_flags;
-    uint16_t th_win, th_sum, th_urp;
-};
-/* ... */
 struct tcp_hdr *tcp = (struct tcp_hdr *)(packet + ip_len);
 tcp->th_sport = htons(sport);
 ```
 
-Szybkie (zero kopii), ale: trzeba pilnować `__attribute__((packed))`,
-wyrównania, kolejności bajtów przy każdym polu i endianness na każdej
-platformie. Pomyłka = pakiet, który wygląda poprawnie, ale nie działa.
-
-**Python** — `struct` deklaruje format raz:
+W **Pythonie** format opisuje się raz, a `!` ustawia sieciową kolejność bajtów
+dla wszystkich pól:
 
 ```python
 header = struct.pack(
@@ -269,85 +181,66 @@ header = struct.pack(
 )
 ```
 
-`!` wymusza network byte order dla wszystkich pól naraz — cała klasa błędów
-endianness znika. Koszt: kopia bufora przy każdym pakiecie.
+Znika cała klasa błędów (`htons` zapomniane przy jednym polu), kosztem kopii
+bufora przy każdym pakiecie.
 
-Cały `tcpip.py` (budowanie + parsowanie IP/TCP/ICMP, sumy kontrolne) to
-283 linie. Odpowiednik w nmapie — `tcpip.cc` (1597 linii) plus `libnetutil/`.
+### 2.5 Suma kontrolna
 
-### 3.5 Suma kontrolna
-
-Ten sam algorytm (RFC 1071), ale widać różnicę w podejściu do iteracji.
-
-**C** — jawna arytmetyka wskaźników:
+Ten sam algorytm (RFC 1071). **C** przesuwa wskaźnik:
 
 ```c
-unsigned long sum = 0;
-const uint16_t *w = (const uint16_t *)data;
 while (len > 1) { sum += *w++; len -= 2; }
 if (len == 1) sum += *(const uint8_t *)w;
 while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
 return (uint16_t)(~sum);
 ```
 
-**Python** — iterator zamiast wskaźnika:
+**Python** iteruje po polach:
 
 ```python
-if len(data) % 2:
-    data += b"\x00"
-
-total = 0
 for (word,) in struct.iter_unpack("!H", data):
     total += word
-
 while total >> 16:
     total = (total & 0xFFFF) + (total >> 16)
-
 return (~total) & 0xFFFF
 ```
 
-Python wygrywa na czytelności (`iter_unpack` załatwia endianness), C na
-szybkości (~50–100× przy dużych buforach). Przy pakietach 44-bajtowych
-różnica jest nieistotna; przy sumowaniu megabajtów — decydująca.
+| Dane | Python | C (`-O2`) | |
+|---|---|---|---|
+| 44 B (SYN z MSS) | 1,0 µs | 0,008 µs | 116× |
+| 1500 B | 26 µs | 0,19 µs | 136× |
+| 1 MB | 19 ms | 0,14 ms | 137× |
 
-Uwaga na `& 0xFFFF` na końcu: Python ma liczby nieograniczone, więc `~total`
-daje liczbę ujemną, a nie 16-bitowe dopełnienie. W C typ pilnuje tego sam.
-To jedna z nielicznych rzeczy, w których brak typów w Pythonie **dodaje**
-pracy.
+To najgorszy przypadek dla Pythona: ciasna pętla po liczbach. W skanie waży
+niewiele, ok. 2 z 25 µs, które zajmuje obsługa całej sondy `-sS`.
 
-### 3.6 Przesunięcia bitowe na liczbach ujemnych
+`& 0xFFFF` na końcu jest konieczne: liczby w Pythonie nie mają szerokości,
+więc `~total` daje liczbę ujemną. W C pilnuje tego typ.
 
-W estymatorze RTT nmap używa `>>` do dzielenia:
+### 2.6 Przesunięcia na liczbach ujemnych
+
+nmap dzieli w estymatorze RTT przez przesunięcie bitowe:
 
 ```c
-to->srtt   += rttdelta >> 3;                        /* / 8 */
-to->rttvar += (ABS(rttdelta) - to->rttvar) >> 2;    /* / 4 */
-to->timeout = to->srtt + (to->rttvar << 2);         /* * 4 */
+to->srtt += rttdelta >> 3;
 ```
 
-W Pythonie przepisałem to **dosłownie**, nie na `// 8`:
+W Pythonie jest to przepisane dosłownie, a nie jako `int(rttdelta / 8)`:
 
 ```python
 self.srtt += rttdelta >> 3
-self.rttvar += (abs(rttdelta) - self.rttvar) >> 2
-self.timeout = self.srtt + (self.rttvar << 2)
 ```
 
-Dlaczego to działa: `rttdelta` bywa ujemne (gdy RTT spada), a gcc na typach
-ze znakiem robi przesunięcie arytmetyczne — czyli dzielenie z zaokrągleniem
-**w dół**. Python `>>` też zaokrągla w dół. Gdybym napisał `int(rttdelta / 8)`,
-Python zaokrągliłby **w stronę zera** i wyniki rozjechałyby się z C dla
-ujemnych delt. Test `test_subsequent_sample_formula` to pilnuje.
+`rttdelta` bywa ujemna. `>>` zaokrągla wtedy w dół i w gcc, i w Pythonie,
+a `int()` w stronę zera, więc estymata rozjechałaby się z oryginałem. Pilnuje
+tego `test_subsequent_sample_formula`.
 
-To typowa pułapka przy przepisywaniu C na Python: operatory wyglądają tak samo,
-ale semantyka dzielenia liczb ujemnych jest inna.
+### 2.7 Obsługa błędów
 
-### 3.7 Obsługa błędów
-
-**C** — kod powrotu + `errno`, sprawdzany ręcznie przy każdym wywołaniu:
+W **C** wynik każdego wywołania trzeba sprawdzić samemu, a kompilator nie
+przypomni:
 
 ```c
-flags = fcntl(fd, F_GETFL, 0);
 if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
     perror("fcntl");
     close(fd);          /* nie zapomnij! */
@@ -355,169 +248,97 @@ if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
 }
 ```
 
-Łatwo zignorować błąd (kompilator nie zmusza do sprawdzenia) i łatwo wyciec
-zasobem na ścieżce błędu.
-
-**Python** — wyjątki, więc błąd nie da się przeoczyć, ale trzeba zdecydować,
-co z nim zrobić:
+W **Pythonie** błędu nie da się przeoczyć, za to łatwo pozwolić mu przerwać
+za dużo. W skanerze pytanie brzmi zawsze: *kogo dotyczy ten błąd?*
 
 ```python
 try:
-    sock = socket.socket(family, socket.SOCK_STREAM)
+    sock = socket.socket(host.target.family, socket.SOCK_STREAM)
 except OSError as exc:
-    if exc.errno in (errno.EMFILE, errno.ENFILE):
-        host.ports_todo.appendleft(port)      # port wraca do kolejki
-        self.max_sockets = max(8, len(self._pending))
-        return
-    raise
+    return self._no_socket(host, exc)
 ```
 
-Zauważ: obsługujemy konkretny przypadek (wyczerpane deskryptory) i **re-raise**
-resztę. To wzorzec, którego w C nie ma — tam każdy błąd trzeba obsłużyć na
-miejscu albo przekazać ręcznie w górę.
+Brak deskryptorów znaczy „spróbuj za chwilę", brak IPv6 w jądrze „pomiń tego
+hosta", a żaden z nich nie jest powodem, żeby stracić wyniki pozostałych.
 
-### 3.8 Struktury danych
+### 2.8 Struktury danych
 
-| Zadanie | C | Python |
+| Do czego | C | Python |
 |---|---|---|
-| kolejka portów | `int *ports` + indeks | `deque[int]` |
-| stos retransmisji | `int *stack` + licznik | `list[int]` |
-| sondy w locie | tablica + flaga `active` | `dict[tuple, Probe]` |
-| wyniki | tablica + liniowe szukanie | `dict[int, PortResult]` |
-| licznik prób na port | `int tryno[65536]` (256 KB!) | `dict[int, int]` |
+| kolejka portów | tablica i indeks | `deque` |
+| sondy w locie | tablica struktur, `fd == -1` to wolne miejsce | `OrderedDict` |
+| czekające na ponowienie | własny bufor cykliczny | `OrderedDict` |
+| wyniki | tablica i druga: numer portu → indeks | `dict[int, PortResult]` |
 
-Ostatni wiersz jest pouczający. W C najprościej zaalokować tablicę
-indeksowaną numerem portu — 65536 `int`-ów = 256 KB, nawet gdy skanujemy
-10 portów. nmap robi dokładnie to w `portlist.cc`, bo dostęp O(1) jest wart
-pamięci. W Pythonie `dict` zużywa pamięć proporcjonalną do liczby
-skanowanych portów, ale każdy wpis kosztuje ~100 bajtów zamiast 4.
+Wynik jednego portu to 24 bajty w C i ok. 200 w Pythonie. Za to C zawsze
+przydziela 256 KB na indeks portów, nawet gdy skanuje ich dziesięć.
 
-Przy 10 portach Python wygrywa (1 KB vs 256 KB), przy 65535 — C wygrywa
-(256 KB vs ~6 MB).
+| Same wyniki | C | Python |
+|---|---|---|
+| 10 portów | 256 KB | 2 KB |
+| 65 535 portów | 1,8 MB | 13 MB |
 
-### 3.9 Wypisywanie wyników — pułapka, w którą wpadłem
+Przy 64 hostach skanowanych naraz ta ostatnia liczba robi się poważna, więc
+`session.py` ogranicza grupę do miliona wyników w pamięci.
 
-Pierwsza wersja raportu w C wyglądała tak:
+### 2.9 Pułapka: wypisywanie wyników
 
-```c
-for (int port = 1; port <= 65535; port++)
-    for (int i = 0; i < sc.port_count; i++)
-        if (sc.results[i].port == port) { /* wypisz */ }
-```
+Pierwsza wersja raportu w C dla każdego z 65 535 numerów portów przeglądała
+całą tablicę wyników. Przy 1024 portach to 67 milionów obrotów i raport trwał
+dłużej niż sam skan (34 ms zamiast 12). Naprawą był `qsort()` i jedna pętla.
 
-Przy 1024 portach to **67 mln iteracji** — raport trwał dłużej niż skan
-(34 ms zamiast 12 ms). Napisałem to tak, bo w C nie ma `sorted(dict)` i
-„przeleć po wszystkich portach” wydawało się najprostsze.
-
-Naprawa: `qsort()` + jedna pętla, czyli O(n log n). Czas całego procesu spadł
-z 34 ms do 12 ms — **naprawa raportu dała większy zysk niż cokolwiek w samym
-skanie.**
-
-W Pythonie ten błąd jest trudniejszy do popełnienia, bo `sorted(self.results)`
-jest krótsze niż podwójna pętla:
-
-```python
-def sorted_results(self) -> list[PortResult]:
-    return [self.results[p] for p in sorted(self.results)]
-```
-
-Morał: w C „najprostsze rozwiązanie" i „wydajne rozwiązanie" często się
-rozchodzą, bo brak struktur danych w bibliotece standardowej popycha
-w stronę pętli po tablicach.
+W Pythonie trudniej popełnić ten błąd, bo `sorted(self.results)` jest krótsze
+od podwójnej pętli. Biblioteka standardowa podsuwa rozwiązania o dobrej
+złożoności, a w C trzeba o nich pamiętać.
 
 ---
 
-## 3b. Ten sam błąd, dwa języki: wyczerpanie deskryptorów
+## 3. Ten sam błąd w obu językach
 
-Najciekawsza rozbieżność, jaką dał ten projekt — bo wyszła z przeglądu
-kodu Pythona, a dotyczyła **obu** implementacji, i w C objawiała się
-gorzej.
-
-Gdy `socket()` zwraca `EMFILE`/`ENFILE`, port wraca do kolejki i czekamy,
-aż jakaś sonda zwolni deskryptor. Problem pojawia się, kiedy w powietrzu
-nie ma **ani jednej** sondy: nie ma kto zwolnić deskryptora, a mimo to
-`work_left()` jest nadal prawdziwe, bo port leży na stosie retransmisji.
-
-Zmierzone, `socket()` zawodzący bezwarunkowo (`LD_PRELOAD` dla C,
-podmiana `socket.socket` dla Pythona):
+`socket()` może zawieść, bo skończyły się deskryptory. Port wraca wtedy do
+kolejki i czeka, aż któraś sonda zwolni swój. Jeśli jednak żadna nie jest
+w locie, nie ma kto go zwolnić i pętla kręci się bez końca. Przy `socket()`,
+który zawodzi zawsze:
 
 | | przed poprawką | po poprawce |
 |---|---|---|
-| C | **wisi w nieskończoność**, nic nie wypisuje | `brak wolnych deskryptorów (...) — zwiększ ulimit -n`, kod 0 |
-| Python | **wisi w nieskończoność**, 100% CPU | `Skipping 127.0.0.1 (brak wolnych deskryptorów: ...)`, kod 0 |
+| C | wisi, nic nie wypisuje | `brak wolnych deskryptorów (...)`, koniec |
+| Python | wisi, 100% procesora | `Skipping 127.0.0.1 (brak wolnych deskryptorów: ...)`, koniec |
 
-Przy zwykłym `ulimit -n 10` Python wisiał, a C **nie** — bo trzyma mniej
-deskryptorów naraz i zdąża je zwolnić. Trzeba było dopiero całkowicie
-zablokować `socket()`, żeby pokazać, że ta sama luka logiczna siedzi
-w obu. Wniosek metodologiczny: *objaw* zależy od szczegółów implementacji
-(ile gniazd trzyma pętla), a *błąd* jest w algorytmie i siedzi w obu
-językach. Łatwo uznać, że „w C działa", gdy test po prostu nie dociska
-właściwego miejsca.
-
-W obu wersjach poprawka jest ta sama: licznik kolejnych porażek `socket()`
-przy zerowej liczbie sond w locie (`_FD_FAILURE_LIMIT` / `FD_FAILURE_LIMIT`,
-w obu 3) i wyjście z czytelnym komunikatem zamiast kręcenia się.
+Przy zwykłym `ulimit -n 10` wieszał się tylko Python, bo wersja w C trzymała
+mniej gniazd naraz. Łatwo było uznać, że „w C działa". **Objaw** zależał od
+implementacji, a **błąd** siedział w algorytmie, więc w obu językach naprawia
+go to samo: licznik kolejnych porażek przy pustym zbiorze sond.
 
 ---
 
-## 4. Czego wersja w Pythonie nie ma
+## 4. Czego tu nie ma względem nmapa
 
-Uczciwe porównanie wymaga wymienienia, co odpuściłem:
-
-| Funkcja nmapa | Dlaczego nie ma |
+| Funkcja | Dlaczego |
 |---|---|
-| libpcap + filtry BPF | Filtrujemy w Pythonie; BPF odsiewa pakiety w jądrze, co przy dużym ruchu jest nieporównywalnie tańsze |
-| Wysyłanie ramek ethernetowych, ARP | Zostajemy na warstwie IP |
-| Host discovery (`-sn`, ping probes) | Zawsze działamy jak `-Pn` |
-| Service/version detection (`-sV`) | Osobny, duży podsystem (`service_scan.cc`, 2892 linie) |
-| OS fingerprinting (`-O`) | `FPEngine.cc` + `osscan2.cc` ≈ 7500 linii |
-| NSE (skrypty Lua) | Cały embedded interpreter Lua |
-| UDP, FIN/NULL/Xmas, ACK, idle scan | Tylko `-sT` i `-sS` |
-| Rate limiting, `--min-rate`/`--max-rate` | Mamy tylko cwnd i `--scan-delay` |
-| IPv6 w SYN scan | `-sS` tylko IPv4; `-sT` obsługuje oba |
-| Windows | Surowe sockety na Windows wymagają innego podejścia (Npcap) |
-| XML output (`-oX`) | Mamy JSON zamiast |
+| UDP, SCTP, protokoły IP, idle scan, FTP bounce | niezrobione; jest 8 z 14 typów skanu portów |
+| wersje usług (`-sV`), system (`-O`), skrypty (NSE) | osobne, duże podsystemy |
+| skany surowe na Windowsie i macOS | trzeba Npcapa albo `/dev/bpf` |
+| IPv6 w skanach surowych | inny nagłówek i suma kontrolna |
+| fragmentacja, wabiki, fałszywy MAC | poza zakresem |
 
-Innymi słowy: `pynmap-basic` to **podzbiór dwóch z dwunastu trybów skanowania**
-nmapa, bez żadnego z systemów detekcji. Te ~2450 linii Pythona odpowiada
-funkcjonalnie może 3–5% nmapa.
+Zrobione bez zewnętrznych bibliotek, choć w nmapie stoi za tym libpcap
+i libdnet: filtr BPF w jądrze (`SO_ATTACH_FILTER`, 38 linii w `bpf.py`) oraz
+ramki ARP przez `AF_PACKET`. Plan dalszych prac:
+[`rozszerzenia.md`](rozszerzenia.md).
 
 ---
 
-## 5. Wnioski praktyczne
+## 5. Kiedy który język
 
-**Co Python robi lepiej**
+**Python** wystarcza wszędzie tam, gdzie program głównie czeka na sieć, czyli
+także w skanerze portów dla sieci domowej czy firmowej. Daje krótszy kod
+i testy, które symulują sieć w kilku linijkach.
 
-1. `selectors` zamiast ręcznego `select()` — dostajemy epoll za darmo,
-   bez limitu `FD_SETSIZE` i bez śledzenia `maxfd`.
-2. `struct.pack("!...")` — endianness deklaratywnie, zamiast `htons()`
-   przy każdym polu.
-3. Brak ścieżek cleanup pamięci — 5 bloków `free()` w C znika.
-4. `ipaddress` — parsowanie CIDR i zakresów w jednej linii zamiast
-   ręcznego maskowania.
-5. Tabele jako dane (`dict`) zamiast `switch` — testowalne parametrycznie.
-6. Struktury danych z biblioteki standardowej popychają w stronę
-   rozwiązań o właściwej złożoności.
+**C** wygrywa, gdy liczy się koszt pojedynczego pakietu albo dostęp do
+systemu bez pośredników, i dlatego nmap jest napisany w C++.
 
-**Co C robi lepiej**
-
-1. ~2,3× szybsza pętla skanowania, ~7× szybszy cały proces (głównie start).
-2. Przewidywalne, małe zużycie pamięci — kilkadziesiąt KB vs kilka MB.
-3. Deterministyczne zwalnianie zasobów (`free`/`close` tam, gdzie je napisano).
-4. Dostęp do pcap/BPF, surowych ramek i API jądra bez warstw pośrednich.
-5. `switch` → tablica skoków, zero alokacji w gorącej ścieżce.
-6. Typy pilnują szerokości pól (16-bit wrap w sumie kontrolnej „sam się robi").
-
-**Kiedy który język**
-
-- Skaner do nauki, prototyp, narzędzie wewnętrzne, integracja z pipeline'em
-  → Python. Różnica 2,3× nie ma znaczenia, a kod jest 3–4× krótszy.
-- Narzędzie, które ma wysyłać dziesiątki tysięcy pakietów na sekundę przez
-  lata, na wszystkich platformach → C/C++. Dokładnie dlatego nmap jest w C++.
-
-**Dla kogoś, kto przechodzi z C# na niskopoziomową sieciówkę**: wersja
-w Pythonie jest dobrym miejscem na zrozumienie *algorytmu* (cwnd, estymator
-RTT, mapowanie errno), bo nie zasłaniają go szczegóły pamięci i endianness.
-Potem warto przeczytać `c_reference/connect_scan.c`, żeby zobaczyć, ile pracy
-dokłada C — a dopiero na końcu `scan_engine.cc` nmapa, żeby zobaczyć, ile
-dokłada produkcyjna jakość.
+Do nauki dobra jest ta kolejność: algorytm w `engine.py`, bo nie zasłaniają go
+szczegóły pamięci, potem `connect_scan.c`, żeby zobaczyć, co dokłada język,
+a na końcu `scan_engine.cc` nmapa, żeby zobaczyć, co dokłada prawie trzydzieści
+lat prawdziwych sieci.
