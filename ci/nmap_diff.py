@@ -33,6 +33,7 @@ ROOT = Path(__file__).resolve().parent.parent
 NETNS = "pynmap-lab"
 OUTSIDE, INSIDE = "pynmap-lab0", "pynmap-lab1"
 SCANNER, TARGET, NETWORK = "198.18.99.1", "198.18.99.2", "198.18.99.0"   # RFC 2544
+BROADCAST = "198.18.99.255"
 
 # Najdłuższy scenariusz trwa w obu programach niecałe 4 s
 TIME_LIMIT_S = 40
@@ -211,6 +212,11 @@ def invalid_xml(path: Path) -> list[str]:
     return [f"XML niezgodny z nmap.dtd: {done.stderr.strip()[:300]}"] if done.returncode else []
 
 
+# Portów własnego adresu nie porównujemy. nmap 7.98 podaje je wszystkie jako
+# "filtered" (7.94 na tej samej maszynie: "closed", zgodnie z prawdą). Naszego
+# skanera pilnuje tam tests/test_scan_raw.py.
+SUBNET = f"--exclude {SCANNER} {NETWORK}"
+
 WIDE = f"-T4 -p 1-1200 {TARGET}"
 NARROW = f"-T4 -p 1-130 {TARGET}"
 
@@ -226,10 +232,15 @@ SCENARIOS = [
     Scenario("xmas", f"-sX {NARROW}"),
     Scenario("maimon", f"-sM {NARROW}"),
     Scenario("scanflags", f"-sS --scanflags SYNPSH {NARROW}"),
-    Scenario("własny adres", f"-sS -T4 -p 1-1000 {SCANNER}"),
     Scenario("bez retransmisji", f"-sS --max-retries 0 {NARROW}"),
-    Scenario("kilka hostów", f"-sS -T4 -p 22,80,85,100,2000 {NETWORK}/29"),
-    Scenario("cała sieć", f"-sS -T4 -p 22,80,85,2000 {NETWORK}/24"),
+    Scenario("kilka hostów", f"-sS -T4 -p 22,80,85,100,2000 {SUBNET}/29"),
+    Scenario("cała sieć", f"-sS -T4 -p 22,80,85,2000 {SUBNET}/24"),
+    # -Pn nie wyłącza ARP przed skanem surowym, tylko przed -sT
+    Scenario("sieć lokalna z -Pn", f"-sS -Pn -T4 -p 22,80 {NETWORK}/24", "hosts"),
+    Scenario("-Pn bez arp", f"-sS -Pn --disable-arp-ping -T4 -p 22,80 {SUBNET}/29"),
+    Scenario("connect -Pn", f"-sT -Pn -T4 -p 22,80 {NETWORK}/29", "hosts"),
+    Scenario("rozgłoszeniowy syn", f"-sS -Pn --disable-arp-ping -T4 -p 22,80 {BROADCAST}"),
+    Scenario("rozgłoszeniowy connect", f"-sT -Pn -T4 -p 22,80 {BROADCAST}"),
     Scenario("wykrywanie arp", f"-sn {NETWORK}/24", "hosts"),
     Scenario("wykrywanie domyślne", f"-sn --disable-arp-ping {TARGET} {SCANNER}", "hosts"),
     Scenario("wykrywanie echo", f"-sn -PE --disable-arp-ping {TARGET}", "hosts"),
@@ -241,11 +252,11 @@ SCENARIOS = [
              "hosts"),
     Scenario("lista celów", f"-sL {NETWORK}/28 198.18.98-99.7,30-32 --exclude {NETWORK}/30",
              "targets"),
-    Scenario("porty domyślne", f"-Pn -sS --max-retries 0 {SCANNER}", "scanned"),
-    Scenario("porty -F", f"-Pn -sS -F {SCANNER}", "scanned"),
-    Scenario("porty --top-ports", f"-Pn -sS --top-ports 2345 {SCANNER}", "scanned"),
-    Scenario("porty zakresy", f"-Pn -sS -p -20,ssh,http,8000-8010,65530- "
-                              f"--exclude-ports 5-7,8005 {SCANNER}", "scanned"),
+    Scenario("porty domyślne", "-sS 127.0.0.1", "scanned"),
+    Scenario("porty -F", "-sS -F 127.0.0.1", "scanned"),
+    Scenario("porty --top-ports", "-sS --top-ports 2345 127.0.0.1", "scanned"),
+    Scenario("porty zakresy", "-sS -p -20,ssh,http,8000-8010,65530- "
+                              "--exclude-ports 5-7,8005 127.0.0.1", "scanned"),
 ]
 
 

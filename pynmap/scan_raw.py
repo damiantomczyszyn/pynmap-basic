@@ -196,6 +196,8 @@ class RawScanner(UltraScan):
                 socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW
             )
             self._send_sock.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
+            # bez tego jądro odmawia wysłania pakietu na adres rozgłoszeniowy
+            self._send_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
             self._tcp_sock = socket.socket(
                 socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP
             )

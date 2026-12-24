@@ -345,11 +345,15 @@ def discover(
     opts: ScanOptions,
     probes: Iterable[PingProbe] = (),
     use_arp: bool = True,
+    ping: bool = True,
 ) -> None:
     """
     Sprawdza, które cele żyją, i zapisuje to w polach Target.up*, rtt i mac.
 
-    Pusta lista `probes` oznacza zestaw domyślny.
+    Pusta lista `probes` oznacza zestaw domyślny. Przy `ping=False` (-Pn) cele
+    uchodzą za żywe bez pytania, z wyjątkiem tych, które można sprawdzić przez
+    ARP. W sieci lokalnej brak odpowiedzi ARP znaczy, że pod tym adresem
+    nikogo nie ma, więc skanowanie portów byłoby czekaniem na nic.
     """
     raw = raw_scan_available()
     by_connect: list[Target] = []
@@ -358,18 +362,21 @@ def discover(
     speaks_arp: dict[str, bool] = {}
 
     for target in targets:
-        if get_source_address(target.ip) == target.ip:
-            target.up, target.up_reason = True, Reason.LOCALHOST
-        elif target.is_ipv6 or not raw:
-            by_connect.append(target)
-        else:
-            interface = local_interface(target.ip) if use_arp else None
+        own_address = get_source_address(target.ip) == target.ip
+        if use_arp and raw and not own_address and not target.is_ipv6:
+            interface = local_interface(target.ip)
             if interface and interface not in speaks_arp:
                 speaks_arp[interface] = _speaks_arp(interface)
             if interface and speaks_arp[interface]:
                 by_arp[interface].append(target)
-            else:
-                by_raw.append(target)
+                continue
+        if not ping or own_address:
+            target.up = True
+            target.up_reason = Reason.LOCALHOST if ping else Reason.USERSET
+        elif target.is_ipv6 or not raw:
+            by_connect.append(target)
+        else:
+            by_raw.append(target)
 
     if by_connect:
         ConnectPing(_ping_options(opts, connect_ports(probes))).scan(by_connect)

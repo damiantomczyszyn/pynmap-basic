@@ -290,9 +290,14 @@ jobs:
     name: Publikacja na GitHub Pages
     needs: [test, platforms, nmap, network, page]
     # Publiczny adres ma odpowiadać PRZETESTOWANEMU commitowi, więc oblany
-    # którykolwiek job wstrzymuje publikację. Sam brak artefaktu ze skanem jej
-    # nie blokuje (krok download ma continue-on-error).
-    if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && github.ref == 'refs/heads/main' }}
+    # którykolwiek job wstrzymuje publikację. Nie wstrzymuje jej brak wolnej
+    # maszyny z macOS (GitHub kończy taki job jako "cancelled") ani brak
+    # artefaktu ze skanem (krok download ma continue-on-error).
+    if: >-
+      ${{ always() && github.ref == 'refs/heads/main'
+      && !contains(needs.*.result, 'failure')
+      && needs.test.result == 'success' && needs.nmap.result == 'success'
+      && needs.network.result == 'success' && needs.page.result == 'success' }}
     runs-on: ubuntu-latest
 
     permissions:

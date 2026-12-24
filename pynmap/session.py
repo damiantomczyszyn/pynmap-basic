@@ -72,11 +72,10 @@ def run(targets: Iterable[Target], opts: ScanOptions, plan: Plan) -> Iterator[Ho
                 yield HostReport.without_ports(target, listed=True)
             continue
 
-        if plan.ping:
-            discover(block, opts, plan.ping_probes, plan.use_arp)
-        else:
-            for target in block:
-                target.up, target.up_reason = True, Reason.USERSET
+        # Przed skanem surowymi pakietami ARP działa mimo -Pn, jak w nmapie
+        raw_scan_follows = plan.port_scan and opts.scan_type is not ScanType.CONNECT
+        use_arp = plan.use_arp and (plan.ping or raw_scan_follows)
+        discover(block, opts, plan.ping_probes, use_arp, plan.ping)
         if plan.resolve:
             reverse_lookup(t for t in block if t.up or plan.resolve_dead)
 

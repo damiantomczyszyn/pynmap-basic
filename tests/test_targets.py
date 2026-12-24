@@ -8,6 +8,7 @@ from itertools import islice
 import pytest
 
 from pynmap.targets import (
+    Target,
     TargetSpecError,
     expand_spec,
     expand_specs,
@@ -221,6 +222,22 @@ def test_reverse_lookup_asks_many_at_once_and_gives_up(monkeypatch):
     assert targets[1].reverse_dns == "host-2"
     assert targets[59].reverse_dns == "host-60"
     assert (targets[6].reverse_dns, targets[12].reverse_dns) == (None, None)
+
+
+@pytest.mark.parametrize(
+    "answer, shown",
+    [
+        ("drukarka-2.dom_owy.example", "drukarka-2.dom_owy.example"),
+        ("x\nHost: 10.9.9.9 ()\tPorts: 666/open/tcp", "x*Host:*10.9.9.9****Ports:*666*open*tcp"),
+        ("\x1b[2J\x9b31m\u202e<b>", "**2J*31m**b*"),
+    ],
+)
+def test_names_from_dns_cannot_forge_the_report(monkeypatch, answer, shown):
+    """Nazwę z odwrotnego DNS ustala właściciel skanowanej sieci."""
+    monkeypatch.setattr(socket, "getnameinfo", lambda _address, _flags: (answer, "0"))
+    target = Target(ip="10.0.0.1")
+    reverse_lookup([target])
+    assert target.reverse_dns == shown
 
 
 def test_localhost_resolves():

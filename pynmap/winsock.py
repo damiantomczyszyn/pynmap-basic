@@ -26,7 +26,8 @@ def disable_syn_retransmissions(sock: socket.socket) -> bool:
     tyle nie czeka, więc KAŻDY zamknięty port wychodził jako `filtered`.
     Ponowieniami i tak zajmuje się silnik skanu.
 
-    Zwraca False, gdy system tego nie obsługuje (przed Windows 10 1709).
+    Zwraca False, gdy system tego nie obsługuje (przed Windows 10 1709,
+    czyli buildem 16299; ten sam próg ma biblioteka standardowa Go).
     Skan działa wtedy dalej, tylko z gorszym rozróżnieniem stanów.
     """
     if sys.platform != "win32":

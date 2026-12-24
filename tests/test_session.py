@@ -3,7 +3,7 @@
 import pytest
 
 from pynmap import session
-from pynmap.constants import Reason, ScanType
+from pynmap.constants import ScanType
 from pynmap.engine import HostReport, ScanInterrupted, ScanOptions
 from pynmap.session import Plan, host_group_size, run
 from pynmap.targets import iter_targets
@@ -18,10 +18,11 @@ def world(monkeypatch):
     """
     log = []
 
-    def discover(targets, _opts, probes, use_arp):
-        log.append(("ping", len(targets)))
+    def discover(targets, _opts, probes, use_arp, ping):
+        if ping or use_arp:
+            log.append(("ping" if ping else "arp", len(targets)))
         for target in targets:
-            target.up = int(target.ip.rsplit(".", 1)[1]) % 2 == 0
+            target.up = not ping or int(target.ip.rsplit(".", 1)[1]) % 2 == 0
 
     def names(targets):
         log.append(("dns", [t.ip for t in targets]))
@@ -62,10 +63,22 @@ def test_resolve_dead_and_no_dns(world):
     assert not [entry for entry in world if entry[0] == "dns"]
 
 
-def test_no_ping_scans_everyone(world):
-    reports = list(run(iter_targets(["10.0.0.1-2"]), OPTS, Plan(ping=False)))
-    assert [r.target.up_reason for r in reports] == [Reason.USERSET] * 2
-    assert ("scan", ["10.0.0.1", "10.0.0.2"]) in world
+@pytest.mark.parametrize(
+    "scan_type, plan, asks_arp",
+    [
+        (ScanType.CONNECT, Plan(ping=False), False),
+        (ScanType.SYN, Plan(ping=False), True),
+        (ScanType.SYN, Plan(ping=False, use_arp=False), False),
+        (ScanType.SYN, Plan(ping=False, port_scan=False), False),
+    ],
+)
+def test_no_ping_scans_everyone(world, scan_type, plan, asks_arp):
+    """-Pn zostawia tylko ARP, i to wyłącznie przed skanem surowymi pakietami."""
+    opts = ScanOptions(ports=[80], scan_type=scan_type)
+    reports = list(run(iter_targets(["10.0.0.1-2"]), opts, plan))
+    assert len(reports) == 2
+    assert (("arp", 2) in world) == asks_arp
+    assert (("scan", ["10.0.0.1", "10.0.0.2"]) in world) == plan.port_scan
     assert not [entry for entry in world if entry[0] == "ping"]
 
 

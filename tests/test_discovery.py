@@ -293,6 +293,26 @@ def test_disabled_arp_and_explicit_probes(methods):
     assert methods == {"192.168.1.20": ("RawPing", (SYN443,))}
 
 
+def test_no_ping_still_asks_the_local_network_through_arp(methods):
+    """
+    -Pn znaczy "nie sprawdzaj", ale w sieci lokalnej adres bez odpowiedzi ARP
+    nie istnieje. nmap też go wtedy pomija, zamiast czekać na jego porty.
+    """
+    own, behind_router, local = (
+        Target(ip=ip) for ip in ("192.168.1.5", "203.0.113.9", "192.168.1.20")
+    )
+    discover([own, behind_router, local], OPTS, ping=False)
+    assert methods == {"192.168.1.20": ("ArpPing", ("arp",))}
+    for target in (own, behind_router):
+        assert (target.up, target.up_reason) == (True, Reason.USERSET)
+
+
+def test_no_ping_and_no_arp_asks_nobody(methods):
+    target = Target(ip="192.168.1.20")
+    discover([target], OPTS, use_arp=False, ping=False)
+    assert (methods, target.up, target.up_reason) == ({}, True, Reason.USERSET)
+
+
 def test_without_privileges_everything_goes_through_connect(methods, monkeypatch):
     monkeypatch.setattr(discovery, "raw_scan_available", lambda: False)
     discover([Target(ip="192.168.1.20")], OPTS, probes=[SYN443, ACK80, ECHO])

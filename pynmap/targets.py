@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ipaddress
 import queue
+import re
 import socket
 import threading
 import time
@@ -291,6 +292,18 @@ def expand_specs(specs: Iterable[str], exclude: Iterable[str] = (), **options) -
     return list(iter_targets(specs, exclude, **options))
 
 
+def _safe_name(name: str) -> str:
+    """
+    Zamienia na "*" wszystko, co nie pasuje do nazwy hosta, jak nmap.
+
+    Nazwę z odwrotnego DNS ustala właściciel skanowanej sieci. Znak nowej
+    linii dopisałby nam do raportu -oG zmyślony host, a sekwencje sterujące
+    trafiłyby prosto na terminal. Resolver glibc takie znaki koduje, inne nie
+    muszą.
+    """
+    return re.sub(r"[^A-Za-z0-9._~:=+*-]", "*", name)
+
+
 def reverse_lookup(targets: Iterable[Target], timeout_s: float = 10.0, workers: int = 32) -> None:
     """
     Uzupełnia reverse_dns, pytając o wiele adresów naraz.
@@ -316,7 +329,7 @@ def reverse_lookup(targets: Iterable[Target], timeout_s: float = 10.0, workers: 
                 name = socket.getnameinfo((target.ip, 0), socket.NI_NAMEREQD)[0]
             except OSError:
                 continue
-            target.reverse_dns = name
+            target.reverse_dns = _safe_name(name)
 
     # wątki "daemon", bo zapytania DNS nie da się przerwać, a nie może ono
     # wstrzymać wyjścia z programu

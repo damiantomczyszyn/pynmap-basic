@@ -7,6 +7,7 @@ Testy wymagające surowych socketów są pomijane bez CAP_NET_RAW, żeby
 """
 
 import errno
+import random
 import socket
 import struct
 
@@ -17,7 +18,13 @@ from pynmap.constants import PortState, Reason, ScanType, TcpFlags
 from pynmap.engine import Launch, ScanOptions, raw_scan_available
 from pynmap.scan_raw import RawScanner, raw_scan, syn_scan
 from pynmap.targets import Target
-from pynmap.tcpip import build_ip_header, icmp_error_reason, parse_ip_header, parse_tcp_header
+from pynmap.tcpip import (
+    build_ip_header,
+    get_source_address,
+    icmp_error_reason,
+    parse_ip_header,
+    parse_tcp_header,
+)
 from pynmap.timing import TIMING_TEMPLATES
 
 requires_raw = pytest.mark.skipif(
@@ -203,6 +210,47 @@ def test_malformed_packets_are_ignored(garbage):
     scanner._handle_tcp_packet(garbage, now=1.0)
     scanner._handle_icmp_packet(garbage, now=1.0)
     assert host.portlist.results == {}
+
+
+def mangle(rnd, packet):
+    """Psuje pakiet: podmienia, ucina albo dokłada bajty."""
+    data = bytearray(packet)
+    for _ in range(rnd.choice([0, 1, 1, 2, 4])):
+        where = rnd.randrange(len(data) + 1)
+        change = rnd.randrange(4)
+        if change == 0:
+            del data[where:]
+        elif change == 1:
+            data[where:where] = rnd.randbytes(rnd.randrange(8))
+        elif data:
+            # nagłówek IP psujemy częściej: od niego zależą wszystkie przesunięcia
+            data[rnd.choice([0, where % len(data)])] = rnd.randrange(256)
+    return bytes(data)
+
+
+@pytest.mark.parametrize("scan_type", [ScanType.SYN, ScanType.ACK, ScanType.WINDOW, ScanType.FIN])
+def test_mangled_replies_never_break_the_scan(scan_type):
+    """
+    Te bajty wysyła cel skanowania, więc mogą być dowolne. Wyjątek w tym
+    miejscu kończyłby cały skan jednym złośliwym pakietem.
+    """
+    rnd = random.Random(1)
+    understood = 0
+    for _ in range(300):
+        scanner, host = _scanner(ports=[80, 81], scan_type=scan_type)
+        for _ in range(10):
+            if not host.active:
+                _launch(scanner, host, port=80 + understood % 2)
+            probe = next(iter(host.active.values()))
+            packet = rnd.choice([
+                _tcp(probe.port, probe.sport, rnd.randrange(64), ack=probe.seq + 1),
+                _icmp(probe, rnd.choice([3, 11]), rnd.randrange(16)),
+            ])
+            packet = mangle(rnd, packet)
+            scanner._handle_tcp_packet(packet, now=probe.sent_at)
+            scanner._handle_icmp_packet(packet, now=probe.sent_at)
+            understood += probe not in host.active.values()
+    assert understood > 300, "test ma sens tylko wtedy, gdy część pakietów jest poprawna"
 
 
 # ---------------------------------------------------------------------------
@@ -477,6 +525,24 @@ def test_syn_scan_end_to_end(listener, closed_port, silent_port):
     assert report.portlist.get(silent_port).state is PortState.FILTERED
     # po jednej na odpowiadające i dwie na milczący
     assert report.probes_sent == 4
+
+
+@requires_raw
+def test_syn_scan_of_our_own_network_address():
+    """
+    Pakiety do własnego adresu nie wychodzą na kartę sieciową, tylko wracają
+    pętlą lokalną razem z naszym SYN-em. nmap 7.98 pokazuje tam same
+    "filtered", więc nie da się tego sprawdzić przez porównanie z nim.
+    """
+    own = get_source_address("192.0.2.1")
+    if own is None:
+        pytest.skip("maszyna nie ma adresu sieciowego")
+    with socket.create_server((own, 0)) as server, socket.socket() as unused:
+        unused.bind((own, 0))
+        listening, closed = server.getsockname()[1], unused.getsockname()[1]
+        report = syn_scan([Target(ip=own)], _opts([listening, closed]))[0]
+    assert report.portlist.get(listening).state is PortState.OPEN
+    assert report.portlist.get(closed).state is PortState.CLOSED
 
 
 @requires_raw
