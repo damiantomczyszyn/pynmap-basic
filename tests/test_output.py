@@ -32,6 +32,7 @@ def report():
         elapsed_s=1.25,
         probes_sent=4,
         replies_received=3,
+        srtt_us=1433,
     )
     return ScanReport(
         scan_type=ScanType.SYN,
@@ -87,7 +88,28 @@ def test_normal_verbose_adds_counters(report, services):
 
 def test_normal_latency_is_reported(report, services):
     text = format_normal(report, services)
-    assert "latency" in text
+    assert "Host is up (0.0014s latency)." in text
+
+
+@pytest.mark.parametrize(
+    "srtt_us, shown",
+    [(18, "0.000018s"), (100, "0.00010s"), (135, "0.00014s"), (52_340, "0.052s"),
+     (999, "0.00100s"), (1_234_567, "1.2s"), (12_000_000, "12s")],
+)
+def test_latency_has_two_significant_digits(report, services, srtt_us, shown):
+    report.hosts[0].srtt_us = srtt_us
+    assert f"({shown} latency)" in format_normal(report, services)
+
+
+def test_unknown_latency_is_not_shown(report, services):
+    report.hosts[0].srtt_us = None
+    assert "Host is up.\n" in format_normal(report, services)
+
+
+def test_notes_weakening_the_result_are_printed(report, services):
+    report.hosts[0].notes = ["sieć gubi pakiety"]
+    assert "Uwaga: sieć gubi pakiety." in format_normal(report, services)
+    assert json.loads(format_json(report, services))["hosts"][0]["notes"] == ["sieć gubi pakiety"]
 
 
 def test_normal_footer_counts_hosts(report, services):

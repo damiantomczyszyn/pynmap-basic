@@ -1,19 +1,20 @@
 """
 TCP connect scan (-sT) — odpowiednik scan_engine_connect.cc.
 
-Mechanizm identyczny jak w nmapie:
+Mechanizm jak w nmapie:
   1. dla każdego portu tworzymy nieblokujący socket i wołamy connect(),
   2. deskryptory rejestrujemy w selektorze (nmap: select(), my: selectors),
   3. gdy deskryptor staje się gotowy do zapisu, czytamy SO_ERROR,
   4. errno z SO_ERROR tłumaczymy na stan portu (tabela niżej),
   5. brak odpowiedzi w czasie probeTimeout() => retransmisja albo 'filtered'.
 
-Tabela errno -> stan jest przepisana z handleConnectResult()
-w scan_engine_connect.cc:
+Kolejkowaniem portów, retransmisjami i tempem zajmuje się UltraScan
+(engine.py). Tutaj jest tylko to, co dotyczy gniazd.
+
+Tabela errno -> stan odtwarza decyzje handleConnectResult():
 
     0 / EISCONN      -> open       (ER_CONACCEPT)
     ECONNREFUSED     -> closed     (ER_CONREFUSED)
-    EAGAIN           -> open       (quirk pętli lokalnej w Linuksie)
     EACCES / EPERM   -> filtered   (ER_ADMINPROHIBITED)
     ENOPROTOOPT      -> filtered   (ER_PROTOUNREACH)
     EHOSTUNREACH     -> filtered   (ER_HOSTUNREACH)
@@ -22,6 +23,15 @@ w scan_engine_connect.cc:
     ETIMEDOUT        -> filtered   (ER_NORESPONSE)
     EHOSTDOWN        -> filtered   (ER_NORESPONSE)
 
+i w jednym miejscu od nmapa odchodzi:
+
+    ECONNRESET/EPIPE -> open       (nmap: "Strange read error" i ponowienie)
+
+Jądro zgłasza ECONNRESET tylko dla połączenia, które już powstało; RST w
+odpowiedzi na sam SYN to zawsze ECONNREFUSED. Port, który przyjął połączenie
+i od razu je zerwał (TCP wrappers, proxy bez backendu), jest więc otwarty.
+SYN scan mówi o takim porcie to samo.
+
 Zaleta -sT: nie wymaga roota. Wada: zestawia pełny trzystopniowy
 handshake, więc trafia do logów aplikacji.
 """
@@ -29,8 +39,10 @@ handshake, więc trafia do logów aplikacji.
 from __future__ import annotations
 
 import errno
+import os
 import selectors
 import socket
+import struct
 import sys
 import time
 
@@ -38,13 +50,15 @@ from .constants import PortState, Reason, ScanType
 from .engine import (
     HostReport,
     HostScanStats,
+    Launch,
     Probe,
     ScanOptions,
+    UltraScan,
+    clock,
     max_sockets_allowed,
-    select_timeout,
 )
 from .targets import Target
-from .timing import ScanPerformanceVars, UltraTimingVals
+from .timing import ScanPerformanceVars
 
 # ---------------------------------------------------------------------------
 # Mapowanie errno -> (stan, powód)
@@ -53,7 +67,8 @@ from .timing import ScanPerformanceVars, UltraTimingVals
 _ERRNO_MAP: dict[int, tuple[PortState, Reason]] = {
     0: (PortState.OPEN, Reason.CONACCEPT),
     errno.EISCONN: (PortState.OPEN, Reason.CONACCEPT),
-    errno.EAGAIN: (PortState.OPEN, Reason.CONACCEPT),
+    errno.ECONNRESET: (PortState.OPEN, Reason.CONACCEPT),
+    errno.EPIPE: (PortState.OPEN, Reason.CONACCEPT),
     errno.ECONNREFUSED: (PortState.CLOSED, Reason.CONREFUSED),
     errno.EACCES: (PortState.FILTERED, Reason.ADMINPROHIBITED),
     errno.EPERM: (PortState.FILTERED, Reason.ADMINPROHIBITED),
@@ -67,9 +82,6 @@ _ERRNO_MAP: dict[int, tuple[PortState, Reason]] = {
 # ENONET nie istnieje na wszystkich platformach (brak np. na macOS)
 if hasattr(errno, "ENONET"):
     _ERRNO_MAP[errno.ENONET] = (PortState.FILTERED, Reason.DESTUNREACH)
-
-# EWOULDBLOCK == EAGAIN na Linuksie, ale nie wszędzie
-_ERRNO_MAP.setdefault(errno.EWOULDBLOCK, (PortState.OPEN, Reason.CONACCEPT))
 
 # ---------------------------------------------------------------------------
 # Kody Winsock (WSAE*)
@@ -100,9 +112,10 @@ _WSAEHOSTUNREACH = 10065
 _ERRNO_MAP.update(
     {
         _WSAEISCONN: (PortState.OPEN, Reason.CONACCEPT),
+        # oba opisane przez Microsoft jako zerwanie ISTNIEJĄCEGO połączenia
+        _WSAECONNRESET: (PortState.OPEN, Reason.CONACCEPT),
+        _WSAECONNABORTED: (PortState.OPEN, Reason.CONACCEPT),
         _WSAECONNREFUSED: (PortState.CLOSED, Reason.CONREFUSED),
-        _WSAECONNRESET: (PortState.CLOSED, Reason.RESETPEER),
-        _WSAECONNABORTED: (PortState.CLOSED, Reason.RESETPEER),
         _WSAEACCES: (PortState.FILTERED, Reason.ADMINPROHIBITED),
         _WSAEHOSTUNREACH: (PortState.FILTERED, Reason.HOSTUNREACH),
         _WSAENETUNREACH: (PortState.FILTERED, Reason.NETUNREACH),
@@ -112,31 +125,32 @@ _ERRNO_MAP.update(
     }
 )
 
+# Kody "connect() w toku". EAGAIN (== EWOULDBLOCK) należy tylko tutaj, nigdy
+# do tabeli stanów: nmap też nie przypisuje mu stanu portu, a na Windowsie to
+# zwykły kod każdego nieblokującego connect(), więc wpis w tabeli oznaczałby
+# każdy port jako otwarty.
+_IN_PROGRESS = {
+    errno.EINPROGRESS,
+    errno.EALREADY,
+    errno.EAGAIN,
+    errno.EWOULDBLOCK,
+    _WSAEWOULDBLOCK,
+    _WSAEINPROGRESS,
+    _WSAEALREADY,
+}
+
+# Chwilowy brak zasobów po naszej stronie. Nic nie mówi o porcie.
+_NO_DESCRIPTORS = {errno.EMFILE, errno.ENFILE}
+_NO_BUFFERS = {errno.ENOBUFS, errno.ENOMEM}
+
 # Ile razy pod rząd tolerujemy porażkę socket() przy pustym zbiorze sond
 # w locie, zanim uznamy host za nieskanowalny. Bez takiego limitu nie ma
 # nikogo, kto zwolniłby deskryptor, więc kolejne próby to pętla bez postępu.
 _FD_FAILURE_LIMIT = 3
 
-# UWAGA: WSAEWOULDBLOCK to na Windowsie normalne "connect() w toku",
-# a NIE odpowiednik linuksowego EAGAIN -> open. Trafia więc wyłącznie
-# do _IN_PROGRESS; w mapie stanów oznaczałby każdy port jako otwarty.
-_IN_PROGRESS = {errno.EINPROGRESS, errno.EALREADY}
-if hasattr(errno, "EWOULDBLOCK"):
-    _IN_PROGRESS.add(errno.EWOULDBLOCK)
-_IN_PROGRESS.update({_WSAEWOULDBLOCK, _WSAEINPROGRESS, _WSAEALREADY})
-
-if sys.platform == "win32":
-    # Na Windowsie Python aliasuje socketowe nazwy POSIX na WARTOSCI Winsock:
-    # zmierzone na 3.12.10 -> errno.ECONNREFUSED == 10061, nie 111. Z tego
-    # wynika, ze errno.EWOULDBLOCK == WSAEWOULDBLOCK == 10035, czyli kod
-    # "connect() w toku".
-    #
-    # Wpis EAGAIN/EWOULDBLOCK -> open jest natomiast quirkiem PETLI LOKALNEJ
-    # LINUKSA (patrz docs/port-states.md, sekcja 1). Na Windowsie oznaczalby,
-    # ze każde polaczenie W TRAKCIE zestawiania jest raportowane jako port
-    # otwarty — czyli falszywe `open` dla portow, ktore moga byc zamkniete.
-    for _code in (errno.EAGAIN, errno.EWOULDBLOCK):
-        _ERRNO_MAP.pop(_code, None)
+# struct linger: Windows ma dwa u_short, reszta świata dwa int. Pomyłka nie
+# wywraca programu, tylko po cichu zostawia opcję nieustawioną.
+_LINGER_RST = struct.pack("hh" if sys.platform == "win32" else "ii", 1, 0)
 
 
 def classify_connect_errno(code: int) -> tuple[PortState, Reason]:
@@ -144,26 +158,50 @@ def classify_connect_errno(code: int) -> tuple[PortState, Reason]:
     return _ERRNO_MAP.get(code, (PortState.UNKNOWN, Reason.UNKNOWN))
 
 
-def connection_established(sock: socket.socket) -> bool:
+def read_connect_result(sock: socket.socket) -> int | None:
     """
-    Czy gniazdo MA faktycznie zestawione połączenie.
+    Wynik nieblokującego connect() na gnieździe zgłoszonym jako gotowe.
 
-    `SO_ERROR == 0` samo w sobie tego nie dowodzi. Pomiar na Windowsie
-    (Python 3.12.10) pokazał gniazdo zgłoszone jako gotowe do zapisu,
-    dla którego SO_ERROR zwracał 0, mimo że port był zamknięty — a
-    `_ERRNO_MAP[0]` to `open`, więc zaufanie samemu SO_ERROR dawało
-    FAŁSZYWE `open`. Dla skanera portów to najgorszy możliwy błąd:
-    raportuje usługę, której nie ma.
+    Zwraca errno (0 = połączone) albo None, gdy gniazdo nie daje żadnej
+    użytecznej odpowiedzi.
 
-    getpeername() odpowiada na to pytanie wprost: bez połączenia rzuca
-    ENOTCONN (na Windowsie WSAENOTCONN). To klasyczny, przenośny sposób
-    potwierdzenia nieblokującego connect().
+    `SO_ERROR == 0` znaczy tylko "nie ma błędu do odebrania", nie "jest
+    połączenie", więc potwierdzamy je przez getpeername(). Drugi odczyt
+    SO_ERROR też jest potrzebny: gdy cel zrywa połączenie tuż po jego
+    przyjęciu, RST potrafi wejść dokładnie między te dwa wywołania. Zmierzone
+    na Linuksie: 1 raz na 300 połączeń.
     """
+    code = _so_error(sock)
+    if code != 0:
+        return code
     try:
         sock.getpeername()
     except OSError:
+        return _so_error(sock) or None
+    return 0
+
+
+def is_self_connected(sock: socket.socket) -> bool:
+    """
+    Czy gniazdo połączyło się samo ze sobą.
+
+    Przy skanowaniu własnej maszyny jądro może wybrać na port źródłowy
+    dokładnie ten port, który badamy. Dwa SYN-y mijają się wtedy w locie
+    ("simultaneous open", RFC 9293) i połączenie powstaje, choć nikt na tym
+    porcie nie nasłuchuje. Bez tego sprawdzenia `-sT -p- localhost` co kilka
+    przebiegów pokazywał otwarte porty, których nie ma.
+    """
+    try:
+        return sock.getsockname() == sock.getpeername()
+    except OSError:
         return False
-    return True
+
+
+def _so_error(sock: socket.socket) -> int:
+    try:
+        return sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+    except OSError as exc:
+        return exc.errno or errno.ETIMEDOUT
 
 
 # ---------------------------------------------------------------------------
@@ -171,23 +209,18 @@ def connection_established(sock: socket.socket) -> bool:
 # ---------------------------------------------------------------------------
 
 
-class ConnectScanner:
-    """
-    Silnik connect scanu dla grupy hostów.
+class ConnectScanner(UltraScan):
+    """Sondy to zwykłe connect(); odpowiedzią jest gotowość gniazda do zapisu."""
 
-    Jak w nmapie skanujemy wiele hostów równolegle w jednej pętli select()
-    — dzięki temu okno zatłoczenia działa na poziomie grupy, a nie
-    pojedynczego celu.
-    """
+    # po timeoucie zamykamy gniazdo, więc spóźniona odpowiedź nie ma dokąd trafić
+    late_replies = False
 
     def __init__(self, opts: ScanOptions, perf: ScanPerformanceVars | None = None):
-        self.opts = opts
-        self.perf = perf or opts.build_perf()
+        super().__init__(opts, perf)
         self.max_sockets = max_sockets_allowed()
         # ile razy pod rząd socket() zawiódł, nie mając ani jednej sondy
         # w locie, która mogłaby zwolnić deskryptor
         self._fd_failures = 0
-        self.group_timing = UltraTimingVals.init_for(self.perf, group=True)
         self._selector = selectors.DefaultSelector()
         # fd -> (HostScanStats, Probe)
         self._pending: dict[int, tuple[HostScanStats, Probe]] = {}
@@ -195,186 +228,102 @@ class ConnectScanner:
     # -- API ----------------------------------------------------------------
 
     def scan(self, targets: list[Target]) -> list[HostReport]:
-        now = time.monotonic()
-        hosts = [HostScanStats(t, self.opts, self.perf, now=now) for t in targets]
-        reports: list[HostReport] = []
-
         try:
-            incomplete = list(hosts)
-            while incomplete:
-                now = time.monotonic()
-
-                self._handle_timeouts(incomplete, now)
-                self._send_new_probes(incomplete, now)
-                self._wait_for_responses(incomplete)
-
-                finished = [h for h in incomplete if h.completed() or h.timed_out]
-                for host in finished:
-                    self._finish_host(host)
-                    reports.append(self._build_report(host))
-                    incomplete.remove(host)
+            return self._run([self._make_host(t) for t in targets])
         finally:
-            self._cleanup()
+            for _host, probe in list(self._pending.values()):
+                self._release(probe)
+            self._selector.close()
 
-        # zachowujemy kolejność wejściową celów
-        order = {id(t): i for i, t in enumerate(targets)}
-        reports.sort(key=lambda r: order.get(id(r.target), 0))
-        return reports
+    # -- wysyłanie ----------------------------------------------------------
 
-    # -- faza 1: retransmisje i timeouty ------------------------------------
+    def _resources_left(self) -> bool:
+        return len(self._pending) < self.max_sockets
 
-    def _handle_timeouts(self, hosts: list[HostScanStats], now: float) -> None:
-        """Odpowiednik doAnyOutstandingRetransmits() z scan_engine.cc."""
-        for host in hosts:
-            if host.host_timed_out(now):
-                self._abandon_host(host)
-                continue
-
-            for probe in host.expired_probes(now):
-                self._close_probe_socket(probe)
-                host.register_timeout(probe, now)
-                self.group_timing.drop_group(
-                    len(self._pending) + 1, self.perf, now,
-                    window=host.drop_window(),
-                )
-
-    # -- faza 2: wysyłanie nowych sond --------------------------------------
-
-    def _send_new_probes(self, hosts: list[HostScanStats], now: float) -> None:
-        """Odpowiednik doAnyNewProbes() / sendNextScanProbe()."""
-        progress = True
-        while progress:
-            progress = False
-            for host in hosts:
-                if host.timed_out:
-                    continue
-                # dwie bramy: limit deskryptorów i grupowe okno zatłoczenia
-                if len(self._pending) >= self.max_sockets:
-                    return
-                # int(cwnd), a NIE cwnd + low_cwnd: przy max_parallelism = 1
-                # (tak ustawiają -T0, -T1, -T2 oraz jawne --max-parallelism 1)
-                # cwnd i low_cwnd są równe 1, więc stary warunek przepuszczał
-                # DWIE sondy naraz — czyli dwukrotność tempa, o które prosi
-                # szablon wybierany właśnie po to, żeby być cichym.
-                if len(self._pending) >= int(self.group_timing.cwnd):
-                    return
-                if not host.send_ok(now):
-                    continue
-
-                port = host.next_port()
-                if port is None:
-                    continue
-
-                self._launch_probe(host, port, now)
-                progress = True
-                now = time.monotonic()
-
-    def _launch_probe(self, host: HostScanStats, port: int, now: float) -> None:
-        tryno = host.tryno_by_port.get(port, 0)
-        family = host.target.family
-
+    def _launch(self, host: HostScanStats, port: int, tryno: int, ping: bool = False) -> Launch:
+        """Odpowiednik sendConnectScanProbe()."""
         try:
-            sock = socket.socket(family, socket.SOCK_STREAM)
+            sock = socket.socket(host.target.family, socket.SOCK_STREAM)
         except OSError as exc:
-            if exc.errno in (errno.EMFILE, errno.ENFILE):
-                # brak deskryptorów — port wraca do kolejki, spróbujemy później
-                host.ports_todo.appendleft(port)
-                # Podłoga 8 była błędem: gdy realna pojemność jest MNIEJSZA
-                # niż 8, max_sockets zostawało na 8, len(_pending) nigdy go
-                # nie dobijało, więc żadna bramka nie blokowała wysyłki
-                # i pętla kręciła się bez końca na 100% CPU (ulimit -n 10
-                # wystarczał, żeby skan nigdy się nie skończył).
-                self.max_sockets = max(1, min(self.max_sockets, len(self._pending)))
-                if self._pending:
-                    # są sondy w locie — zwolnią deskryptor, warto poczekać
-                    return
-                self._fd_failures += 1
-                if self._fd_failures >= _FD_FAILURE_LIMIT:
-                    self._skip_host(
-                        host,
-                        "brak wolnych deskryptorów: "
-                        f"{exc.strerror or exc} (zwiększ ulimit -n)",
-                    )
-                return
-            # Cokolwiek innego dotyczy całego hosta, nie jednego portu:
-            # typowy przypadek to EAFNOSUPPORT na maszynie z wyłączonym
-            # IPv6 (a getaddrinfo zwraca wtedy adresy AAAA, więc wystarczy
-            # podać nazwę DNS). Wcześniej leciał tu goły traceback
-            # i ginął cały skan, także pozostałych celów.
-            host.ports_todo.appendleft(port)
-            self._skip_host(
-                host, f"socket({self._family_name(family)}): {exc.strerror or exc}"
-            )
-            return
-
+            return self._no_socket(host, exc)
         self._fd_failures = 0
+
         sock.setblocking(False)
-        self._configure_socket(sock, host)
+        try:
+            self._configure_socket(sock, host)
+        except OSError as exc:
+            # Użytkownik zażądał konkretnego źródła (-S / -g). Skan z innego
+            # adresu lub portu to nie to samo, więc nie robimy go po cichu.
+            sock.close()
+            self._skip_host(host, f"bind(): {exc.strerror or exc}")
+            return Launch.HOST_LOST
 
-        probe = Probe(
-            port=port,
-            tryno=tryno,
-            sent_at=now,
-            timeout_at=now + host.probe_timeout_s(),
-            sock=sock,
-        )
+        probe = Probe(port=port, tryno=tryno, sent_at=clock(), sock=sock, ping=ping)
+        code = sock.connect_ex(self._sockaddr(host.target, port))
 
-        addr = self._sockaddr(host.target, port)
-        code = sock.connect_ex(addr)
+        if code in _NO_BUFFERS:
+            sock.close()
+            return Launch.DEFERRED
 
-        if code in _IN_PROGRESS:
-            # typowa droga: czekamy na gotowość do zapisu
-            host.register_sent(probe, now, group=self.group_timing)
-            try:
-                self._selector.register(sock, selectors.EVENT_WRITE)
-            except (KeyError, ValueError):  # pragma: no cover - obronnie
+        if code not in _IN_PROGRESS and host.replies_received == 0:
+            state, _reason = classify_connect_errno(code)
+            if state is PortState.UNKNOWN:
+                # Pierwsze słowo o tym hoście to błąd po NASZEJ stronie, np.
+                # EINVAL dla fe80::1 bez interfejsu. Każdy port skończyłby
+                # się tak samo, więc zamiast tabeli `filtered` podajemy powód.
                 sock.close()
-                host.outstanding.pop(probe.key, None)
-                host.ports_todo.appendleft(port)
-                return
-            self._pending[sock.fileno()] = (host, probe)
-            return
+                self._skip_host(host, f"connect(): {os.strerror(code)}")
+                return Launch.HOST_LOST
 
-        # rozstrzygnięte natychmiast (typowe dla localhost i dla RST)
-        host.register_sent(probe, now, group=self.group_timing)
-        state, reason = classify_connect_errno(code)
-        if state is PortState.UNKNOWN:
-            state, reason = PortState.FILTERED, Reason.NORESPONSE
-        host.register_reply(probe, state, reason, time.monotonic())
-        sock.close()
+        host.register_sent(probe, probe.sent_at)
+        if code in _IN_PROGRESS:
+            self._selector.register(sock, selectors.EVENT_WRITE)
+            self._pending[sock.fileno()] = (host, probe)
+        else:
+            # rozstrzygnięte od ręki (typowe dla localhost)
+            self._handle_result(host, probe, code, clock())
+        return Launch.SENT
+
+    def _no_socket(self, host: HostScanStats, exc: OSError) -> Launch:
+        """socket() zawiódł: albo brakuje deskryptorów, albo to wina hosta."""
+        if exc.errno not in _NO_DESCRIPTORS:
+            # Typowy przypadek to EAFNOSUPPORT na maszynie z wyłączonym IPv6.
+            # Dotyczy całego hosta, ale nie pozostałych celów.
+            self._skip_host(
+                host, f"socket({self._family_name(host.target.family)}): {exc.strerror or exc}"
+            )
+            return Launch.HOST_LOST
+
+        # Podłoga musi wynosić 1, a nie np. 8: gdy realna pojemność jest
+        # mniejsza niż podłoga, bramka nigdy się nie zamyka i pętla kręci się
+        # bez końca na 100% CPU (wystarczał `ulimit -n 10`).
+        self.max_sockets = max(1, min(self.max_sockets, len(self._pending)))
+        if not self._pending:
+            # nie ma sondy, której koniec zwolniłby deskryptor
+            self._fd_failures += 1
+            if self._fd_failures >= _FD_FAILURE_LIMIT:
+                self._skip_host(
+                    host,
+                    "brak wolnych deskryptorów: "
+                    f"{exc.strerror or exc} (zwiększ ulimit -n)",
+                )
+                return Launch.HOST_LOST
+        return Launch.DEFERRED
 
     def _configure_socket(self, sock: socket.socket, host: HostScanStats) -> None:
-        """Odpowiednik init_socket() z scan_engine_connect.cc."""
+        """Odpowiednik init_socket(). Rzuca OSError, gdy nie da się zająć źródła."""
+        # Zamknięcie z SO_LINGER = 0 wysyła RST zamiast FIN. Inaczej każdy
+        # otwarty port zostawiałby u nas gniazdo w TIME_WAIT na minutę.
         try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, _LINGER_RST)
         except OSError:
             pass
 
         if self.opts.source_ip or self.opts.source_port:
-            bind_ip = self.opts.source_ip or (
-                "::" if host.target.is_ipv6 else "0.0.0.0"
-            )
-            try:
-                sock.bind((bind_ip, self.opts.source_port or 0))
-            except OSError:
-                pass
-
-        # Nie chcemy, by jądro trzymało socket w TIME_WAIT po zamknięciu —
-        # nmap ustawia SO_LINGER z czasem 0, żeby wysłać RST zamiast FIN.
-        try:
-            import struct as _struct
-
-            # Windows ma inny układ struct linger: dwa u_short, nie dwa int,
-            # więc "ii" dawało 8 bajtów tam, gdzie jądro oczekuje 4 —
-            # setsockopt zwracał WSAEFAULT i opcja po cichu nie była ustawiana.
-            layout = "hh" if sys.platform == "win32" else "ii"
-            sock.setsockopt(
-                socket.SOL_SOCKET,
-                socket.SO_LINGER,
-                _struct.pack(layout, 1, 0),
-            )
-        except OSError:
-            pass
+            # wiele gniazd naraz ma wychodzić z tego samego portu źródłowego
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            any_address = "::" if host.target.is_ipv6 else "0.0.0.0"
+            sock.bind((self.opts.source_ip or any_address, self.opts.source_port or 0))
 
     @staticmethod
     def _sockaddr(target: Target, port: int):
@@ -382,143 +331,63 @@ class ConnectScanner:
             return (target.ip, port, 0, 0)
         return (target.ip, port)
 
-    # -- faza 3: czekanie na odpowiedzi -------------------------------------
-
-    def _wait_for_responses(self, hosts: list[HostScanStats]) -> None:
-        """Odpowiednik waitForResponses() + do_one_select_round()."""
-        timeout = self._select_timeout(hosts)
-
-        if not self._pending:
-            # Nic nie jest zarejestrowane w selektorze, więc select() nie
-            # uśpiłby nas ani na chwilę — a czekać trzeba (--scan-delay).
-            if timeout > 0:
-                time.sleep(timeout)
-            return
-
-        events = self._selector.select(timeout)
-        now = time.monotonic()
-
-        for key, _mask in events:
-            sock = key.fileobj
-            fd = sock.fileno()
-            entry = self._pending.pop(fd, None)
-            if entry is None:  # pragma: no cover - obronnie
-                self._safe_unregister(sock)
-                continue
-
-            host, probe = entry
-            self._safe_unregister(sock)
-
-            try:
-                code = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
-            except OSError as exc:
-                code = exc.errno or errno.ETIMEDOUT
-
-            if code == 0 and not connection_established(sock):
-                # SO_ERROR mówi "bez błędu", ale połączenia NIE MA, więc to
-                # nie jest otwarty port. Ponowne czytanie SO_ERROR nic nie da:
-                # jądro czyści je przy pierwszym odczycie (zmierzone — dla
-                # zamkniętego portu 1. czytanie daje ECONNREFUSED, 2. już 0).
-                # Nie mamy więc użytecznej odpowiedzi i NIE wymyślamy stanu:
-                # port idzie normalną ścieżką retransmisji, a po wyczerpaniu
-                # prób dostanie filtered/no-response.
-                host.register_timeout(probe, now)
-                sock.close()
-                continue
-
-            state, reason = classify_connect_errno(code)
-
-            if state is PortState.UNKNOWN:
-                # nieznane errno: nmap loguje ostrzeżenie i traktuje jak brak
-                # odpowiedzi; robimy to samo, zamiast przerywać skan
-                state, reason = PortState.FILTERED, Reason.NORESPONSE
-
-            host.register_reply(probe, state, reason, now)
-            self.group_timing.ack(self.perf)
-            sock.close()
-
-    def _select_timeout(self, hosts: list[HostScanStats]) -> float:
-        """Do najbliższego wygaśnięcia sondy albo końca --scan-delay."""
-        return select_timeout(hosts, time.monotonic())
-
-    # -- porządki -----------------------------------------------------------
-
-    def _safe_unregister(self, sock) -> None:
-        try:
-            self._selector.unregister(sock)
-        except (KeyError, ValueError, OSError):
-            pass
-
-    def _close_probe_socket(self, probe: Probe) -> None:
-        sock = probe.sock
-        if sock is None:
-            return
-        try:
-            fd = sock.fileno()
-        except OSError:
-            fd = -1
-        if fd >= 0:
-            self._pending.pop(fd, None)
-        self._safe_unregister(sock)
-        try:
-            sock.close()
-        except OSError:
-            pass
-        probe.sock = None
-
     @staticmethod
     def _family_name(family: int) -> str:
         return {socket.AF_INET: "AF_INET", socket.AF_INET6: "AF_INET6"}.get(
             family, str(family)
         )
 
-    def _skip_host(self, host: HostScanStats, reason: str) -> None:
-        """Host nie da się przeskanować — zapisujemy powód i zamykamy go."""
-        for probe in list(host.outstanding.values()):
-            self._close_probe_socket(probe)
-        host.abandon_outstanding()
-        host.skip_reason = reason
+    # -- odbiór -------------------------------------------------------------
 
-    def _abandon_host(self, host: HostScanStats) -> None:
-        for probe in list(host.outstanding.values()):
-            self._close_probe_socket(probe)
-        host.abandon_outstanding()
-        host.timed_out = True
+    def _poll(self, timeout: float) -> None:
+        """Odpowiednik do_one_select_round()."""
+        if not self._pending:
+            # select() bez gniazd nie śpi, a na Windowsie zwraca błąd
+            if timeout > 0:
+                time.sleep(timeout)
+            return
 
-    def _finish_host(self, host: HostScanStats) -> None:
-        for probe in list(host.outstanding.values()):
-            self._close_probe_socket(probe)
-        # Hosta porzuconego (--host-timeout) ani pominiętego NIE finalizujemy:
-        # finalize() dopisuje każdemu niezbadanemu portowi domyślne 'filtered',
-        # czyli WYMYŚLA stany dla portów, do których nie poszła ani jedna
-        # sonda. W wyjściu tekstowym to nie było widoczne ("Skipping host due
-        # to host timeout"), ale -oG i -oJ wypisywały pełną listę portów —
-        # i to właśnie te formaty się parsuje. nmap po host-timeout nie
-        # raportuje portów hosta.
-        if host.skip_reason is None and not host.timed_out:
-            host.finalize()
+        events = self._selector.select(timeout)
+        now = clock()
+        for key, _mask in events:
+            # gniazdo mogło zniknąć przy obsłudze wcześniejszego zdarzenia
+            # z tej samej paczki (np. gdy pominęliśmy cały host)
+            entry = self._pending.get(key.fd)
+            if entry is not None:
+                host, probe = entry
+                self._handle_result(host, probe, read_connect_result(probe.sock), now)
 
-    def _cleanup(self) -> None:
-        for _host, probe in list(self._pending.values()):
-            self._close_probe_socket(probe)
-        self._pending.clear()
-        try:
-            self._selector.close()
-        except OSError:
-            pass
+    def _handle_result(
+        self, host: HostScanStats, probe: Probe, code: int | None, now: float
+    ) -> None:
+        """Odpowiednik handleConnectResult()."""
+        state, reason = PortState.UNKNOWN, Reason.UNKNOWN
+        if code is not None and not (code == 0 and is_self_connected(probe.sock)):
+            state, reason = classify_connect_errno(code)
+        self._release(probe)
 
-    def _build_report(self, host: HostScanStats) -> HostReport:
-        return HostReport(
-            target=host.target,
-            portlist=host.portlist,
-            scanned_ports=host.scanned_ports,
-            elapsed_s=time.monotonic() - host.start_time,
-            probes_sent=host.probes_sent,
-            replies_received=host.replies_received,
-            timed_out=host.timed_out,
-            host_up=host.skip_reason is None,
-            skip_reason=host.skip_reason,
-        )
+        if state is PortState.UNKNOWN:
+            # Nie dowiedzieliśmy się niczego o porcie, więc nie zgadujemy:
+            # port idzie zwykłą drogą retransmisji, a self-connect dostanie
+            # w następnej próbie inny port źródłowy.
+            if code:
+                host.note(f"nietypowy błąd connect(): {os.strerror(code)}")
+            host.register_timeout(probe, now)
+            return
+        self._answer(host, probe, state, reason, now)
+
+    def _ping_score(self, port: int, state: PortState) -> int:
+        # Każdy port, który odpowiedział, jest tak samo dobry, więc zostajemy
+        # przy pierwszym zamiast zmieniać go przy każdej odpowiedzi.
+        return 10
+
+    def _release(self, probe: Probe) -> None:
+        sock, probe.sock = probe.sock, None
+        if sock is None:
+            return
+        if self._pending.pop(sock.fileno(), None) is not None:
+            self._selector.unregister(sock)
+        sock.close()
 
 
 def connect_scan(targets: list[Target], opts: ScanOptions) -> list[HostReport]:

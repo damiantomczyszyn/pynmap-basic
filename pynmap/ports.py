@@ -19,6 +19,7 @@ import random
 from dataclasses import dataclass, field
 
 from .constants import PortState, Reason
+from .services import POPULAR_TCP_PORTS
 
 
 class PortSpecError(ValueError):
@@ -143,12 +144,20 @@ def _parse_single(text: str, service_lookup=None) -> int:
 
 def order_ports(ports: list[int], randomize: bool = True, rng=None) -> list[int]:
     """
-    nmap domyślnie losuje kolejność portów; -r ją wyłącza.
+    Kolejność wysyłania: losowa, ale z popularnymi portami na początku.
+
     Losowanie utrudnia wykrycie skanu przez proste IDS-y oparte o sekwencję.
+    Popularne porty idą pierwsze, bo do pierwszej odpowiedzi nie znamy RTT,
+    więc każda dziesiątka cichych portów kosztuje pełne timeouty z -T. Na
+    hoście za firewallem (1100 portów, odpowiada 98) czysto losowa kolejność
+    dawała od 3,7 do 15 s, zależnie od szczęścia. nmap robi to samo.
+
+    -r (randomize=False) zostawia porty po kolei.
     """
     out = list(ports)
     if randomize:
         (rng or random).shuffle(out)
+        out.sort(key=lambda port: port not in POPULAR_TCP_PORTS)   # sort jest stabilny
     return out
 
 
@@ -168,6 +177,21 @@ class PortResult:
     service: str | None = None
     tryno: int = 0
     rtt_us: int | None = None
+
+
+# Co zostaje, gdy na jeden port przyszły dwie różne odpowiedzi — odpowiednik
+# decyzji z ultrascan_port_pspec_update(). Wygrywa odpowiedź, która mówi
+# więcej: SYN/ACK od samego portu przebija błąd ICMP od routera po drodze,
+# a cokolwiek przebija brak odpowiedzi.
+_STATE_PRECEDENCE = {
+    PortState.UNKNOWN: 0,
+    PortState.OPEN_FILTERED: 1,
+    PortState.CLOSED_FILTERED: 1,
+    PortState.FILTERED: 2,
+    PortState.UNFILTERED: 3,
+    PortState.CLOSED: 4,
+    PortState.OPEN: 5,
+}
 
 
 @dataclass
@@ -202,6 +226,22 @@ class PortList:
         entry.tryno = tryno
         if rtt_us is not None:
             entry.rtt_us = rtt_us
+
+    def has_result(self, port: int) -> bool:
+        return port in self.results
+
+    def update_state(self, port: int, state: PortState, **details) -> bool:
+        """
+        Jak set_state(), ale nie pozwala gorszej odpowiedzi nadpisać lepszej.
+
+        Potrzebne, odkąd przyjmujemy odpowiedzi spóźnione: na jeden port mogą
+        przyjść dwie, w dowolnej kolejności. Zwraca True, jeśli stan zapisano.
+        """
+        known = self.results.get(port)
+        if known and _STATE_PRECEDENCE[state] <= _STATE_PRECEDENCE[known.state]:
+            return False
+        self.set_state(port, state, **details)
+        return True
 
     def get(self, port: int) -> PortResult:
         return self.results.get(port) or PortResult(

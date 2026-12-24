@@ -1,20 +1,44 @@
 """
-Testy connect scanu (-sT) — logika errno, retransmisje i test end-to-end
-na prawdziwym listenerze lokalnym.
+Testy connect scanu (-sT): tłumaczenie errno, obsługa gniazd i skany
+prawdziwych lokalnych serwerów. Tempo i retransmisje: test_engine.py.
 """
 
 import errno
+import os
 import socket
+import struct
+import sys
 import threading
 import time
 
 import pytest
 
 from pynmap.constants import PortState, Reason, ScanType
-from pynmap.engine import HostScanStats, Probe, ScanOptions
-from pynmap.scan_connect import ConnectScanner, classify_connect_errno, connect_scan
+from pynmap.engine import Launch, ScanOptions, clock
+from pynmap.scan_connect import (
+    _FD_FAILURE_LIMIT,
+    _IN_PROGRESS,
+    ConnectScanner,
+    classify_connect_errno,
+    connect_scan,
+    is_self_connected,
+    read_connect_result,
+)
 from pynmap.targets import Target
 from pynmap.timing import TIMING_TEMPLATES
+
+LOCAL = Target(ip="127.0.0.1")
+
+
+def _opts(ports, **options):
+    options.setdefault("timing", TIMING_TEMPLATES[4])
+    return ScanOptions(
+        scan_type=ScanType.CONNECT,
+        ports=list(ports),
+        randomize_ports=False,
+        resolve_dns=False,
+        **options,
+    )
 
 # ---------------------------------------------------------------------------
 # Mapowanie errno -> stan (tabela z handleConnectResult)
@@ -26,7 +50,9 @@ from pynmap.timing import TIMING_TEMPLATES
     [
         (0, PortState.OPEN, Reason.CONACCEPT),
         (errno.EISCONN, PortState.OPEN, Reason.CONACCEPT),
-        (errno.EAGAIN, PortState.OPEN, Reason.CONACCEPT),
+        # połączenie powstało i dopiero potem zostało zerwane
+        (errno.ECONNRESET, PortState.OPEN, Reason.CONACCEPT),
+        (errno.EPIPE, PortState.OPEN, Reason.CONACCEPT),
         (errno.ECONNREFUSED, PortState.CLOSED, Reason.CONREFUSED),
         (errno.EACCES, PortState.FILTERED, Reason.ADMINPROHIBITED),
         (errno.EPERM, PortState.FILTERED, Reason.ADMINPROHIBITED),
@@ -49,165 +75,76 @@ def test_unknown_errno_is_unknown():
     assert reason is Reason.UNKNOWN
 
 
+def test_in_progress_codes_are_never_port_states():
+    """
+    Kod "connect() w toku" nie może zarazem oznaczać stanu portu. Na Windowsie
+    EWOULDBLOCK (10035) zwraca KAŻDY nieblokujący connect(), więc wpis
+    EAGAIN -> open pokazywałby wszystkie porty jako otwarte. nmap też nie
+    przypisuje EAGAIN stanu portu.
+    """
+    for code in _IN_PROGRESS:
+        assert classify_connect_errno(code)[0] is PortState.UNKNOWN, code
+    assert {errno.EINPROGRESS, errno.EAGAIN, 10035, 10036, 10037} <= _IN_PROGRESS
+
+
 # ---------------------------------------------------------------------------
-# HostScanStats — kolejkowanie, okno, retransmisje
+# Odczyt wyniku z gniazda
 # ---------------------------------------------------------------------------
 
 
-def _stats(ports, **kwargs):
-    opts = ScanOptions(
-        scan_type=ScanType.CONNECT,
-        ports=ports,
-        timing=TIMING_TEMPLATES[3],
-        randomize_ports=False,
-        **kwargs,
-    )
-    return HostScanStats(Target(ip="10.0.0.1"), opts, opts.build_perf(), now=0.0)
+class _FakeSocket:
+    """Gniazdo z zadanymi wynikami kolejnych odczytów SO_ERROR."""
+
+    def __init__(self, so_errors, connected):
+        self.so_errors = list(so_errors)
+        self.connected = connected
+
+    def getsockopt(self, *_args):
+        return self.so_errors.pop(0)
+
+    def getpeername(self):
+        if not self.connected:
+            raise OSError(errno.ENOTCONN, "not connected")
+        return ("192.0.2.1", 80)
 
 
-def test_ports_are_queued_in_order_when_not_randomized():
-    hss = _stats([22, 80, 443])
-    assert [hss.next_port() for _ in range(3)] == [22, 80, 443]
-    assert hss.next_port() is None
+@pytest.mark.parametrize(
+    "so_errors, connected, expected",
+    [
+        ([0], True, 0),
+        ([errno.ECONNREFUSED], False, errno.ECONNREFUSED),
+        # RST wszedł między odczyt SO_ERROR a getpeername()
+        ([0, errno.ECONNRESET], False, errno.ECONNRESET),
+        # brak błędu i brak połączenia: nic nie wiadomo
+        ([0, 0], False, None),
+    ],
+)
+def test_read_connect_result(so_errors, connected, expected):
+    assert read_connect_result(_FakeSocket(so_errors, connected)) == expected
 
 
-def test_retry_stack_has_priority_over_fresh_ports():
-    hss = _stats([22, 80, 443])
-    hss.retry_stack.append(9999)
-    assert hss.next_port() == 9999   # najpierw retransmisja
-    assert hss.next_port() == 22
+def test_write_ready_socket_without_connection_is_not_reported_open(monkeypatch):
+    """
+    Test miejsca wywołania: SO_ERROR == 0 na gnieździe, które nie jest
+    połączone, nie może dać `open`. Tak wygląda gniazdo, którego connect()
+    jądro w ogóle nie zaczęło (EAGAIN).
+    """
+    real_socket = socket.socket
 
+    class NeverConnects(real_socket):
+        def connect_ex(self, _address):
+            return errno.EAGAIN
 
-def test_send_ok_respects_congestion_window():
-    hss = _stats(list(range(1, 100)))
-    hss.timing.cwnd = 3.0
-
-    for port in (1, 2, 3):
-        probe = Probe(port=port, tryno=0, sent_at=0.0, timeout_at=10.0)
-        hss.register_sent(probe, 0.0)
-
-    assert hss.in_flight == 3
-    assert hss.send_ok(0.0) is False
-
-    hss.timing.cwnd = 4.0
-    assert hss.send_ok(0.0) is True
-
-
-def test_send_ok_respects_scan_delay():
-    hss = _stats([80], scan_delay_s=1.0)
-    hss.last_probe_sent = 10.0
-    assert hss.send_ok(10.5) is False
-    assert hss.send_ok(11.1) is True
-
-
-def test_timeout_retries_until_cap_then_marks_filtered():
-    hss = _stats([80], max_retries=2)
-
-    # próba 0 i 1 -> wracają na stos
-    for tryno in (0, 1):
-        probe = Probe(port=80, tryno=tryno, sent_at=0.0, timeout_at=1.0)
-        hss.register_sent(probe, 0.0)
-        assert hss.register_timeout(probe, now=2.0) is True
-        assert hss.retry_stack == [80]
-        hss.retry_stack.clear()
-
-    # próba 2 == max_retries -> koniec, port filtered
-    probe = Probe(port=80, tryno=2, sent_at=0.0, timeout_at=1.0)
-    hss.register_sent(probe, 0.0)
-    assert hss.register_timeout(probe, now=2.0) is False
-    assert hss.portlist.get(80).state is PortState.FILTERED
-    assert hss.portlist.get(80).reason is Reason.NORESPONSE
-
-
-def test_timeout_collapses_congestion_window():
-    hss = _stats([80])
-    hss.timing.cwnd = 40.0
-    probe = Probe(port=80, tryno=0, sent_at=0.0, timeout_at=1.0)
-    hss.register_sent(probe, 0.0)
-    hss.register_timeout(probe, now=2.0)
-    assert hss.timing.cwnd == float(hss.perf.low_cwnd)
-
-
-def test_reply_learns_rtt_only_on_first_try():
-    hss = _stats([80, 443])
-
-    first = Probe(port=80, tryno=0, sent_at=0.0, timeout_at=1.0)
-    hss.register_sent(first, 0.0)
-    hss.register_reply(first, PortState.OPEN, Reason.CONACCEPT, now=0.25)
-    assert hss.to.srtt == 250_000          # nauczył się RTT
-
-    srtt_before = hss.to.srtt
-    retry = Probe(port=443, tryno=2, sent_at=0.0, timeout_at=1.0)
-    hss.register_sent(retry, 0.0)
-    hss.register_reply(retry, PortState.OPEN, Reason.CONACCEPT, now=0.90)
-    assert hss.to.srtt == srtt_before      # retransmisja nie uczy RTT
-
-
-def test_host_timeout_detection():
-    hss = _stats([80], host_timeout_s=5.0)
-    assert hss.host_timed_out(now=4.0) is False
-    assert hss.host_timed_out(now=5.1) is True
-
-
-def test_completed_when_no_work_left():
-    hss = _stats([80])
-    assert hss.completed() is False
-    hss.next_port()
-    assert hss.completed() is True
-
-
-def test_finalize_fills_unanswered_ports_as_filtered():
-    hss = _stats([80, 443, 8080])
-    hss.portlist.set_state(80, PortState.OPEN, Reason.CONACCEPT)
-    hss.finalize()
-    assert hss.portlist.get(443).state is PortState.FILTERED
-    assert hss.portlist.get(8080).state is PortState.FILTERED
+    monkeypatch.setattr(socket, "socket", NeverConnects)
+    report = connect_scan([LOCAL], _opts([80], max_retries=1))[0]
+    assert report.probes_sent == 2, "brak odpowiedzi musi iść drogą retransmisji"
+    assert report.portlist.get(80).state is PortState.FILTERED
+    assert report.portlist.get(80).reason is Reason.NORESPONSE
 
 
 # ---------------------------------------------------------------------------
 # Test end-to-end na lokalnym listenerze
 # ---------------------------------------------------------------------------
-
-
-@pytest.fixture
-def listener():
-    """Startuje listener na losowym wolnym porcie 127.0.0.1."""
-    srv = socket.socket()
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("127.0.0.1", 0))
-    srv.listen(32)
-    port = srv.getsockname()[1]
-
-    stop = threading.Event()
-
-    def accept_loop():
-        srv.settimeout(0.2)
-        while not stop.is_set():
-            try:
-                conn, _ = srv.accept()
-                conn.close()
-            except (TimeoutError, OSError):
-                continue
-
-    thread = threading.Thread(target=accept_loop, daemon=True)
-    thread.start()
-    time.sleep(0.05)
-
-    yield port
-
-    stop.set()
-    thread.join(timeout=1.0)
-    srv.close()
-
-
-@pytest.fixture
-def closed_port():
-    """Port, na którym pewnie nikt nie słucha (bindujemy i zwalniamy)."""
-    tmp = socket.socket()
-    tmp.bind(("127.0.0.1", 0))
-    port = tmp.getsockname()[1]
-    tmp.close()
-    return port
 
 
 def test_connect_scan_detects_open_and_closed(listener, closed_port):
@@ -281,6 +218,157 @@ def test_connect_scan_multiple_hosts(listener):
 
 
 # ---------------------------------------------------------------------------
+# Fałszywe i przeoczone `open`
+# ---------------------------------------------------------------------------
+
+
+def test_self_connect_is_not_an_open_port(closed_port):
+    """
+    Port źródłowy równy badanemu: gniazdo łączy się samo ze sobą i connect()
+    się udaje, choć nikt nie nasłuchuje. Przy `-sT -p- localhost` jądro samo
+    trafiało na taki port co kilka przebiegów. Tu wymuszamy to przez -g.
+    """
+    with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", closed_port))
+        if sock.connect_ex(("127.0.0.1", closed_port)) != 0:
+            pytest.skip("ten system nie pozwala gniazdu połączyć się ze sobą")
+        assert is_self_connected(sock)
+
+    opts = _opts([closed_port], source_port=closed_port)
+    report = connect_scan([LOCAL], opts)[0]
+    assert report.portlist.get(closed_port).state is not PortState.OPEN
+
+
+def test_real_connection_is_not_a_self_connect(listener):
+    with socket.create_connection(("127.0.0.1", listener)) as sock:
+        assert not is_self_connected(sock)
+
+
+def test_port_that_accepts_and_resets_is_open():
+    """
+    Usługa, która przyjmuje połączenie i od razu je zrywa (TCP wrappers, proxy
+    bez backendu). SO_ERROR daje wtedy ECONNRESET. SYN scan pokazuje taki port
+    jako otwarty; -sT kiedyś pokazywał `filtered`.
+    """
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(64)
+    port = srv.getsockname()[1]
+    layout = "hh" if sys.platform == "win32" else "ii"
+
+    def reset_everyone():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(layout, 1, 0))
+            conn.close()
+
+    threading.Thread(target=reset_everyone, daemon=True).start()
+    try:
+        states = {
+            connect_scan([LOCAL], _opts([port]))[0].portlist.get(port).state
+            for _ in range(50)
+        }
+    finally:
+        srv.close()
+    assert states == {PortState.OPEN}
+
+
+# ---------------------------------------------------------------------------
+# Źródło wymuszone przez użytkownika (-S, -g)
+# ---------------------------------------------------------------------------
+
+
+def test_unusable_source_address_is_an_error_not_a_silent_change(listener):
+    """
+    Skan z innego adresu niż zamówiony to inny skan (reguły firewalla patrzą
+    na źródło), więc nie wolno go wykonać po cichu.
+    """
+    report = connect_scan([LOCAL], _opts([listener], source_ip="192.0.2.77"))[0]
+    assert report.skip_reason.startswith("bind()")
+    assert report.probes_sent == 0
+    assert report.portlist.results == {}
+
+
+def test_source_port_is_used(listener):
+    """Serwer ma zobaczyć połączenie z portu podanego w -g."""
+    with socket.socket() as tmp:
+        tmp.bind(("127.0.0.1", 0))
+        source_port = tmp.getsockname()[1]
+    seen = []
+    real_connect = socket.socket.connect_ex
+
+    class Spy(socket.socket):
+        def connect_ex(self, address):
+            code = real_connect(self, address)
+            seen.append(self.getsockname()[1])
+            return code
+
+    scanner = ConnectScanner(_opts([listener], source_port=source_port))
+    original, socket.socket = socket.socket, Spy
+    try:
+        report = scanner.scan([LOCAL])[0]
+    finally:
+        socket.socket = original
+    assert seen == [source_port]
+    assert report.portlist.get(listener).state is PortState.OPEN
+
+
+# ---------------------------------------------------------------------------
+# Błędy po naszej stronie
+# ---------------------------------------------------------------------------
+
+
+def test_local_error_on_the_first_probe_skips_the_host(monkeypatch):
+    """
+    EINVAL (np. fe80::1 bez interfejsu) spotkałby każdy port tak samo.
+    Tabela pełna `filtered` udawałaby wtedy wynik skanu.
+    """
+    monkeypatch.setattr(socket.socket, "connect_ex", lambda *_a: errno.EINVAL, raising=False)
+    report = connect_scan([LOCAL], _opts(range(1, 50)))[0]
+    assert os.strerror(errno.EINVAL) in report.skip_reason
+    assert report.portlist.results == {}
+
+
+@pytest.mark.parametrize("limit", [{}, {"host_timeout_s": 0.2}])
+def test_scan_closes_every_socket(listener, closed_port, silent_port, limit):
+    """Gniazda po sukcesie, odmowie, timeoucie i porzuceniu hosta w pół skanu."""
+    if not os.path.isdir("/proc/self/fd"):
+        pytest.skip("wymaga /proc")
+    before = len(os.listdir("/proc/self/fd"))
+    report = connect_scan([LOCAL], _opts([listener, closed_port, silent_port], **limit))[0]
+    assert report.timed_out is bool(limit)
+    assert len(os.listdir("/proc/self/fd")) == before
+
+
+def test_timed_out_socket_is_closed_right_away(silent_port, monkeypatch):
+    """
+    Gniazdo po timeoucie już nic nie wniesie, a zajmuje deskryptor. Trzymanie
+    go do końca skanu zapychało limit i blokowało kolejne porty.
+    """
+    waiting = []
+    launch = ConnectScanner._launch
+
+    def spy(self, *args, **kwargs):
+        waiting.append(len(self._pending))
+        return launch(self, *args, **kwargs)
+
+    monkeypatch.setattr(ConnectScanner, "_launch", spy)
+    connect_scan([LOCAL], _opts([silent_port]))
+    assert waiting == [0, 0]
+
+
+def test_silent_port_is_filtered_after_one_retry(silent_port):
+    report = connect_scan([LOCAL], _opts([silent_port]))[0]
+    entry = report.portlist.get(silent_port)
+    assert (entry.state, entry.reason) == (PortState.FILTERED, Reason.NORESPONSE)
+    assert report.probes_sent == 2
+
+
+# ---------------------------------------------------------------------------
 # Błąd socket() nie może wywrócić całego skanu
 # ---------------------------------------------------------------------------
 
@@ -323,10 +411,8 @@ def test_unsupported_address_family_skips_host_not_scan(monkeypatch):
     assert skipped.host_up is False
     assert skipped.skip_reason is not None
     assert "AF_INET6" in skipped.skip_reason
-    # Czesc (b) poprawki: _finish_host() NIE wola finalize() dla pominietego
-    # hosta. Bez tych asercji neutralizacja straznika `host.skip_reason is
-    # None` przechodzila cala suite, a host, dla ktorego nie powstalo ani
-    # jedno gniazdo, dostawal w raporcie widmowe porty filtered/no-response.
+    # Pominięty host nie może dostać widmowych portów filtered/no-response:
+    # nie powstało dla niego ani jedno gniazdo.
     assert skipped.probes_sent == 0
     assert skipped.portlist.results == {}
     assert skipped.portlist.count_by_state() == {}
@@ -386,60 +472,8 @@ def test_fd_exhaustion_requeues_port_instead_of_skipping(monkeypatch, closed_por
 
 
 # ---------------------------------------------------------------------------
-# --host-timeout nie moze wymyslac stanow portow
+# --host-timeout nie może wymyślać stanów portów
 # ---------------------------------------------------------------------------
-
-
-def test_finish_host_does_not_finalize_a_timed_out_host():
-    """
-    Po --host-timeout raportujemy TYLKO porty, do ktorych poszla sonda.
-
-    finalize() dopisuje kazdemu niezbadanemu portowi domyslne 'filtered',
-    wiec porzucony host wygladal na w pelni przeskanowany: wyjscie tekstowe
-    mowilo "Skipping host due to host timeout", ale -oG i -oJ wypisywaly
-    pelna liste portow z WYMYSLONYMI stanami — i to wlasnie te formaty
-    sie parsuje.
-
-    Test celuje w sam punkt decyzyjny, bez wyscigu z zegarem: poprzednia
-    wersja robila prawdziwy skan z --host-timeout 100ms i przechodzila albo
-    nie, zaleznie od obciazenia maszyny.
-    """
-    opts = ScanOptions(
-        ports=[22, 80, 443],
-        timing=TIMING_TEMPLATES[4],
-        randomize_ports=False,
-        resolve_dns=False,
-    )
-    perf = opts.build_perf()
-    scanner = ConnectScanner(opts, perf)
-    host = HostScanStats(Target(ip="192.0.2.1"), opts, perf, now=time.monotonic())
-
-    # jeden port zdazyl odpowiedziec, pozostale dwie sondy nigdy nie poszly
-    host.portlist.set_state(22, PortState.OPEN, Reason.CONACCEPT, rtt_us=120)
-    host.timed_out = True
-
-    scanner._finish_host(host)
-
-    assert set(host.portlist.results) == {22}, "stany portow 80/443 zostaly wymyslone"
-
-
-def test_finish_host_finalizes_a_completed_host():
-    """Kontrola: host dobiegniety do konca MUSI miec kazdy zamowiony port."""
-    opts = ScanOptions(
-        ports=[22, 80, 443],
-        timing=TIMING_TEMPLATES[4],
-        randomize_ports=False,
-        resolve_dns=False,
-    )
-    perf = opts.build_perf()
-    scanner = ConnectScanner(opts, perf)
-    host = HostScanStats(Target(ip="192.0.2.1"), opts, perf, now=time.monotonic())
-    host.portlist.set_state(22, PortState.OPEN, Reason.CONACCEPT, rtt_us=120)
-
-    scanner._finish_host(host)
-
-    assert set(host.portlist.results) == {22, 80, 443}
-    assert host.portlist.get(80).state is PortState.FILTERED
 
 
 def test_host_timeout_end_to_end_never_invents_states(listener):
@@ -474,71 +508,57 @@ def test_host_timeout_end_to_end_never_invents_states(listener):
 # ---------------------------------------------------------------------------
 
 
+def _scanner_without_descriptors(monkeypatch, code):
+    def no_descriptors(*_args, **_kwargs):
+        raise OSError(code, "Too many open files")
+
+    scanner = ConnectScanner(_opts([80, 443]))
+    host = scanner._make_host(LOCAL)
+    monkeypatch.setattr(socket, "socket", no_descriptors)
+    return scanner, host
+
+
 def test_persistent_fd_exhaustion_skips_host_instead_of_spinning(monkeypatch):
     """
-    Gdy socket() zawodzi ZA KAZDYM razem i nie ma ani jednej sondy w locie,
-    nikt nie zwolni deskryptora — kolejne proby to petla bez postepu.
-    Stara wersja ustawiala max_sockets = max(8, len(_pending)); gdy realna
-    pojemnosc byla mniejsza niz 8, zadna bramka nie blokowala wysylki
-    i skan krecil sie bez konca na 100% CPU (ulimit -n 10 wystarczal).
-
-    Test celuje w maszyne stanow, a nie w czas: nie uruchamia skanu do konca,
-    wiec nie moze zawisnac, jesli poprawka zniknie.
+    Gdy socket() zawodzi za każdym razem i nie ma sondy w locie, nikt nie
+    zwolni deskryptora, więc kolejne próby to pętla bez postępu (wystarczał
+    `ulimit -n 10`).
     """
-    opts = ScanOptions(
-        ports=[80, 443],
-        timing=TIMING_TEMPLATES[4],
-        randomize_ports=False,
-        resolve_dns=False,
-    )
-    perf = opts.build_perf()
-    scanner = ConnectScanner(opts, perf)
-    host = HostScanStats(Target(ip="192.0.2.1"), opts, perf, now=time.monotonic())
-
-    def always_emfile(*_a, **_kw):
-        raise OSError(errno.EMFILE, "Too many open files")
-
-    monkeypatch.setattr(socket, "socket", always_emfile)
-
-    from pynmap.scan_connect import _FD_FAILURE_LIMIT
-
-    now = time.monotonic()
-    for _ in range(_FD_FAILURE_LIMIT):
+    scanner, host = _scanner_without_descriptors(monkeypatch, errno.EMFILE)
+    for _ in range(_FD_FAILURE_LIMIT - 1):
+        assert scanner._launch(host, 80, 0) is Launch.DEFERRED
         assert host.skip_reason is None
-        scanner._launch_probe(host, 80, now)
-
-    assert host.skip_reason is not None, (
-        "trwaly brak deskryptorow nie konczy hosta -> petla bez postepu"
-    )
+    assert scanner._launch(host, 80, 0) is Launch.HOST_LOST
     assert "deskryptor" in host.skip_reason
-    assert host.completed(), "kolejki niewyczyszczone, petla glowna sie nie skonczy"
+    assert host.completed(), "kolejki niewyczyszczone, pętla główna się nie skończy"
 
 
 def test_fd_exhaustion_does_not_keep_a_floor_above_real_capacity(monkeypatch):
     """
-    max_sockets nie moze zostac na wartosci WYZSZEJ niz realna pojemnosc,
-    bo wtedy bramka deskryptorow nigdy nie blokuje wysylki.
+    max_sockets nie może zostać na wartości wyższej niż realna pojemność,
+    bo wtedy bramka deskryptorów nigdy nie zatrzyma wysyłki.
     """
-    opts = ScanOptions(
-        ports=[80],
-        timing=TIMING_TEMPLATES[4],
-        randomize_ports=False,
-        resolve_dns=False,
-    )
-    perf = opts.build_perf()
-    scanner = ConnectScanner(opts, perf)
-    host = HostScanStats(Target(ip="192.0.2.1"), opts, perf, now=time.monotonic())
+    scanner, host = _scanner_without_descriptors(monkeypatch, errno.ENFILE)
+    scanner._launch(host, 80, 0)
+    assert scanner.max_sockets == 1
 
-    def always_enfile(*_a, **_kw):
-        raise OSError(errno.ENFILE, "File table overflow")
 
-    monkeypatch.setattr(socket, "socket", always_enfile)
-    scanner._launch_probe(host, 80, time.monotonic())
-
-    assert not scanner._pending
-    assert scanner.max_sockets <= 1, (
-        f"max_sockets = {scanner.max_sockets} przy zerowej pojemnosci"
-    )
+def test_scan_survives_a_tiny_descriptor_limit(listener):
+    """Prawdziwy mały limit zamiast podmienionego socket()."""
+    resource = pytest.importorskip("resource")
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if not os.path.isdir("/proc/self/fd"):
+        pytest.skip("wymaga /proc")
+    in_use = max(int(fd) for fd in os.listdir("/proc/self/fd"))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (in_use + 6, hard))
+    try:
+        started = clock()
+        report = connect_scan([LOCAL], _opts([listener, *range(1, 200)]))[0]
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    assert clock() - started < 10
+    assert report.portlist.get(listener).state is PortState.OPEN
+    assert len(report.portlist.results) == 200
 
 
 def test_single_fd_failure_still_only_requeues(monkeypatch):
@@ -567,48 +587,3 @@ def test_single_fd_failure_still_only_requeues(monkeypatch):
     # rtt_us ustawia wylacznie register_reply(), wiec tylko ono dowodzi pomiaru.
     assert report.portlist.get(80).rtt_us is not None
     assert report.probes_sent == 1
-
-
-# ---------------------------------------------------------------------------
-# Silnik musi PRZEKAZAC okno dropu, nie tylko je mieć
-# ---------------------------------------------------------------------------
-
-
-def test_timeout_wave_shrinks_group_window_once(monkeypatch):
-    """
-    timing.py honoruje `window`, ale to silnik musi je podac. Bez tego jedna
-    fala timeoutow nadal zwijala okno grupowe raz na KAZDA wygasla sonde
-    (10 -> 5 -> 2,5 -> 1,25 -> 1), bo _handle_timeouts() wola drop_group
-    w petli po host.expired_probes().
-
-    To ta sama klasa luki, co przy select_timeout: poprawka siedziala
-    w helperze, a miejsce wywolania nie mialo pokrycia.
-    """
-    opts = ScanOptions(
-        ports=list(range(1, 13)),
-        timing=TIMING_TEMPLATES[4],
-        randomize_ports=False,
-        resolve_dns=False,
-        max_retries=0,
-    )
-    perf = opts.build_perf()
-    scanner = ConnectScanner(opts, perf)
-
-    now = 10_000.0
-    monkeypatch.setattr(time, "monotonic", lambda: now)
-    host = HostScanStats(Target(ip="192.0.2.1"), opts, perf, now=now)
-    host.to.adjust(2_000)  # srtt ~2 ms, czyli okno dropu ~2 ms
-
-    for port in range(1, 13):
-        host.register_sent(
-            Probe(port=port, tryno=0, sent_at=now, timeout_at=now + 0.01), now
-        )
-
-    start = scanner.group_timing.cwnd
-    later = now + 0.02
-    monkeypatch.setattr(time, "monotonic", lambda: later)
-    scanner._handle_timeouts([host], later)
-
-    assert scanner.group_timing.cwnd == start / perf.group_drop_cwnd_divisor, (
-        f"okno zwiniete {start} -> {scanner.group_timing.cwnd} przez jedna fale"
-    )

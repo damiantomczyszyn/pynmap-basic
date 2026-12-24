@@ -49,8 +49,11 @@ class Reason(str, Enum):
     CONACCEPT = "syn-ack"               # ER_CONACCEPT  - connect() się udał
     CONREFUSED = "conn-refused"         # ER_CONREFUSED - ECONNREFUSED
     SYNACK = "syn-ack"                  # ER_SYNACK     - przyszedł SYN/ACK
+    SYN = "split-handshake-syn"         # ER_SYN        - SYN w odpowiedzi na SYN
     RESETPEER = "reset"                 # ER_RESETPEER
     ADMINPROHIBITED = "admin-prohibited"
+    HOSTPROHIBITED = "host-prohibited"
+    NETPROHIBITED = "net-prohibited"
     HOSTUNREACH = "host-unreach"
     NETUNREACH = "net-unreach"
     PROTOUNREACH = "proto-unreach"

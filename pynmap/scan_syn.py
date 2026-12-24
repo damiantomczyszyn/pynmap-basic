@@ -1,24 +1,19 @@
 """
-SYN scan (-sS) — odpowiednik scan_engine_raw.cc (podzbiór dla TCP).
+TCP SYN scan (-sS) — odpowiednik fragmentu scan_engine_raw.cc.
 
-Idea "half-open scan": wysyłamy SYN, czytamy odpowiedź i NIE kończymy
-handshake'u. Stąd:
+Wysyłamy sam SYN i patrzymy, co wróci:
 
-    SYN/ACK                     -> open      (ER_SYNACK)
-    RST                         -> closed    (ER_RESETPEER)
-    ICMP type 3 code 1,2,3,9,10,13 -> filtered
-    ICMP type 11 (time exceeded)   -> filtered
-    brak odpowiedzi po N próbach   -> filtered  (ER_NORESPONSE)
+    SYN/ACK                 -> open      (jądro samo odeśle RST)
+    RST                     -> closed
+    ICMP unreachable / TTL  -> filtered
+    cisza po retransmisji   -> filtered  (no-response)
 
-Różnice wobec nmapa:
-  * nmap czyta pakiety przez libpcap z filtrem BPF; my używamy surowych
-    socketów AF_INET/SOCK_RAW i filtrujemy w Pythonie. Dla skanu "basic"
-    to wystarcza, ale przy dużym ruchu BPF jest nieporównywalnie tańszy,
-    bo odsiewa pakiety w jądrze.
-  * nmap potrafi wysyłać ramki ethernetowe (eth_send) i obsługuje ARP;
-    my zostajemy na warstwie IP.
+nmap wysyła pakiety przez libdnet i słucha przez libpcap. Tutaj robią to
+surowe sockety, więc nie ma zależności, ale działa to tylko na Linuksie
+(i częściowo macOS), i tylko z CAP_NET_RAW.
 
-Wymaga CAP_NET_RAW (praktycznie: roota).
+Kolejkowaniem portów, retransmisjami i tempem zajmuje się UltraScan
+(engine.py). Tutaj jest tylko to, co dotyczy pakietów.
 """
 
 from __future__ import annotations
@@ -28,44 +23,63 @@ import os
 import selectors
 import socket
 import sys
-import time
 
 from .constants import SYN_PROBE_MSS, SYN_PROBE_WINDOW, PortState, Reason, ScanType, TcpFlags
 from .engine import (
     HostReport,
     HostScanStats,
+    Launch,
     Probe,
     ScanOptions,
+    UltraScan,
+    clock,
     pick_source_port,
-    select_timeout,
 )
-from .ports import PortList
 from .targets import Target
 from .tcpip import (
-    ICMP_UNREACH_FILTERED_CODES,
+    TCPHeader,
     build_syn_probe,
     get_source_address,
+    icmp_error_reason,
     parse_icmp_header,
     parse_icmp_quote,
     parse_ip_header,
     parse_tcp_header,
     random_seq,
 )
-from .timing import ScanPerformanceVars, UltraTimingVals
+from .timing import ScanPerformanceVars
 
 RECV_BUFSIZE = 65535
 
-# errno z sendto() oznaczające "ten cel/port jest nieosiągalny" — rozstrzygają
-# jeden port, a nie cały host.
-_SEND_UNREACH: dict[int, Reason] = {
+# Ile pakietów czytamy z jednego gniazda, zanim wrócimy do pętli. Surowy
+# socket dostaje cały ruch TCP maszyny, więc na ruchliwym hoście czytanie
+# "aż do pustego bufora" mogłoby się nie skończyć.
+MAX_PACKETS_PER_POLL = 4096
+
+# Numer próby kodujemy w porcie źródłowym, jak nmap: port + 0..15 to kolejne
+# próby, port + 16..31 to pingi czasowe. Cel widzi każdą próbę jako nowe
+# połączenie, więc na wpół otwarte połączenie po pierwszej (gdy zginął nasz
+# RST) nie zepsuje odpowiedzi na drugą.
+_TRIES_PER_PORT_RANGE = 16
+
+# errno z sendto(), które rozstrzygają JEDEN port, a nie cały host.
+_SEND_ERRORS: dict[int, Reason] = {
     errno.EHOSTUNREACH: Reason.HOSTUNREACH,
     errno.ENETUNREACH: Reason.NETUNREACH,
+    errno.ENETDOWN: Reason.NETUNREACH,
+    errno.EHOSTDOWN: Reason.NORESPONSE,
+    # Netfilter odrzucił nasz własny pakiet (reguła OUTPUT na ten port).
+    # -sT dla EACCES/EPERM z connect() odpowiada tak samo.
+    errno.EPERM: Reason.ADMINPROHIBITED,
+    errno.EACCES: Reason.ADMINPROHIBITED,
 }
-for _name, _reason in (("ENETDOWN", Reason.NETUNREACH),
-                       ("EHOSTDOWN", Reason.NORESPONSE)):
-    _code = getattr(errno, _name, None)
-    if _code is not None:
-        _SEND_UNREACH.setdefault(_code, _reason)
+
+# Bufor nadawczy pełny. Nic nie mówi o porcie, trzeba chwilę odczekać.
+_SEND_BUSY = {errno.ENOBUFS, errno.EAGAIN, errno.EWOULDBLOCK}
+
+# Porty, na które RST często wysyła nie cel, lecz urządzenie po drodze
+# (blokady SMTP, ident, SMB u operatorów). Słabo mierzą drogę do celu.
+_OFTEN_SPOOFED = frozenset({25, 113, 135, 139, 445})
 
 
 class RawSocketError(RuntimeError):
@@ -100,35 +114,26 @@ def _raw_socket_hint() -> str:
     )
 
 
-class SynScanner:
+class SynScanner(UltraScan):
     """
-    Silnik SYN scanu.
+    Sondy to surowe pakiety SYN.
 
     Trzy sockety: jeden do wysyłania (IPPROTO_RAW + IP_HDRINCL), dwa do
-    odbioru (IPPROTO_TCP i IPPROTO_ICMP). Pętla główna ma ten sam kształt
-    co w connect scanie: timeouty -> wysyłka -> odbiór.
+    odbioru (IPPROTO_TCP i IPPROTO_ICMP).
     """
 
-    def __init__(self, opts: ScanOptions, perf: ScanPerformanceVars | None = None):
-        self.opts = opts
-        self.perf = perf or opts.build_perf()
-        self.source_port = pick_source_port(opts.source_port)
-        self.group_timing = UltraTimingVals.init_for(self.perf, group=True)
+    # surowy socket odbiera wszystko, więc odpowiedź po timeoucie też widać
+    late_replies = True
 
-        # Kursor round-robin po hostach. Bramka grupowa robi `return` z całej
-        # funkcji, a iteracja startowała zawsze od hosts[0], więc okno było
-        # rozdawane ściśle w kolejności listy celów i hosty z jej końca mogły
-        # nie dostać ani jednej sondy. nmap trzyma ten kursor w UltraScanInfo
-        # (nextI) dokładnie po to.
-        self._next_host_idx = 0
+    def __init__(self, opts: ScanOptions, perf: ScanPerformanceVars | None = None):
+        super().__init__(opts, perf)
+        self.source_port = pick_source_port(opts.source_port)
+        self._hosts: dict[str, HostScanStats] = {}
 
         self._send_sock: socket.socket | None = None
         self._tcp_sock: socket.socket | None = None
         self._icmp_sock: socket.socket | None = None
         self._selector = selectors.DefaultSelector()
-
-        # (ip, port) -> (HostScanStats, Probe)
-        self._outstanding: dict[tuple[str, int], tuple[HostScanStats, Probe]] = {}
 
     # -- cykl życia ---------------------------------------------------------
 
@@ -176,156 +181,59 @@ class SynScanner:
             except OSError:
                 pass
 
-        self._selector.register(self._tcp_sock, selectors.EVENT_READ, "tcp")
-        self._selector.register(self._icmp_sock, selectors.EVENT_READ, "icmp")
+        self._selector.register(self._tcp_sock, selectors.EVENT_READ, self._handle_tcp_packet)
+        self._selector.register(self._icmp_sock, selectors.EVENT_READ, self._handle_icmp_packet)
 
     def _close_sockets(self) -> None:
-        for sock in (self._tcp_sock, self._icmp_sock):
-            if sock is None:
-                continue
-            try:
-                self._selector.unregister(sock)
-            except (KeyError, ValueError, OSError):
-                pass
+        self._selector.close()
         for sock in (self._send_sock, self._tcp_sock, self._icmp_sock):
             if sock is not None:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+                sock.close()
         self._send_sock = self._tcp_sock = self._icmp_sock = None
-        try:
-            self._selector.close()
-        except OSError:
-            pass
 
     # -- API ----------------------------------------------------------------
 
     def scan(self, targets: list[Target]) -> list[HostReport]:
-        ipv4_targets = [t for t in targets if not t.is_ipv6]
-        skipped = [t for t in targets if t.is_ipv6]
-
         self._open_sockets()
-        reports: list[HostReport] = []
-
         try:
-            now = time.monotonic()
-            hosts = [
-                HostScanStats(t, self.opts, self.perf, now=now) for t in ipv4_targets
-            ]
-            for host in hosts:
-                host.source_ip = self.opts.source_ip or get_source_address(
-                    host.target.ip
-                )
-
-            incomplete = list(hosts)
-            while incomplete:
-                now = time.monotonic()
-
-                self._handle_timeouts(incomplete, now)
-                self._send_new_probes(incomplete, now)
-                self._receive_replies(incomplete)
-
-                finished = [h for h in incomplete if h.completed() or h.timed_out]
-                for host in finished:
-                    # jak w -sT: po --host-timeout nie dopisujemy 'filtered'
-                    # portom, do których nie poszła żadna sonda
-                    if not host.timed_out:
-                        host.finalize()
-                    reports.append(self._build_report(host))
-                    incomplete.remove(host)
+            return self._run([self._make_host(t) for t in targets])
         finally:
             self._close_sockets()
 
-        for target in skipped:
+    def _make_host(self, target: Target) -> HostScanStats:
+        host = super()._make_host(target)
+        if target.is_ipv6:
             # IPv6 w wersji basic obsługujemy tylko w -sT
-            reports.append(
-                HostReport(
-                    target=target,
-                    portlist=PortList(),
-                    scanned_ports=[],
-                    elapsed_s=0.0,
-                    probes_sent=0,
-                    replies_received=0,
-                    host_up=False,
-                    skip_reason="IPv6 nie jest wspierane w -sS; użyj -sT",
-                )
-            )
+            self._skip_host(host, "IPv6 nie jest wspierane w -sS; użyj -sT")
+            return host
 
-        order = {id(t): i for i, t in enumerate(targets)}
-        reports.sort(key=lambda r: order.get(id(r.target), 0))
-        return reports
+        host.source_ip = self.opts.source_ip or get_source_address(target.ip)
+        if host.source_ip is None:
+            self._skip_host(host, "brak trasy do tego adresu")
+            return host
 
-    def _skip_host(self, host: HostScanStats, reason: str) -> None:
-        """Host nie da się skanować dalej — zapisujemy powód i zamykamy go."""
-        for probe in list(host.outstanding.values()):
-            self._outstanding.pop((host.target.ip, probe.port), None)
-        host.abandon_outstanding()
-        host.skip_reason = reason
+        self._hosts[target.ip] = host
+        return host
 
-    # -- faza 1: timeouty ---------------------------------------------------
+    def _host_done(self, host: HostScanStats) -> None:
+        self._hosts.pop(host.target.ip, None)
 
-    def _handle_timeouts(self, hosts: list[HostScanStats], now: float) -> None:
-        for host in hosts:
-            if host.host_timed_out(now):
-                for probe in list(host.outstanding.values()):
-                    self._outstanding.pop((host.target.ip, probe.port), None)
-                host.abandon_outstanding()
-                host.timed_out = True
-                continue
+    # -- wysyłanie ----------------------------------------------------------
 
-            for probe in host.expired_probes(now):
-                self._outstanding.pop((host.target.ip, probe.port), None)
-                host.register_timeout(probe, now)
-                self.group_timing.drop_group(
-                    len(self._outstanding) + 1, self.perf, now,
-                    window=host.drop_window(),
-                )
+    def _probe_source_port(self, tryno: int, ping: bool) -> int:
+        if self.opts.source_port:
+            return self.source_port   # wymuszony przez -g; próby rozróżnia ISN
+        offset = tryno % _TRIES_PER_PORT_RANGE
+        return self.source_port + offset + (_TRIES_PER_PORT_RANGE if ping else 0)
 
-    # -- faza 2: wysyłanie --------------------------------------------------
-
-    def _send_new_probes(self, hosts: list[HostScanStats], now: float) -> None:
-        if not hosts:
-            return
-
-        progress = True
-        while progress:
-            progress = False
-            for step in range(len(hosts)):
-                idx = (self._next_host_idx + step) % len(hosts)
-                host = hosts[idx]
-
-                # Grupowe okno zatłoczenia: do tej pory było liczone
-                # (ack/drop_group), ale nigdy nie odpytywane, więc w -sS
-                # tempo ograniczało wyłącznie okno per-host. W -sT ta
-                # bramka jest od początku — teraz oba silniki działają
-                # tak samo.
-                if len(self._outstanding) >= int(self.group_timing.cwnd):
-                    # zapamiętujemy, od kogo wznowić, żeby następne wolne
-                    # miejsce w oknie dostał ten host, a nie znów hosts[0]
-                    self._next_host_idx = idx
-                    return
-                if host.timed_out or host.skip_reason or not host.send_ok(now):
-                    continue
-
-                port = host.next_port()
-                if port is None:
-                    continue
-
-                if self._send_syn(host, port, now):
-                    progress = True
-                self._next_host_idx = (idx + 1) % len(hosts)
-                now = time.monotonic()
-
-    def _send_syn(self, host: HostScanStats, port: int, now: float) -> bool:
-        tryno = host.tryno_by_port.get(port, 0)
+    def _launch(self, host: HostScanStats, port: int, tryno: int, ping: bool = False) -> Launch:
+        """Odpowiednik sendIPScanProbe()."""
         seq = random_seq()
-        src_ip = host.source_ip or get_source_address(host.target.ip)
-
+        sport = self._probe_source_port(tryno, ping)
         packet = build_syn_probe(
-            src_ip=src_ip,
+            src_ip=host.source_ip,
             dst_ip=host.target.ip,
-            sport=self.source_port,
+            sport=sport,
             dport=port,
             seq=seq,
             window=SYN_PROBE_WINDOW,
@@ -334,200 +242,133 @@ class SynScanner:
             ip_id=int.from_bytes(os.urandom(2), "big"),
         )
 
+        sent_at = clock()
         try:
             self._send_sock.sendto(packet, (host.target.ip, 0))
         except OSError as exc:
-            if exc.errno in (errno.ENOBUFS, errno.EAGAIN, errno.EWOULDBLOCK):
-                # bufor nadawczy pełny — port wraca do kolejki
-                host.ports_todo.appendleft(port)
-                return False
-            if exc.errno in _SEND_UNREACH:
-                host.portlist.set_state(
-                    port, PortState.FILTERED,
-                    reason=_SEND_UNREACH[exc.errno],
-                )
-                return True
-            if exc.errno in (errno.EPERM, errno.EACCES):
-                # Netfilter odrzucil lokalnie generowany pakiet, czyli reguła
-                # OUTPUT z -j DROP/REJECT na ten cel i port. Dotyczy JEDNEGO
-                # portu, więc odpowiada to dokładnie temu, co -sT robi dla
-                # EACCES/EPERM z connect(): admin-prohibited.
-                host.portlist.set_state(
-                    port, PortState.FILTERED, reason=Reason.ADMINPROHIBITED
-                )
-                return True
-            # Cokolwiek innego dotyczy hosta, nie portu. Gołe `raise` zabijało
-            # tu CAŁY skan — razem z pozostałymi portami tego hosta i ze
-            # wszystkimi innymi celami w przebiegu, łącznie z wynikami już
-            # zmierzonymi. -sT zachowuje się w tej sytuacji inaczej
-            # (_skip_host), więc oba silniki były niespójne.
-            host.ports_todo.appendleft(port)
-            self._skip_host(host, f"sendto(): {exc.strerror or exc}")
-            return False
+            return self._send_failed(host, port, exc)
 
-        probe = Probe(
-            port=port,
-            tryno=tryno,
-            sent_at=now,
-            timeout_at=now + host.probe_timeout_s(),
-            seq=seq,
-            sport=self.source_port,
+        host.register_sent(
+            Probe(port=port, tryno=tryno, sent_at=sent_at, seq=seq, sport=sport, ping=ping),
+            sent_at,
         )
-        host.register_sent(probe, now, group=self.group_timing)
-        self._outstanding[(host.target.ip, port)] = (host, probe)
-        return True
+        return Launch.SENT
 
-    # -- faza 3: odbiór -----------------------------------------------------
+    def _send_failed(self, host: HostScanStats, port: int, exc: OSError) -> Launch:
+        if exc.errno in _SEND_BUSY:
+            return Launch.DEFERRED
+        reason = _SEND_ERRORS.get(exc.errno)
+        if reason is None:
+            # Cokolwiek innego dotyczy hosta, nie portu. Wyjątek zabiłby tu
+            # cały skan, razem z wynikami pozostałych celów.
+            self._skip_host(host, f"sendto(): {exc.strerror or exc}")
+            return Launch.HOST_LOST
+        host.portlist.update_state(port, PortState.FILTERED, reason=reason)
+        return Launch.SENT
 
-    def _receive_replies(self, hosts: list[HostScanStats]) -> None:
-        timeout = self._select_timeout(hosts)
-        events = self._selector.select(timeout)
+    # -- odbiór -------------------------------------------------------------
 
-        if not events and timeout == 0.0 and not self._outstanding:
-            return
-
-        for key, _mask in events:
-            kind = key.data
-            sock = key.fileobj
-            # drenujemy socket do końca — raw socket zbiera cały ruch danego protokołu
-            while True:
+    def _poll(self, timeout: float) -> None:
+        for key, _mask in self._selector.select(timeout):
+            for _ in range(MAX_PACKETS_PER_POLL):
                 try:
-                    data = sock.recv(RECV_BUFSIZE)
-                except (BlockingIOError, InterruptedError):
-                    break
+                    data = key.fileobj.recv(RECV_BUFSIZE)
                 except OSError:
-                    break
-                if not data:
-                    break
-
-                now = time.monotonic()
-                if kind == "tcp":
-                    self._handle_tcp_packet(data, now)
-                else:
-                    self._handle_icmp_packet(data, now)
+                    break   # zwykle BlockingIOError: bufor opróżniony
+                key.data(data, clock())
 
     def _handle_tcp_packet(self, data: bytes, now: float) -> None:
         ip = parse_ip_header(data)
         if ip is None or ip.proto != socket.IPPROTO_TCP:
             return
-
+        host = self._hosts.get(ip.src)
+        if host is None:
+            return
         tcp = parse_tcp_header(data[ip.header_len:])
         if tcp is None:
             return
 
-        # Odpowiedź na naszą sondę: jej port źródłowy = nasz port docelowy,
-        # a port docelowy = nasz port źródłowy.
-        if tcp.dport != self.source_port:
+        verdict = self._interpret(tcp.flags)
+        probe = self._match_probe(host, tcp)
+        if verdict is None or probe is None:
             return
+        state, reason = verdict
+        self._answer(host, probe, state, reason, now, reason_ttl=ip.ttl)
 
-        entry = self._outstanding.get((ip.src, tcp.sport))
-        if entry is None:
-            return
+        # RST-a nie wysyłamy ręcznie: nasz port źródłowy nie jest zabindowany,
+        # więc jądro samo odpowie RST-em na SYN/ACK i na wpół otwarte
+        # połączenie zniknie. Na tym samym opiera się nmap.
 
-        host, probe = entry
+    @staticmethod
+    def _interpret(flags: int) -> tuple[PortState, Reason] | None:
+        """Co flagi odpowiedzi mówią o porcie."""
+        if flags & TcpFlags.RST:
+            return PortState.CLOSED, Reason.RESETPEER
+        if flags & TcpFlags.SYN:
+            # goły SYN to "split handshake": też odpowiada ktoś, kto słucha
+            return PortState.OPEN, Reason.SYNACK if flags & TcpFlags.ACK else Reason.SYN
+        return None
 
-        # Na loopbacku NASZ WŁASNY SYN wraca na surowy socket jako pakiet
-        # przychodzący. Gdy skanowany port równa się portowi źródłowemu
-        # (np. -g 9 -p 9), to sport == dport == source_port, więc pakiet
-        # przechodzi filtr po portach; a goły SYN nie ma flagi ACK, więc
-        # omija też walidację ACK == ISN+1 poniżej i wpada w gałąź
-        # "SYN bez ACK" jako syn-ack. Efekt: zamknięty port raportowany
-        # jako OPEN. Nasza sonda rozpoznaje się po własnym ISN.
-        if (
-            probe.seq is not None
-            and tcp.seq == probe.seq
-            and not (tcp.flags & TcpFlags.ACK)
-        ):
-            return
+    @staticmethod
+    def _match_probe(host: HostScanStats, tcp: TCPHeader) -> Probe | None:
+        """
+        Znajduje sondę, na którą przyszła ta odpowiedź.
 
-        # Walidacja: ACK musi potwierdzać nasz ISN+1 (nmap robi to samo).
-        # Surowy socket odbiera cały ruch TCP wchodzący na maszynę, więc bez
-        # tego sprawdzenia cudze połączenie mogłoby zostać policzone jako
-        # odpowiedź na naszą sondę.
-        if (
-            probe.seq is not None
-            and tcp.flags & TcpFlags.ACK
-            and tcp.ack != ((probe.seq + 1) & 0xFFFFFFFF)
-        ):
-            return
-
-        if (tcp.flags & (TcpFlags.SYN | TcpFlags.ACK)) == (TcpFlags.SYN | TcpFlags.ACK):
-            state, reason = PortState.OPEN, Reason.SYNACK
-        elif tcp.flags & TcpFlags.RST:
-            state, reason = PortState.CLOSED, Reason.RESETPEER
-        elif tcp.flags & TcpFlags.SYN:
-            # SYN bez ACK: spotykane przy skanowaniu samego siebie
-            state, reason = PortState.OPEN, Reason.SYNACK
-        else:
-            return
-
-        self._outstanding.pop((ip.src, tcp.sport), None)
-        host.register_reply(probe, state, reason, now, reason_ttl=ip.ttl)
-        self.group_timing.ack(self.perf)
-
-        # Nie wysyłamy RST ręcznie: nasz port źródłowy nie jest zabindowany,
-        # więc jądro samo odpowie RST-em i półotwarte połączenie zniknie.
-        # To jest dokładnie to, na czym opiera się nmap.
+        Surowy socket odbiera cały ruch TCP wchodzący na maszynę, więc same
+        adresy nie wystarczą: porty muszą się zgadzać, a ACK ma potwierdzać
+        nasz ISN + 1.
+        """
+        unproven = None
+        for probe in host.find_probes(tcp.sport):
+            if tcp.dport != probe.sport:
+                continue
+            if tcp.flags & TcpFlags.ACK and tcp.ack == (probe.seq + 1) & 0xFFFFFFFF:
+                return probe
+            if not tcp.flags & TcpFlags.ACK and tcp.seq == probe.seq:
+                # Nasz własny SYN. Na pętli lokalnej wraca on na surowy socket
+                # jak odpowiedź, a gdy badany port jest równy źródłowemu,
+                # zgadzają się też porty: zamknięty port wychodził jako open.
+                continue
+            if tcp.flags & TcpFlags.RST or not tcp.flags & TcpFlags.ACK:
+                # Proste stosy TCP (urządzenia wbudowane) wysyłają RST z ACK
+                # równym ISN albo zerem. Port źródłowy jest losowy i osobny
+                # dla każdej próby, więc to wystarcza za dowód. SYN/ACK
+                # z błędnym ACK odrzucamy: może dotyczyć innego połączenia.
+                unproven = probe
+        return unproven
 
     def _handle_icmp_packet(self, data: bytes, now: float) -> None:
         ip = parse_ip_header(data)
         if ip is None or ip.proto != socket.IPPROTO_ICMP:
             return
-
         icmp = parse_icmp_header(data[ip.header_len:])
         if icmp is None:
             return
-
-        if icmp.type == 3:
-            if icmp.code not in ICMP_UNREACH_FILTERED_CODES:
-                return
-            reason = {
-                1: Reason.HOSTUNREACH,
-                2: Reason.PROTOUNREACH,
-                3: Reason.PORTUNREACH,
-                9: Reason.ADMINPROHIBITED,
-                10: Reason.ADMINPROHIBITED,
-                13: Reason.ADMINPROHIBITED,
-            }[icmp.code]
-        elif icmp.type == 11:
-            reason = Reason.TIMEEXCEEDED
-        else:
+        reason = icmp_error_reason(icmp.type, icmp.code)
+        if reason is None:
             return
 
+        # Błąd ICMP cytuje początek pakietu, którego dotyczy
         quote = parse_icmp_quote(data[ip.header_len + 8:])
         if quote is None:
             return
-
         inner_ip, inner_tcp = quote
-        if inner_tcp.sport != self.source_port:
+        host = self._hosts.get(inner_ip.dst)
+        if host is None:
             return
+        for probe in host.find_probes(inner_tcp.dport):
+            if (probe.sport, probe.seq) == (inner_tcp.sport, inner_tcp.seq):
+                self._answer(host, probe, PortState.FILTERED, reason, now, reason_ttl=ip.ttl)
+                return
 
-        entry = self._outstanding.get((inner_ip.dst, inner_tcp.dport))
-        if entry is None:
-            return
-
-        host, probe = entry
-        self._outstanding.pop((inner_ip.dst, inner_tcp.dport), None)
-        host.register_reply(
-            probe, PortState.FILTERED, reason, now, reason_ttl=ip.ttl
-        )
-        self.group_timing.ack(self.perf)
-
-    def _select_timeout(self, hosts: list[HostScanStats]) -> float:
-        return select_timeout(hosts, time.monotonic())
-
-    def _build_report(self, host: HostScanStats) -> HostReport:
-        return HostReport(
-            target=host.target,
-            portlist=host.portlist,
-            scanned_ports=host.scanned_ports,
-            elapsed_s=time.monotonic() - host.start_time,
-            probes_sent=host.probes_sent,
-            replies_received=host.replies_received,
-            timed_out=host.timed_out,
-            host_up=host.skip_reason is None,
-            skip_reason=host.skip_reason,
-        )
+    def _ping_score(self, port: int, state: PortState) -> int:
+        """
+        Najlepszy port do pingowania jest zamknięty: RST kończy sprawę,
+        a SYN/ACK zostawia celowi na wpół otwarte połączenie.
+        """
+        if state is PortState.OPEN:
+            return 30
+        return 50 if port in _OFTEN_SPOOFED else 60
 
 
 def syn_scan(targets: list[Target], opts: ScanOptions) -> list[HostReport]:

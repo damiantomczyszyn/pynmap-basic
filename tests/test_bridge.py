@@ -152,6 +152,16 @@ def test_cwnd_group_drop_is_gentler():
     assert res["steps"][6]["cwnd"] == 7.5      # 15/2, nie do 1
 
 
+def test_cwnd_silence_does_not_shrink_but_speeds_up_growth():
+    """
+    Cisza to zwykle firewall. Okno ma stać, a odpowiedź po niej nadrabiać
+    za sondy, na które nikt nie odpowie.
+    """
+    steps = bridge.cwnd_trace("aattta", template=3)["steps"]
+    assert [s["cwnd"] for s in steps] == [10.0, 11.0, 12.0, 12.0, 12.0, 12.0, 14.0]
+    assert [s["event"] for s in steps[3:6]] == ["cisza"] * 3
+
+
 def test_cwnd_ignores_unknown_event_letters():
     res = bridge.cwnd_trace("a?!a", template=3)
     assert len(res["steps"]) == 3              # start + 2 x ack

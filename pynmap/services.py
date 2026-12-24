@@ -75,6 +75,10 @@ _BUILTIN_TOP_TCP: tuple[tuple[int, str], ...] = (
 )
 
 
+# Porty, które najczęściej odpowiadają. Skan zaczyna od nich, patrz order_ports().
+POPULAR_TCP_PORTS = frozenset(port for port, _name in _BUILTIN_TOP_TCP[:25])
+
+
 @lru_cache(maxsize=1)
 def _builtin_tables() -> tuple[dict[int, str], dict[str, int], list[int]]:
     port_to_name: dict[int, str] = {}

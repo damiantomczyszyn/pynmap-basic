@@ -541,15 +541,17 @@
       </div>
       <p class="sec-head" style="border:0;margin-bottom:1rem;padding:0;">
         Ile sond może być jednocześnie „w powietrzu”. Rośnie liniowo w slow
-        start, potem o <code>ca_incr/cwnd</code> na RTT, a przy timeoucie
-        kolapsuje do 1 — dokładnie jak RTO w TCP. Kliknij przycisk, żeby wstawić
-        stratę i zobaczyć, jak <code>ssthresh</code> zapamiętuje, gdzie było za szybko.
+        start, potem o <code>ca_incr/cwnd</code> na odpowiedź, a po wykryciu
+        straty spada do 1, jak po RTO w TCP. Sama cisza okna nie zmniejsza:
+        port za firewallem milczy zawsze, więc o stracie świadczy dopiero
+        odpowiedź na <em>ponowioną</em> sondę. Wstaw serię liter <code>t</code>
+        i zobacz, że okno stoi, a następne odpowiedzi powiększają je szybciej.
       </p>
 
       <div class="controls">
-        <label class="field"><span>zdarzenia: a = odpowiedź, d = timeout hosta, g = timeout grupy</span>
+        <label class="field"><span>zdarzenia: a = odpowiedź, t = cisza, d = strata (host), g = strata (grupa)</span>
           <input type="text" id="c-events" class="wide"
-                 value="aaaaaaaaaaaaaaaaaaaadaaaaaaaaaagaaaaaaaaaa"></label>
+                 value="aaaaaaaaaaaaaaaaaaaadaaaaaaaaaattttttttttaaaaa"></label>
         <label class="field"><span>szablon</span>
           <select id="c-template">
             <option value="3" selected>-T3 normal</option>

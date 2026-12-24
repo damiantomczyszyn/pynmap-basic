@@ -6,6 +6,8 @@ liczby co kod C, dlatego porównujemy z wartościami wyliczonymi ręcznie
 według wzorów z adjust_timeouts2().
 """
 
+import pytest
+
 from pynmap.timing import (
     TIMING_TEMPLATES,
     ScanPerformanceVars,
@@ -182,7 +184,7 @@ def test_parallelism_limits_are_respected():
 
 def test_slow_start_growth():
     perf = ScanPerformanceVars.from_template(TIMING_TEMPLATES[3])
-    t = UltraTimingVals.init_for(perf, group=False, now=0.0)
+    t = UltraTimingVals.init_for(perf, group=False)
     assert t.cwnd == 10.0 and t.ssthresh == 75
 
     t.num_replies_expected = 1
@@ -193,7 +195,7 @@ def test_slow_start_growth():
 
 def test_slow_start_does_not_overshoot_ssthresh():
     perf = ScanPerformanceVars.from_template(TIMING_TEMPLATES[3])
-    t = UltraTimingVals.init_for(perf, group=False, now=0.0)
+    t = UltraTimingVals.init_for(perf, group=False)
     t.cwnd = 74.5
     t.num_replies_expected = 1
     t.ack(perf)
@@ -202,7 +204,7 @@ def test_slow_start_does_not_overshoot_ssthresh():
 
 def test_congestion_avoidance_growth_is_slower():
     perf = ScanPerformanceVars.from_template(TIMING_TEMPLATES[3])
-    t = UltraTimingVals.init_for(perf, group=False, now=0.0)
+    t = UltraTimingVals.init_for(perf, group=False)
     t.cwnd = 100.0
     t.ssthresh = 75
     t.num_replies_expected = 1
@@ -213,7 +215,7 @@ def test_congestion_avoidance_growth_is_slower():
 
 def test_cwnd_capped_at_max():
     perf = ScanPerformanceVars.from_template(TIMING_TEMPLATES[3])
-    t = UltraTimingVals.init_for(perf, group=False, now=0.0)
+    t = UltraTimingVals.init_for(perf, group=False)
     t.cwnd = float(perf.max_cwnd)
     t.ssthresh = 10
     t.num_replies_expected = 1
@@ -223,9 +225,9 @@ def test_cwnd_capped_at_max():
 
 def test_host_drop_collapses_window():
     perf = ScanPerformanceVars.from_template(TIMING_TEMPLATES[3])
-    t = UltraTimingVals.init_for(perf, group=False, now=0.0)
+    t = UltraTimingVals.init_for(perf, group=False)
     t.cwnd = 50.0
-    t.drop(in_flight=30, perf=perf, now=1.0)
+    assert t.drop(30, perf, now=1.0, sent_at=0.5) is True
 
     assert t.cwnd == float(perf.low_cwnd)          # do 1, jak po RTO w TCP
     assert t.ssthresh == int(30 / 1.5)             # = 20
@@ -234,9 +236,9 @@ def test_host_drop_collapses_window():
 
 def test_group_drop_is_gentler():
     perf = ScanPerformanceVars.from_template(TIMING_TEMPLATES[3])
-    t = UltraTimingVals.init_for(perf, group=True, now=0.0)
+    t = UltraTimingVals.init_for(perf, group=True)
     t.cwnd = 50.0
-    t.drop_group(in_flight=30, perf=perf, now=2.0)
+    assert t.drop_group(30, perf, now=2.0, sent_at=0.5) is True
 
     assert t.cwnd == 25.0                           # podział przez 2, nie do 1
     assert t.ssthresh == int(30 / 1.5)
@@ -244,7 +246,7 @@ def test_group_drop_is_gentler():
 
 def test_cc_scale_is_capped():
     perf = ScanPerformanceVars.from_template(TIMING_TEMPLATES[3])
-    t = UltraTimingVals.init_for(perf, group=False, now=0.0)
+    t = UltraTimingVals.init_for(perf, group=False)
     t.num_replies_expected = 10_000
     t.num_replies_received = 1
     assert t.cc_scale(perf) == float(perf.cc_scale_max)
@@ -252,7 +254,7 @@ def test_cc_scale_is_capped():
 
 def test_cc_scale_without_replies_is_neutral():
     perf = ScanPerformanceVars.from_template(TIMING_TEMPLATES[3])
-    t = UltraTimingVals.init_for(perf, group=False, now=0.0)
+    t = UltraTimingVals.init_for(perf, group=False)
     assert t.cc_scale(perf) == 1.0
 
 
@@ -261,71 +263,48 @@ def test_cc_scale_without_replies_is_neutral():
 # ---------------------------------------------------------------------------
 
 
-def test_last_drop_starts_as_never():
+@pytest.mark.parametrize("method", ["drop", "drop_group"])
+def test_first_loss_always_counts(method):
     """
-    Sentinel musi znaczyc "jeszcze nie bylo straty". 0.0 ani biezacy `now`
-    sie do tego nie nadaja: oba sa poprawnymi punktami na skali
-    time.monotonic(), wiec bramka wyciszylaby PIERWSZA reakcje — czyli
-    dokladnie te, ktora ma zadzialac.
-    """
-    perf = ScanPerformanceVars.from_template(TIMING_TEMPLATES[3])
-    t = UltraTimingVals.init_for(perf, group=True, now=1000.0)
-    assert t.last_drop == float("-inf")
-    assert t._already_dropped(1000.0, window=5.0) is False
-
-
-def test_one_timeout_wave_shrinks_group_window_once():
-    """
-    Petla timeoutow wola drop_group osobno dla KAZDEJ wygaslej sondy, a sondy
-    z jednego okna wygasaja w tej samej iteracji. Bez bramki jedna fala
-    zwijala okno wielokrotnie: 10 -> 5 -> 2,5 -> 1,25 -> 1.
-    """
-    perf = ScanPerformanceVars.from_template(TIMING_TEMPLATES[4])
-    t = UltraTimingVals.init_for(perf, group=True, now=1000.0)
-    start = t.cwnd
-
-    for i in range(10):  # cala fala w uamku milisekundy
-        t.drop_group(10 - i, perf, 1000.0 + i * 0.0001, window=0.002)
-
-    assert t.cwnd == start / perf.group_drop_cwnd_divisor
-    assert t.cwnd > float(perf.low_cwnd), "fala zwinela okno do podlogi"
-
-
-def test_later_wave_shrinks_window_again():
-    """Kontrola: bramka wycisza tylko JEDNA fale, nie wylacza reakcji."""
-    perf = ScanPerformanceVars.from_template(TIMING_TEMPLATES[4])
-    t = UltraTimingVals.init_for(perf, group=True, now=1000.0)
-
-    t.drop_group(10, perf, 1000.0, window=0.002)
-    after_first = t.cwnd
-    t.drop_group(10, perf, 1000.5, window=0.002)  # 500 ms pozniej = nowa fala
-
-    assert t.cwnd < after_first
-
-
-def test_window_zero_keeps_old_behaviour():
-    """window <= 0 wylacza bramke, zeby stare wywolania nic nie zmienialy."""
-    perf = ScanPerformanceVars.from_template(TIMING_TEMPLATES[4])
-    t = UltraTimingVals.init_for(perf, group=True, now=1000.0)
-
-    for i in range(10):
-        t.drop_group(10 - i, perf, 1000.0 + i * 0.0001, window=0.0)
-
-    assert t.cwnd == float(perf.low_cwnd)
-
-
-def test_host_drop_wave_does_not_multiply_ssthresh():
-    """
-    drop() z definicji zwija cwnd do low_cwnd od pierwszego wywolania — to
-    jest "ostra reakcja" jak po RTO. Bramka ma chronic ssthresh przed
-    wielokrotnym dzieleniem w tej samej fali.
+    Dopóki okna nie zmniejszono, żadna chwila wysłania nie jest "za stara".
+    Wartość początkowa równa 0.0 albo czasowi startu wyciszyłaby pierwszą
+    reakcję, czyli dokładnie tę, która ma zadziałać.
     """
     perf = ScanPerformanceVars.from_template(TIMING_TEMPLATES[3])
-    t = UltraTimingVals.init_for(perf, group=False, now=1000.0)
+    t = UltraTimingVals.init_for(perf, group=True)
+    assert getattr(t, method)(10, perf, now=0.0, sent_at=0.0) is True
 
-    t.drop(30, perf, 1000.0, window=0.002)
-    after_first = t.ssthresh
-    for i in range(9):
-        t.drop(30, perf, 1000.0 + i * 0.0001, window=0.002)
 
-    assert t.ssthresh == after_first
+@pytest.mark.parametrize("method", ["drop", "drop_group"])
+def test_probe_sent_before_the_last_drop_is_old_news(method):
+    """Sonda sprzed ostatniej reakcji mówi o zatorze, na który już zareagowano."""
+    perf = ScanPerformanceVars.from_template(TIMING_TEMPLATES[3])
+    t = UltraTimingVals.init_for(perf, group=True)
+    drop = getattr(t, method)
+    drop(30, perf, now=5.0, sent_at=4.0)
+    after_first = (t.cwnd, t.ssthresh)
+
+    assert drop(3, perf, now=5.1, sent_at=4.5) is False
+    assert drop(3, perf, now=9.0, sent_at=5.0) is False
+    assert (t.cwnd, t.ssthresh, t.last_drop) == (*after_first, 5.0)
+
+    assert drop(3, perf, now=9.0, sent_at=5.1) is True
+    assert t.last_drop == 9.0
+
+
+# ---------------------------------------------------------------------------
+# --scan-delay jako podłoga timeoutu
+# ---------------------------------------------------------------------------
+
+
+def test_scan_delay_floors_the_timeout_even_above_the_template_maximum():
+    to = TimeoutInfo.from_template(TIMING_TEMPLATES[4], scan_delay_s=5.0)
+    assert to.timeout_s == 5.0
+    to.adjust(1_000)
+    assert to.timeout_s == 5.0     # -T4 ma maksimum 1,25 s, ale przerwa rządzi
+
+
+def test_without_scan_delay_the_template_limits_apply():
+    to = TimeoutInfo.from_template(TIMING_TEMPLATES[4])
+    to.adjust(1_000)
+    assert to.timeout_s == pytest.approx(0.1)

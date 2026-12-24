@@ -14,7 +14,7 @@ import socket
 import struct
 from dataclasses import dataclass
 
-from .constants import TcpFlags
+from .constants import Reason, TcpFlags
 
 IPPROTO_TCP = socket.IPPROTO_TCP
 IPPROTO_ICMP = socket.IPPROTO_ICMP
@@ -305,7 +305,7 @@ def parse_icmp_quote(payload: bytes) -> tuple[IPHeader, TCPHeader] | None:
     nagłówek z dopełnieniem zerami.
     """
     inner_ip = parse_ip_header(payload)
-    if inner_ip is None:
+    if inner_ip is None or inner_ip.proto != IPPROTO_TCP:
         return None
 
     inner_start = inner_ip.header_len
@@ -333,13 +333,13 @@ def parse_icmp_quote(payload: bytes) -> tuple[IPHeader, TCPHeader] | None:
 # ---------------------------------------------------------------------------
 
 
-def get_source_address(dst_ip: str) -> str:
+def get_source_address(dst_ip: str) -> str | None:
     """
-    Wyznacza adres źródłowy dla danego celu.
+    Adres źródłowy, z którego jądro wyśle pakiet do celu; None, gdy brak trasy.
 
     Trik z connect() na UDP: nie wysyła żadnego pakietu, ale każe jądru
     wybrać trasę i przypisać lokalny adres. nmap robi to "porządnie",
-    czytając tablicę routingu (routethrough.cc) — tu wystarczy to.
+    czytając tablicę routingu — tu wystarczy to.
     """
     family = socket.AF_INET6 if ":" in dst_ip else socket.AF_INET
     with socket.socket(family, socket.SOCK_DGRAM) as probe:
@@ -347,7 +347,7 @@ def get_source_address(dst_ip: str) -> str:
             probe.connect((dst_ip, 9))
             return probe.getsockname()[0]
         except OSError:
-            return "127.0.0.1" if family == socket.AF_INET else "::1"
+            return None
 
 
 def random_seq() -> int:
@@ -355,13 +355,23 @@ def random_seq() -> int:
     return int.from_bytes(os.urandom(4), "big")
 
 
-ICMP_UNREACH_FILTERED_CODES = frozenset({1, 2, 3, 9, 10, 13})
-"""
-Kody ICMP type 3, które nmap interpretuje jako 'filtered' przy SYN scan:
-  1  host unreachable
-  2  protocol unreachable
-  3  port unreachable
-  9  network administratively prohibited
-  10 host administratively prohibited
-  13 communication administratively prohibited
-"""
+# Kody ICMP "destination unreachable" (typ 3), które nmap rozpoznaje jako
+# odpowiedź na sondę TCP. Każdy z nich znaczy: port jest filtrowany.
+_UNREACH_REASONS: dict[int, Reason] = {
+    0: Reason.NETUNREACH,
+    1: Reason.HOSTUNREACH,
+    2: Reason.PROTOUNREACH,
+    3: Reason.PORTUNREACH,
+    9: Reason.NETPROHIBITED,
+    10: Reason.HOSTPROHIBITED,
+    13: Reason.ADMINPROHIBITED,
+}
+
+
+def icmp_error_reason(icmp_type: int, code: int) -> Reason | None:
+    """Powód z komunikatu ICMP albo None, gdy to nie jest błąd dotyczący sondy."""
+    if icmp_type == 3:
+        return _UNREACH_REASONS.get(code)
+    if icmp_type == 11:
+        return Reason.TIMEEXCEEDED
+    return None

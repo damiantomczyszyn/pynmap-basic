@@ -384,40 +384,10 @@ Rzeczy, które nie dodają trybów, ale zmieniają to, ile można kodowi zaufać
 
 - **`mypy --strict`.** Adnotacje są w całym kodzie, ale nikt ich nie
   weryfikuje. W projekcie, który ma uczyć, typ jest częścią dokumentacji.
-- **Wiele sond na port.** `scan_syn.py` trzyma w `_outstanding` **jedną**
-  sondę na `(ip, port)`. Po retransmisji spóźniona odpowiedź na starszą
-  sondę nie przejdzie walidacji `ACK == ISN+1` (bo ISN jest już nowy)
-  i zostanie wyrzucona — czyli płacimy kolejną retransmisją za odpowiedź,
-  którą mieliśmy. Nmap trzyma listę `probes_outstanding` i dopasowuje do
-  wszystkich prób.
-- **Opóźnienie hosta ≠ średnia z portów.** `_fmt_latency()` liczy średnią
-  RTT ze wszystkich portów; nmap podaje RTT z fazy wykrywania hosta.
-  Po Fazie 1 warto to poprawić — teraz przy `-p -` liczba jest zdominowana
-  przez porty zamknięte.
-- ~~**Jedna fala timeoutów dzieli okno N razy.**~~ Naprawione: `last_drop`
-  jest wreszcie **czytane** (`_already_dropped()`), więc fala strat zwija
-  okno raz, jak w TCP i w nmapie. Sentinel to `-inf`, nie `now` — ta sama
-  pułapka co przy `last_probe_sent`: bieżąca chwila znaczyłaby „właśnie
-  zmniejszono okno" i wyciszyłaby pierwszą reakcję.
-- ~~**Okno rozdawane zawsze od `hosts[0]`.**~~ Naprawione: trwały kursor
-  round-robin (`_next_host_idx`), odpowiednik `UltraScanInfo::nextI`.
-  Rozrzut liczby sond na 20 hostach spadł z 12,7× do 2,1×.
-- **Okno grupowe a sondy rozstrzygnięte natychmiast.** W `-sT` sondy,
-  które `connect()` rozstrzyga od razu (localhost, RST), nie wchodzą do
-  `_pending`, więc nie podlegają bramce grupowego cwnd. Na szybkich celach
-  okno grupowe praktycznie nie ogranicza niczego. (Osobna sprawa — sam
-  wzrost okna — została już naprawiona: `register_sent()` podbija teraz
-  `num_replies_expected` grupy, bez czego `cc_scale()` zwracało 0.0
-  i grupowe `cwnd` stało na wartości początkowej na zawsze.)
-- ~~**`--host-timeout` a stan portów.**~~ Naprawione: porzucony host nie
-  przechodzi już przez `finalize()`, więc `-oG`/`-oJ` pokazują tylko porty,
-  do których faktycznie poszła sonda. W JSON-ie doszło pole
-  `ports_requested` obok `ports_scanned`, żeby dało się odróżnić „zamówiono"
-  od „zmierzono".
-- **Weryfikacja stałych timingowych.** Dzielniki `ssthresh` w
-  `ScanPerformanceVars.from_template()` (1.5 / 4÷3 / 5÷4) warto zestawić
-  linijka w linijkę ze `scan_performance_vars::init()` w `timing.cc`
-  i dopisać odwołanie do numeru linii, jak w pozostałych stałych.
+- **Globalny ping czasowy.** nmap trzyma jeden zakończony host jako punkt
+  odniesienia dla całej grupy (`doAnyPings()`, część druga). U nas pinguje
+  się tylko hosty jeszcze skanowane. Różnica jest widoczna dopiero przy
+  `-Pn` na dużej, rzadko zaludnionej sieci.
 
 ### Dane
 

@@ -10,6 +10,7 @@ Trzy formaty:
 from __future__ import annotations
 
 import json
+import math
 import time
 from collections import Counter, defaultdict
 
@@ -31,13 +32,17 @@ _INTERESTING = (PortState.OPEN, PortState.OPEN_FILTERED)
 
 
 def _fmt_latency(report: HostReport) -> str:
-    rtts = [
-        r.rtt_us for r in report.portlist.results.values() if r.rtt_us is not None
-    ]
-    if not rtts:
+    """
+    Wygładzony RTT hosta (srtt), ten sam, z którego silnik liczy timeouty.
+
+    Dwie cyfry znaczące, jak w nmapie: przy stałej liczbie miejsc po kropce
+    każdy host w sieci lokalnej miałby "0.0001s".
+    """
+    if not report.srtt_us:
         return ""
-    avg_s = sum(rtts) / len(rtts) / 1_000_000.0
-    return f" ({avg_s:.4f}s latency)"
+    seconds = report.srtt_us / 1_000_000.0
+    decimals = max(0, 1 - math.floor(math.log10(seconds)))
+    return f" ({seconds:.{decimals}f}s latency)"
 
 
 def _port_label(port: int) -> str:
@@ -154,6 +159,7 @@ def format_normal(
         annotation = _partial_scan_note(host)
         if annotation:
             lines.append(annotation)
+        lines.extend(f"Uwaga: {note}." for note in host.notes)
 
         results = host.portlist.sorted_results()
         shown, hidden = split_results(
@@ -271,6 +277,8 @@ def format_json(report: ScanReport, services: ServiceDB) -> str:
                 "skip_reason": host.skip_reason,
                 "timed_out": host.timed_out,
                 "elapsed_s": round(host.elapsed_s, 4),
+                "srtt_us": host.srtt_us,
+                "notes": host.notes,
                 "probes_sent": host.probes_sent,
                 "replies_received": host.replies_received,
                 # liczba portów, dla których MAMY wynik. Dla hosta

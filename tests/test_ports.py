@@ -1,10 +1,12 @@
 """Testy parsowania specyfikacji portów (odpowiednik getpts() z nmapa)."""
 
+import random
+
 import pytest
 
 from pynmap.constants import PortState, Reason
 from pynmap.ports import MAX_PORT, PortList, PortSpecError, order_ports, parse_port_spec
-from pynmap.services import ServiceDB
+from pynmap.services import POPULAR_TCP_PORTS, ServiceDB
 
 
 @pytest.fixture(scope="module")
@@ -68,6 +70,18 @@ def test_order_ports_randomize_is_permutation():
     shuffled = order_ports(ports, randomize=True)
     assert sorted(shuffled) == ports
     assert len(shuffled) == len(ports)
+
+
+def test_order_ports_starts_with_ports_likely_to_answer():
+    """Popularne na przedzie, ale nadal w losowej kolejności, tak jak reszta."""
+    ports = list(range(1, 1001))
+    orders = [order_ports(ports, rng=random.Random(seed)) for seed in range(5)]
+    popular = POPULAR_TCP_PORTS & set(ports)
+    assert {80, 443, 22} <= popular
+    for order in orders:
+        assert set(order[:len(popular)]) == popular
+        assert order[len(popular):] != sorted(order[len(popular):])
+    assert len({tuple(order[:len(popular)]) for order in orders}) == 5
 
 
 def test_order_ports_no_randomize_preserves_order():

@@ -1,16 +1,29 @@
 """
-Szkielet silnika skanowania — odpowiednik scan_engine.h/scan_engine.cc
-(klasy UltraScanInfo, HostScanStats, GroupScanStats, UltraProbe).
+Silnik skanowania — odpowiednik scan_engine.cc / scan_engine.h.
 
-Tu mieszka logika wspólna dla -sT i -sS:
-  * kolejka portów do przeskanowania,
-  * lista sond "w powietrzu" (probes_outstanding),
-  * stos retransmisji,
-  * okno zatłoczenia (cwnd) i estymator RTT,
-  * decyzja "czy mogę teraz wysłać kolejną sondę" (sendOK).
+W nmapie ultra_scan() jest jedną funkcją dla wszystkich typów skanów. Tutaj
+też jest jeden silnik (UltraScan), a rodzaje skanów różnią się wyłącznie tym,
+jak wysłać sondę i jak zrozumieć odpowiedź:
 
-Konkretny sposób wysyłania i odbierania jest w scan_connect.py / scan_syn.py,
-tak jak nmap rozdziela to na scan_engine_connect.cc i scan_engine_raw.cc.
+    ScanOptions     <- podzbiór klasy NmapOps
+    Probe           <- UltraProbe (jedna wysłana sonda)
+    GroupScanStats  <- GroupScanStats (okno i RTT całej grupy, tempo wysyłki)
+    HostScanStats   <- HostScanStats (kolejki portów i stan jednego hosta)
+    UltraScan       <- pętla ultra_scan(); podklasy w scan_connect.py i scan_syn.py
+
+Droga portu przez kolejki jednego hosta:
+
+    ports_todo ──wysłany──> active ──odpowiedź──> portlist
+                              │
+                           timeout
+                              │
+              tryno < limit   │   tryno == limit
+            ┌─────────────────┴──────────────────┐
+            v                                    v
+         waiting ──ponowiony──> active        parked ──> bench
+            (stara próba czeka w `late`)         │
+                                                 ├─ limit wzrósł: jeszcze jedna próba
+                                                 └─ koniec skanu: "no-response"
 """
 
 from __future__ import annotations
@@ -19,15 +32,9 @@ import os
 import random
 import sys
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
-
-try:
-    # Brak na Windowsie i w buildach WASM (Pyodide/Emscripten).
-    # Bez tego modułu limit deskryptorów bierzemy z wartości domyślnej.
-    import resource
-except ImportError:  # pragma: no cover - zależne od platformy
-    resource = None
+from enum import Enum
 
 from .constants import (
     DEFAULT_MAX_SOCKETS,
@@ -47,8 +54,41 @@ from .timing import (
     UltraTimingVals,
 )
 
+# getrlimit istnieje tylko na Uniksach; na Windowsie bierzemy stałą
+try:  # pragma: no cover - zależne od systemu
+    import resource
+except ImportError:  # pragma: no cover
+    resource = None
+
+# perf_counter, a nie monotonic: do Pythona 3.12 włącznie monotonic() ma na
+# Windowsie ziarno ~16 ms, czyli więcej niż cały RTT w sieci lokalnej. Na
+# Linuksie i macOS to ten sam zegar.
+clock = time.perf_counter
+
+# Zanim host dostanie pierwszą retransmisję, milczymy sekundę
+# (scan_engine.cc: RLD_TIME_MS). Cel, który limituje liczbę odpowiedzi
+# do jednej na sekundę, zdąży wtedy odzyskać prawo do kolejnej.
+RATE_LIMIT_WAIT_S = 1.0
+
+# Tyle sond wolno wysłać, zanim wrócimy do nasłuchiwania. Bez tego seria
+# odpowiedzi przepełnia bufor odbiorczy, a zmierzone RTT rośnie o czas
+# spędzony na wysyłaniu.
+MAX_BURST = 50
+
+# Najdłuższy pojedynczy sen pętli, gdy nic konkretnego się nie szykuje.
+MAX_WAIT_S = 1.0
+
+# Jak długo po timeoucie przyjmujemy jeszcze spóźnioną odpowiedź.
+MAX_LATE_REPLY_S = 10.0
+
+# Przerwa po chwilowym braku zasobów (pełny bufor nadawczy itp.).
+DEFER_S = 0.01
+
+_FOREVER = float("inf")
+
+
 # ---------------------------------------------------------------------------
-# Opcje skanowania — odpowiednik NmapOps
+# Opcje skanowania
 # ---------------------------------------------------------------------------
 
 
@@ -83,6 +123,13 @@ class ScanOptions:
             return self.scan_delay_s
         return self.timing.scan_delay_ms / 1000.0
 
+    def effective_max_scan_delay_s(self) -> float:
+        """Do ilu silnik może sam wydłużyć przerwę między sondami."""
+        return max(self.timing.max_scan_delay_ms / 1000.0, self.effective_scan_delay_s())
+
+    def effective_host_timeout_s(self) -> float:
+        return self.host_timeout_s or (self.timing.host_timeout_ms / 1000.0)
+
     def build_perf(self) -> ScanPerformanceVars:
         perf = ScanPerformanceVars.from_template(
             self.timing,
@@ -98,25 +145,85 @@ class ScanOptions:
 # ---------------------------------------------------------------------------
 
 
-@dataclass
+@dataclass(eq=False)
 class Probe:
     """
-    Jedna wysłana sonda. nmapowy UltraProbe trzyma unię danych na każdy
-    typ skanu; tutaj wystarczą dwa opcjonalne pola (sock / seq+sport).
+    Jedna wysłana sonda.
+
+    nmapowy UltraProbe trzyma unię danych na każdy typ skanu; tutaj wystarczą
+    opcjonalne pola (sock dla -sT, seq/sport dla surowych pakietów).
+
+    Chwila timeoutu celowo NIE jest zapisana w sondzie. Zależy od bieżącej
+    estymaty RTT, a ta zmienia się w trakcie: gdy pierwsza odpowiedź pokaże
+    RTT 1 ms, sondy wysłane wcześniej z domyślnym timeoutem 1 s też nie mają
+    już na co czekać.
     """
 
     port: int
     tryno: int
     sent_at: float
-    timeout_at: float
     sock: object | None = None       # tylko connect scan
-    seq: int | None = None           # tylko SYN scan
-    sport: int | None = None         # tylko SYN scan
-    timedout: bool = False
+    seq: int | None = None           # tylko surowe sockety
+    sport: int | None = None         # tylko surowe sockety
+    ping: bool = False               # ping czasowy, tryno to jego numer
 
     @property
-    def key(self) -> tuple[int, int]:
-        return (self.port, self.tryno)
+    def key(self) -> tuple[int, int, bool]:
+        return (self.port, self.tryno, self.ping)
+
+
+# ---------------------------------------------------------------------------
+# Statystyki grupy — odpowiednik GroupScanStats
+# ---------------------------------------------------------------------------
+
+
+class GroupScanStats:
+    """
+    Stan wspólny dla wszystkich hostów skanowanych naraz.
+
+    Host, który sam jeszcze nie odpowiedział, korzysta z estymaty RTT
+    i z okna grupy, bo to najlepsze, co o tej sieci wiadomo.
+    """
+
+    def __init__(
+        self, opts: ScanOptions, perf: ScanPerformanceVars, now: float | None = None
+    ):
+        now = clock() if now is None else now
+        self.perf = perf
+        self.timing = UltraTimingVals.init_for(perf, group=True)
+        self.to = TimeoutInfo.from_template(opts.timing, opts.effective_scan_delay_s())
+        self.in_flight = 0
+        self.probes_sent = 0
+        self.hosts_left = 1
+        self.last_reply_at = now
+        # ile sond poszło od ostatniego nasłuchu i kiedy on był
+        self.burst = 0
+        self.last_wait = now
+
+    def listening(self, now: float) -> None:
+        """Pętla właśnie nasłuchuje — seria wysyłek zaczyna się od nowa."""
+        self.burst = 0
+        self.last_wait = now
+
+    def register_sent(self) -> None:
+        self.in_flight += 1
+        self.probes_sent += 1
+        self.burst += 1
+
+    def send_ok(self, now: float) -> bool:
+        """
+        Odpowiednik GroupScanStats::sendOK() — czy grupa pozwala wysłać sondę.
+
+        Przy jednym hoście decyduje wyłącznie jego własne okno: grupa składałaby
+        się z tych samych sond, a jej okno tylko dublowałoby tamto.
+        """
+        if self.burst >= MAX_BURST:
+            return False
+        if self.burst and now - self.last_wait > max(self.to.srtt * 0.75e-6, 0.05):
+            return False
+        if self.hosts_left < 2:
+            return True
+        return self.timing.room_for(self.in_flight)
 
 
 # ---------------------------------------------------------------------------
@@ -126,14 +233,16 @@ class Probe:
 
 class HostScanStats:
     """
-    Stan skanowania jednego hosta: co zostało, co leci, kiedy wygasa.
+    Stan skanowania jednego hosta: co zostało, co leci, co czeka na ponowienie.
 
-    Celowo trzymamy tu tę samą semantykę co nmap:
-      * `ports_todo`  — porty jeszcze niewysłane (kolejka FIFO po tasowaniu),
-      * `outstanding` — sondy wysłane, bez odpowiedzi,
-      * `retry_stack` — porty do ponowienia (LIFO, jak w nmapie),
-      * `timing`      — okno cwnd/ssthresh dla tego hosta,
-      * `to`          — estymator RTT dla tego hosta.
+    Kolejki (schemat w nagłówku modułu):
+      * `ports_todo`  — porty, do których nie poszła jeszcze żadna sonda,
+      * `active`      — sondy w locie; tylko one zajmują okno zatłoczenia,
+      * `waiting`     — po timeoucie, przysługuje im kolejna próba,
+      * `parked`      — po timeoucie, próby na razie wyczerpane,
+      * `late`        — już ponowione; czekamy tylko na spóźnioną odpowiedź,
+      * `bench`       — jak `parked`, ale na odpowiedź już nie czekamy,
+      * `retry_stack` — zeszły z ławki, bo limit prób wzrósł.
     """
 
     def __init__(
@@ -142,12 +251,18 @@ class HostScanStats:
         opts: ScanOptions,
         perf: ScanPerformanceVars,
         now: float | None = None,
+        group: GroupScanStats | None = None,
+        late_replies: bool = False,
     ):
-        now = time.monotonic() if now is None else now
+        now = clock() if now is None else now
 
         self.target = target
         self.opts = opts
         self.perf = perf
+        self.group = group or GroupScanStats(opts, perf, now)
+        # Sonda connect() po timeoucie nie ma już gniazda, więc nie ma dokąd
+        # przyjść spóźnionej odpowiedzi. Surowy socket odbiera wszystko.
+        self.late_replies = late_replies
 
         ordered = order_ports(
             opts.ports,
@@ -157,24 +272,50 @@ class HostScanStats:
         self.scanned_ports: list[int] = list(opts.ports)
         self.ports_todo: deque[int] = deque(ordered)
 
-        self.outstanding: dict[tuple[int, int], Probe] = {}
-        self.retry_stack: list[int] = []
-        self.tryno_by_port: dict[int, int] = {}
+        # OrderedDict, bo wpisy znikają głównie z początku (najstarsze
+        # sondy), a zwykły dict po takich usunięciach skanuje puste miejsca.
+        self.active: OrderedDict[tuple, Probe] = OrderedDict()
+        self.waiting: OrderedDict[tuple, Probe] = OrderedDict()
+        self.parked: OrderedDict[tuple, Probe] = OrderedDict()
+        self.late: OrderedDict[tuple, Probe] = OrderedDict()
+        self.bench: list[tuple[int, int]] = []         # (port, ostatnie tryno)
+        self.retry_stack: list[tuple[int, int]] = []   # (port, tryno do wysłania)
+        # port -> sondy, do których może jeszcze przyjść odpowiedź
+        self._matchable: dict[int, list[Probe]] = {}
 
-        self.timing = UltraTimingVals.init_for(perf, group=False, now=now)
-        self.to = TimeoutInfo.from_template(opts.timing)
+        # Najwyższy numer próby, która doczekała się odpowiedzi. Dopóki
+        # odpowiadają pierwsze próby, dalsze retransmisje nic nie wnoszą.
+        self.max_successful_tryno = 0
+        self.max_tryno_sent = 0
+        self.hold_until = float("-inf")
+        # uwagi do raportu, każda najwyżej raz
+        self.notes: list[str] = []
+
+        self.timing = UltraTimingVals.init_for(perf, group=False)
+        self.to = TimeoutInfo.from_template(opts.timing, opts.effective_scan_delay_s())
+
+        self.scan_delay_s = opts.effective_scan_delay_s()
+        self._delay_changed_at = float("-inf")
+        self._lost_since_delay = 0
+        self._good_since_delay = 0
+
+        # Ping czasowy: port, który na pewno odpowiada (patrz UltraScan)
+        self.ping_port: int | None = None
+        self.ping_score = 0
+        self.pings_sent = 0
+        self.last_ping_at = now
+        self.probes_at_last_ping = 0
 
         self.portlist = PortList(
             default_state=PortState.FILTERED,
             default_reason=Reason.NORESPONSE,
         )
 
-        self.start_time = now
-        # None, a NIE 0.0: 0.0 jest poprawnym punktem na skali time.monotonic()
-        # (czyli chwila bootu), wiec na swiezo wystartowanej maszynie wyrazenie
-        # last_probe_sent + scan_delay wypadalo w PRZYSZLOSCI i pierwsza sonda
-        # byla wstrzymywana o (scan_delay - uptime) sekund.
+        self.created_at = now
+        # None, a nie 0.0: zero jest poprawnym punktem na skali zegara
+        self.started_at: float | None = None
         self.last_probe_sent: float | None = None
+        self.last_reply_at = now
         self.probes_sent = 0
         self.replies_received = 0
         self.timed_out = False
@@ -188,102 +329,120 @@ class HostScanStats:
 
     @property
     def in_flight(self) -> int:
-        return len(self.outstanding)
+        return len(self.active)
 
-    def fresh_ports_left(self) -> bool:
-        """Odpowiednik HostScanStats::freshPortsLeft()."""
-        return bool(self.ports_todo)
+    @property
+    def tryno_limit(self) -> int:
+        """
+        Najwyższy dozwolony numer próby — odpowiednik allowedTryno().
+
+        Domyślnie 1, czyli jedna retransmisja. Każda odpowiedź na wyższą próbę
+        dowodzi, że pakiety tu giną, i podnosi limit o jeden, aż do
+        --max-retries. Dlatego `--max-retries 10` nie oznacza 11 sond na każdy
+        cichy port, tylko zgodę na 11, gdy sieć naprawdę gubi pakiety.
+        """
+        return min(max(1, self.max_successful_tryno + 1), self.perf.tryno_cap)
+
+    def _limit_may_grow(self) -> bool:
+        """Czy cokolwiek może jeszcze podnieść `tryno_limit`."""
+        if self.max_successful_tryno + 1 > self.perf.tryno_cap:
+            return False
+        return bool(self.active or self.ports_todo or self.retry_stack or self.waiting)
+
+    def sendable(self) -> bool:
+        """Czy jest cokolwiek do wysłania (pomijając to, czy już wolno)."""
+        return bool(self.waiting or self.retry_stack or self.ports_todo)
 
     def work_left(self) -> bool:
-        return bool(self.ports_todo or self.retry_stack or self.outstanding)
+        return bool(self.active or self.parked or self.bench or self.sendable())
 
     def completed(self) -> bool:
         """Odpowiednik HostScanStats::completed()."""
         return not self.work_left()
 
+    def find_probes(self, port: int) -> list[Probe]:
+        """Sondy do danego portu, na które wciąż można dopasować odpowiedź."""
+        return self._matchable.get(port, [])
+
+    def outstanding_probes(self) -> list[Probe]:
+        return [p for probes in self._matchable.values() for p in probes]
+
     def probe_timeout_s(self) -> float:
         """
         Odpowiednik HostScanStats::probeTimeout().
 
-        nmap bierze max(to.timeout, minimalny próg) — my dodatkowo
-        przyciskamy do min/max z szablonu timingowego.
+        Kolejno: własna estymata hosta, estymata grupy, wartość początkowa
+        z szablonu -T.
         """
-        return max(self.to.timeout_s, self.opts.timing.min_rtt_timeout_ms / 1000.0)
+        for estimate in (self.to, self.group.to):
+            if estimate.srtt > 0:
+                return estimate.timeout_s
+        return self.to.timeout_s
 
-    def drop_window(self) -> float:
+    def _timing_in_use(self) -> UltraTimingVals:
         """
-        Jak długo po zmniejszeniu okna ignorujemy kolejne straty z tej fali.
+        Które okno rządzi tym hostem — odpowiednik getTiming().
 
-        Jedna fala timeoutów to jedna reakcja, jak w TCP. Okno bierzemy
-        z estymaty RTT; dopóki jej nie ma, z bieżącego timeoutu sondy.
+        Host, który po 80 sondach nie dał żadnej pewnej odpowiedzi, nic nie
+        mówi o swojej przepustowości, więc zamiast okna zamrożonego na
+        wartości początkowej dostaje okno grupy.
         """
-        if self.to.srtt < 0:
-            return self.probe_timeout_s()
-        return max(self.to.srtt / 1_000_000.0, 0.001)
+        if (
+            self.ping_port is None
+            and self.probes_sent >= 80
+            and self.group.timing.num_updates > 1
+        ):
+            return self.group.timing
+        return self.timing
+
+    @property
+    def deadline(self) -> float:
+        """Kiedy mija --host-timeout. Zegar rusza z pierwszą sondą."""
+        limit = self.opts.effective_host_timeout_s()
+        if limit <= 0 or self.started_at is None:
+            return _FOREVER
+        return self.started_at + limit
 
     def host_timed_out(self, now: float) -> bool:
-        limit = self.opts.host_timeout_s or (self.opts.timing.host_timeout_ms / 1000.0)
-        if limit <= 0:
-            return False
-        return (now - self.start_time) >= limit
+        return now >= self.deadline
 
     def send_ok(self, now: float) -> bool:
+        """Odpowiednik HostScanStats::sendOK() — czy wolno wysłać kolejną sondę."""
+        return self.sendable() and self.next_send_at(now) <= now
+
+    def next_send_at(self, now: float) -> float:
         """
-        Odpowiednik HostScanStats::sendOK() — czy wolno wysłać kolejną sondę.
+        Najwcześniejsza chwila, w której ten host będzie mógł coś wysłać.
 
-        Dwa warunki: okno zatłoczenia nie jest pełne i minął scan_delay.
+        `inf` znaczy, że samo czekanie nic nie da: nie ma czego wysyłać albo
+        okno jest pełne i zwolni je dopiero odpowiedź lub timeout. Pętla
+        główna przesypia czas do najbliższego z takich punktów, więc wynik
+        musi się zgadzać z send_ok() — inaczej kręciłaby się w miejscu.
         """
-        if self.in_flight >= int(self.timing.cwnd):
-            return False
+        if not self.sendable() or not self._timing_in_use().room_for(self.in_flight):
+            return _FOREVER
+        at = max(now, self.hold_until)
+        if self.scan_delay_s > 0 and self.last_probe_sent is not None:
+            at = max(at, self.last_probe_sent + self.scan_delay_s)
+        return at
 
-        delay = self.opts.effective_scan_delay_s()
-        if delay > 0 and self.last_probe_sent is not None:
-            return (now - self.last_probe_sent) >= delay
-
-        return True
-
-    def next_send_allowed_at(self) -> float:
-        """
-        Najwcześniejszy moment, w którym wolno wysłać kolejną sondę.
-
-        Liczy się tylko --scan-delay; 0.0 znaczy "od razu". Pętla główna
-        używa tego, żeby PRZESPAĆ przerwę między sondami. Bez tego, gdy nic
-        nie leciało, select() dostawał timeout 0 i pętla kręciła się na
-        100% CPU przez całą przerwę (przy -T0 to 300 s na sondę).
-        """
-        delay = self.opts.effective_scan_delay_s()
-        if delay <= 0 or self.last_probe_sent is None:
-            return 0.0
-        return self.last_probe_sent + delay
-
-    def next_port(self) -> int | None:
-        """
-        Zwraca kolejny port do zbadania.
-
-        Priorytet jak w nmapie: najpierw retransmisje (retry_stack),
-        potem świeże porty.
-        """
-        if self.retry_stack:
-            return self.retry_stack.pop()
-        if self.ports_todo:
-            return self.ports_todo.popleft()
-        return None
+    def next_timeout_at(self) -> float:
+        """Kiedy wygaśnie najstarsza sonda w locie."""
+        if not self.active:
+            return _FOREVER
+        oldest = next(iter(self.active.values()))
+        return oldest.sent_at + self.probe_timeout_s()
 
     # -- rejestracja zdarzeń ------------------------------------------------
 
-    def register_sent(
-        self, probe: Probe, now: float, group: UltraTimingVals | None = None
-    ) -> None:
-        self.outstanding[probe.key] = probe
+    def register_sent(self, probe: Probe, now: float) -> None:
+        self.active[probe.key] = probe
+        self._matchable.setdefault(probe.port, []).append(probe)
         self.last_probe_sent = now
+        if self.started_at is None:
+            self.started_at = now
         self.probes_sent += 1
-        self.timing.num_replies_expected += 1
-        # Grupowe okno ma własne liczniki i też musi je dostać. Bez tego
-        # num_replies_expected zostawało 0, cc_scale() zwracało 0.0, a ack()
-        # mnożyło przyrost przez zero — grupowe cwnd nigdy nie rosło, więc
-        # bramka oparta na nim była stałym sufitem, a nie okienkiem AIMD.
-        if group is not None:
-            group.num_replies_expected += 1
+        self.group.register_sent()
 
     def register_reply(
         self,
@@ -292,71 +451,252 @@ class HostScanStats:
         reason: Reason,
         now: float,
         reason_ttl: int | None = None,
-        adjust_timing: bool = True,
     ) -> None:
         """
         Odpowiednik ultrascan_port_probe_update() — przyszła odpowiedź.
 
-        Aktualizujemy stan portu, estymator RTT i okno zatłoczenia.
+        Aktualizuje stan portu, estymaty RTT i okna zatłoczenia.
         """
-        self.outstanding.pop(probe.key, None)
-        self.replies_received += 1
+        # Port rozstrzygnięty wcześniejszą próbą: ta odpowiedź nie dowodzi
+        # straty, tylko tego, że poprzednia się spóźniła.
+        already_known = self.portlist.has_result(probe.port)
 
-        rtt_us = int((now - probe.sent_at) * 1_000_000)
-
-        # nmap nie uczy się RTT z retransmisji (nie wiadomo, która wróciła)
-        if adjust_timing and probe.tryno == 0:
-            self.to.adjust(rtt_us)
-            self.timing.ack(self.perf)
-        elif adjust_timing:
-            self.timing.num_replies_received += 1
-
-        self.portlist.set_state(
-            probe.port,
-            state,
-            reason=reason,
-            reason_ttl=reason_ttl,
-            rtt_us=rtt_us,
-            tryno=probe.tryno,
+        rtt_us = self._learn_rtt(probe, now)
+        self.portlist.update_state(
+            probe.port, state,
+            reason=reason, reason_ttl=reason_ttl, rtt_us=rtt_us, tryno=probe.tryno,
         )
 
-    def register_timeout(self, probe: Probe, now: float) -> bool:
+        # "filtered" znaczy, że przyszedł błąd ICMP. Te są limitowane w jądrze
+        # celu (Linux: ok. jeden na sekundę), więc odpowiedź dopiero na
+        # ponowienie niczego nie mówi o stratach w sieci.
+        icmp_error = state is PortState.FILTERED
+        if not (icmp_error and probe.tryno > 0):
+            self._adjust_timing(probe, True, now, lost=probe.tryno > 0 and not already_known)
+            if probe.tryno > self.max_successful_tryno and not already_known:
+                self._raise_tryno_limit(probe.tryno, now)
+
+        self._detach(probe)
+        self._forget_other_tries(probe.port)
+
+    def register_ping_reply(self, probe: Probe, now: float) -> None:
+        """Odpowiedź na ping czasowy: uczy RTT i okna, stanu portu nie zmienia."""
+        self._learn_rtt(probe, now)
+        self._adjust_timing(probe, True, now, lost=False)
+        self._detach(probe)
+
+    def register_timeout(self, probe: Probe, now: float) -> None:
         """
-        Odpowiednik markProbeTimedout() + doAnyOutstandingRetransmits().
+        Odpowiednik markProbeTimedout() — sonda nie doczekała się odpowiedzi.
 
-        Zwraca True, jeśli port wraca na stos retransmisji; False, jeśli
-        wyczerpaliśmy próby i port zostaje oznaczony jako filtered.
+        Okna NIE zmniejszamy: cisza to zwykle firewall, a nie zator. Wyjątkiem
+        jest ping czasowy, bo jego port wcześniej odpowiadał.
         """
-        self.outstanding.pop(probe.key, None)
-        self.timing.drop(
-            self.in_flight + 1, self.perf, now, window=self.drop_window()
-        )
+        if self.active.pop(probe.key, None) is not None:
+            self.group.in_flight -= 1
+        self._adjust_timing(probe, False, now, lost=probe.ping)
 
-        max_retries = self.opts.effective_max_retries()
-        if probe.tryno < max_retries:
-            self.tryno_by_port[probe.port] = probe.tryno + 1
-            self.retry_stack.append(probe.port)
-            return True
+        if probe.ping or self.portlist.has_result(probe.port):
+            self._detach(probe)
+            return
+        if not self.late_replies:
+            self._unmatch(probe)
 
-        self.portlist.set_state(
-            probe.port,
-            PortState.FILTERED,
-            reason=Reason.NORESPONSE,
-            tryno=probe.tryno,
-        )
-        return False
+        if probe.tryno < self.tryno_limit:
+            self.waiting[probe.key] = probe
+        elif self.late_replies:
+            self.parked[probe.key] = probe
+        else:
+            self.bench.append((probe.port, probe.tryno))
 
-    def expired_probes(self, now: float) -> list[Probe]:
-        return [p for p in list(self.outstanding.values()) if p.timeout_at <= now]
+    def mark_retransmitted(self, probe: Probe) -> None:
+        """Port dostał kolejną próbę; poprzednia czeka już tylko na spóźnialskich."""
+        self.waiting.pop(probe.key, None)
+        if self.late_replies and not self.portlist.has_result(probe.port):
+            self.late[probe.key] = probe
+        else:
+            self._unmatch(probe)
 
-    def abandon_outstanding(self) -> None:
-        """Przy host-timeout porzucamy sondy bez oznaczania ich jako filtered."""
-        self.outstanding.clear()
+    def process_timeouts(self, now: float) -> list[Probe]:
+        """
+        Przegląd kolejek po każdym nasłuchu — odpowiednik processData().
+
+        Zwraca sondy, które właśnie wygasły, żeby skaner mógł zwolnić ich
+        zasoby (w -sT gniazdo).
+        """
+        expired: list[Probe] = []
+        # To samo wyrażenie, z którego pętla liczy pobudkę. Drugi wzór na tę
+        # samą chwilę (now - sent_at >= limit) przez zaokrąglenia potrafi się
+        # z nim nie zgodzić, a wtedy pętla budzi się i nic nie znajduje.
+        while self.next_timeout_at() <= now:
+            probe = next(iter(self.active.values()))
+            self.register_timeout(probe, now)
+            expired.append(probe)
+
+        self._stop_waiting_for_late_replies(now)
+        if not self._limit_may_grow():
+            self._give_up_on_silent_ports()
+        return expired
+
+    def hold_for_rate_limit(self, tryno: int, now: float) -> bool:
+        """
+        Pauza przed PIERWSZĄ sondą o nowym numerze próby.
+
+        Jeżeli cel limituje odpowiedzi, natychmiastowe ponowienie trafi w ten
+        sam pusty limit i port wyjdzie jako filtered. Pauza jest jedna na host
+        i na numer próby, więc nie zależy od liczby cichych portów.
+        """
+        if tryno <= self.max_tryno_sent or len(self.scanned_ports) < 2:
+            return False
+        self.max_tryno_sent = tryno
+        self.hold_until = now + RATE_LIMIT_WAIT_S
+        return True
+
+    def abandon(self) -> None:
+        """
+        Koniec pracy nad hostem przed czasem (--host-timeout, błąd hosta).
+
+        Porty, które dostały już wszystkie przysługujące próby, zachowują
+        wynik. Reszta zostaje BEZ stanu: nie dopisujemy `filtered` portom,
+        których nie zdążyliśmy zbadać.
+        """
+        self._give_up_on_silent_ports()
+        self.group.in_flight -= len(self.active)
+        for queue in (self.active, self.waiting, self.late, self._matchable):
+            queue.clear()
         self.ports_todo.clear()
         self.retry_stack.clear()
 
     def finalize(self) -> None:
         self.portlist.finalize(self.scanned_ports)
+
+    def note(self, text: str) -> None:
+        if text not in self.notes:
+            self.notes.append(text)
+
+    # -- szczegóły ----------------------------------------------------------
+
+    def _learn_rtt(self, probe: Probe, now: float) -> int:
+        """
+        Próbka RTT dla hosta i grupy.
+
+        Także z retransmisji: TCP musi je pomijać (algorytm Karna), bo nie
+        wie, którą kopię segmentu potwierdza ACK. Tu każda próba ma własny
+        numer sekwencyjny albo gniazdo, więc tej niejednoznaczności nie ma.
+        """
+        rtt_us = int((now - probe.sent_at) * 1_000_000)
+        self.to.adjust(rtt_us)
+        self.group.to.adjust(rtt_us)
+        self.replies_received += 1
+        self.last_reply_at = self.group.last_reply_at = now
+        return rtt_us
+
+    def _adjust_timing(self, probe: Probe, replied: bool, now: float, *, lost: bool) -> None:
+        """Odpowiednik ultrascan_adjust_timing()."""
+        for timing in (self.timing, self.group.timing):
+            timing.num_replies_expected += 1
+            timing.num_updates += 1
+
+        if lost:
+            self.timing.drop(self.in_flight, self.perf, now, sent_at=probe.sent_at)
+            self.group.timing.drop_group(
+                self.group.in_flight, self.perf, now, sent_at=probe.sent_at
+            )
+        if replied:
+            scale = self.perf.ping_magnifier if probe.ping else 1
+            self.timing.ack(self.perf, scale)
+            self.group.timing.ack(self.perf, scale)
+
+        if lost and probe.sent_at > self._delay_changed_at:
+            self._lost_since_delay += 1
+        elif replied:
+            self._good_since_delay += 1
+        total = self._lost_since_delay + self._good_since_delay
+        tolerance = 0.40 if self.opts.timing.level >= 4 else 0.30
+        if self._lost_since_delay > 10 and self._lost_since_delay / total > tolerance:
+            self._boost_scan_delay(now)
+
+    def _boost_scan_delay(self, now: float) -> None:
+        """
+        Straty utrzymują się mimo małego okna, więc cel limituje TEMPO.
+
+        Wtedy pomaga tylko przerwa między sondami: 5 ms, potem dwa razy tyle
+        i tak dalej, do granicy z szablonu -T.
+        """
+        longer = self.scan_delay_s * 2 if self.scan_delay_s else 0.005
+        ceiling = min(max(self.scan_delay_s, 1.0), self.opts.effective_max_scan_delay_s())
+        self.scan_delay_s = min(longer, ceiling)
+        self._delay_changed_at = now
+        self._lost_since_delay = self._good_since_delay = 0
+
+    def _raise_tryno_limit(self, tryno: int, now: float) -> None:
+        """Odpowiedziała dopiero dalsza próba: ciche porty dostają kolejną szansę."""
+        self.max_successful_tryno = tryno
+        if tryno > (4 if self.opts.timing.level >= 4 else 3):
+            self._boost_scan_delay(now)
+
+        limit = self.tryno_limit
+        for key in [k for k, p in self.parked.items() if p.tryno < limit]:
+            self.waiting[key] = self.parked.pop(key)
+        self.retry_stack += [(port, t + 1) for port, t in self.bench if t < limit]
+        self.bench = [(port, t) for port, t in self.bench if t >= limit]
+
+    def _give_up_on_silent_ports(self) -> None:
+        """Ostateczny brak odpowiedzi — port dostaje stan domyślny skanu."""
+        silent = [(p.port, p.tryno) for p in self.parked.values()] + self.bench
+        if silent and self.max_successful_tryno + 1 > self.perf.tryno_cap > 0:
+            self.note(
+                f"sieć gubi pakiety, a limit retransmisji ({self.perf.tryno_cap}) "
+                "się skończył; część portów bez odpowiedzi może być otwarta"
+            )
+        for port, tryno in silent:
+            self.portlist.update_state(
+                port, self.portlist.default_state,
+                reason=self.portlist.default_reason, tryno=tryno,
+            )
+        for probe in self.parked.values():
+            self._unmatch(probe)
+        self.parked.clear()
+        self.bench.clear()
+
+    def _stop_waiting_for_late_replies(self, now: float) -> None:
+        """Po dziesięciokrotności timeoutu odpowiedź już raczej nie przyjdzie."""
+        limit = min(MAX_LATE_REPLY_S, self.probe_timeout_s() * 10)
+        for queue in (self.late, self.parked):
+            while queue:
+                key, probe = next(iter(queue.items()))
+                if now - probe.sent_at < limit:
+                    break
+                del queue[key]
+                self._unmatch(probe)
+                if queue is self.parked:
+                    self.bench.append((probe.port, probe.tryno))
+
+    def _forget_other_tries(self, port: int) -> None:
+        """
+        Port ma już wynik, więc nie trzeba go ponawiać.
+
+        Próby będące jeszcze w locie zostają: ich odpowiedzi nadejdą i mają
+        zwolnić okno w zwykły sposób.
+        """
+        for probe in list(self._matchable.get(port, ())):
+            if probe.key not in self.active:
+                self._detach(probe)
+
+    def _detach(self, probe: Probe) -> None:
+        """Zdejmuje sondę ze wszystkich kolejek."""
+        if self.active.pop(probe.key, None) is not None:
+            self.group.in_flight -= 1
+        for queue in (self.waiting, self.parked, self.late):
+            queue.pop(probe.key, None)
+        self._unmatch(probe)
+
+    def _unmatch(self, probe: Probe) -> None:
+        probes = self._matchable.get(probe.port)
+        if probes and probe in probes:
+            probes.remove(probe)
+            if not probes:
+                del self._matchable[probe.port]
 
 
 # ---------------------------------------------------------------------------
@@ -375,6 +715,10 @@ class HostReport:
     timed_out: bool = False
     host_up: bool = True
     skip_reason: str | None = None
+    # wygładzony RTT; nmap pokazuje go jako "latency"
+    srtt_us: int | None = None
+    # ostrzeżenia, które osłabiają wiarygodność wyniku
+    notes: list[str] = field(default_factory=list)
 
     def interesting(self, only_open: bool) -> list:
         results = self.portlist.sorted_results()
@@ -394,49 +738,277 @@ class ScanReport:
 
 
 # ---------------------------------------------------------------------------
-# Pomocnicze
+# Pętla skanowania — odpowiednik ultra_scan()
 # ---------------------------------------------------------------------------
 
 
-def select_timeout(
-    hosts: list[HostScanStats], now: float, max_wait: float = 0.1
-) -> float:
+class Launch(Enum):
+    """Co stało się z próbą wysłania sondy."""
+
+    SENT = "sent"            # poszła albo port rozstrzygnął się od ręki
+    DEFERRED = "deferred"    # chwilowy brak zasobów, spróbuj ponownie później
+    HOST_LOST = "host-lost"  # tego hosta nie da się skanować (skip_reason)
+
+
+class UltraScan:
     """
-    Jak długo wolno czekać w select()/poll() — wspólne dla -sT i -sS.
+    Pętla wspólna dla wszystkich typów skanów.
 
-    Trzy przypadki:
-      * są sondy w powietrzu  -> do najbliższego timeoutu sondy,
-      * nic nie leci, ale host czeka na --scan-delay -> do końca przerwy,
-      * nic nie leci i wolno wysyłać -> 0, bo pętla zaraz wyśle sondę.
+    Jeden obrót: retransmisje -> nowe porty -> nasłuch -> timeouty. Wszystkie
+    hosty grupy są skanowane równolegle, po jednej sondzie na zmianę.
 
-    Wszystko przyciśnięte do max_wait, żeby --host-timeout pozostał
-    responsywny.
+    Podklasa dostarcza cztery rzeczy: `_launch` (wyślij sondę), `_poll`
+    (czekaj na odpowiedzi i zgłoś je przez `_answer`), `_release` (zwolnij
+    zasoby sondy) i `_ping_score` (czy port nadaje się na ping czasowy).
     """
-    soonest: float | None = None
-    for host in hosts:
-        for probe in host.outstanding.values():
-            if soonest is None or probe.timeout_at < soonest:
-                soonest = probe.timeout_at
 
-    if soonest is not None:
-        return max(0.0, min(soonest - now, max_wait))
+    late_replies = False
 
-    waiting = [host for host in hosts if host.work_left() and not host.timed_out]
-    if not waiting:
-        return 0.01
+    def __init__(self, opts: ScanOptions, perf: ScanPerformanceVars | None = None):
+        self.opts = opts
+        self.perf = perf or opts.build_perf()
+        self.group = GroupScanStats(opts, self.perf)
+        self.incomplete: list[HostScanStats] = []
+        # Kursor, a nie start od zera: okno grupy zamyka się w połowie obchodu
+        # i bez pamięci, na kim przerwano, hosty z końca listy nie dostałyby
+        # sondy, dopóki początek listy ma co wysyłać.
+        self._cursor = 0
+        self._deferred_until = float("-inf")
 
-    earliest = min(host.next_send_allowed_at() for host in waiting)
-    if earliest > now:
-        return max(0.0, min(earliest - now, max_wait))
+    # -- do zaimplementowania w podklasach ----------------------------------
 
-    # Zegar mówi "można wysyłać", ale to jeszcze nie znaczy, że ktokolwiek
-    # faktycznie może: okno zatłoczenia też musi przepuścić. Zwrócenie tu 0.0
-    # bez tego sprawdzenia zamieniało zablokowane okno w pętlę na 100% CPU
-    # bez żadnego wyjścia (np. --min-parallelism -1 --max-parallelism -1
-    # daje cwnd = -1, czyli send_ok() na zawsze False).
-    if any(host.send_ok(now) for host in waiting):
-        return 0.0
-    return max_wait
+    def _launch(self, host: HostScanStats, port: int, tryno: int, ping: bool = False) -> Launch:
+        raise NotImplementedError
+
+    def _poll(self, timeout: float) -> None:
+        raise NotImplementedError
+
+    def _release(self, probe: Probe) -> None:
+        """Zwalnia zasoby sondy (domyślnie nie ma żadnych)."""
+
+    def _ping_score(self, port: int, state: PortState) -> int:
+        return 0
+
+    def _resources_left(self) -> bool:
+        """Dodatkowa bramka na wysyłkę, np. limit deskryptorów."""
+        return True
+
+    def _host_done(self, host: HostScanStats) -> None:
+        """Wołane, gdy host wypada z pętli."""
+
+    # -- API ----------------------------------------------------------------
+
+    def _make_host(self, target: Target) -> HostScanStats:
+        return HostScanStats(
+            target, self.opts, self.perf, group=self.group, late_replies=self.late_replies
+        )
+
+    def _run(self, hosts: list[HostScanStats]) -> list[HostReport]:
+        """Skanuje podane hosty i zwraca raporty w tej samej kolejności."""
+        reports: dict[int, HostReport] = {}
+        self.incomplete = list(hosts)
+        self._reap(reports)
+        while self.incomplete:
+            self._send_timing_pings()
+            self._round_robin(self._retransmit)
+            self._round_robin(self._send_from_retry_stack)
+            self._round_robin(self._send_fresh_port)
+            self._wait_for_replies()
+            self._process_timeouts()
+            self._reap(reports)
+        return [reports[id(host)] for host in hosts]
+
+    # -- wysyłanie ----------------------------------------------------------
+
+    def _can_send(self, now: float) -> bool:
+        return (
+            now >= self._deferred_until
+            and self._resources_left()
+            and self.group.send_ok(now)
+        )
+
+    def _round_robin(self, step) -> None:
+        """Obchodzi hosty w kółko, dopóki ktokolwiek wysyła i okno grupy pozwala."""
+        idle = 0
+        while idle < len(self.incomplete):
+            now = clock()
+            if not self._can_send(now):
+                return
+            self._cursor %= len(self.incomplete)
+            host = self.incomplete[self._cursor]
+            self._cursor += 1
+            idle = 0 if step(host, now) else idle + 1
+
+    def _try_launch(self, host: HostScanStats, port: int, tryno: int, ping: bool = False) -> bool:
+        outcome = self._launch(host, port, tryno, ping)
+        if outcome is Launch.DEFERRED:
+            self._deferred_until = clock() + DEFER_S
+        return outcome is Launch.SENT
+
+    # Każdy krok zwraca True tylko wtedy, gdy coś wysłał. Nieudana próba
+    # zostawia port w kolejce, z której pochodził, z tym samym numerem próby.
+
+    def _retransmit(self, host: HostScanStats, now: float) -> bool:
+        if not host.waiting or not host.send_ok(now):
+            return False
+        probe = next(iter(host.waiting.values()))
+        if host.hold_for_rate_limit(probe.tryno + 1, now):
+            return False
+        if not self._try_launch(host, probe.port, probe.tryno + 1):
+            return False
+        host.mark_retransmitted(probe)
+        return True
+
+    def _send_from_retry_stack(self, host: HostScanStats, now: float) -> bool:
+        if not host.retry_stack or not host.send_ok(now):
+            return False
+        if host.hold_for_rate_limit(host.retry_stack[-1][1], now):
+            return False
+        # Zdejmujemy PRZED wysyłką: odpowiedź na -sT potrafi przyjść od razu
+        # i podnieść limit prób, a to dokłada na ten stos kolejne wpisy.
+        port, tryno = host.retry_stack.pop()
+        if self._try_launch(host, port, tryno):
+            return True
+        if host.skip_reason is None:
+            host.retry_stack.append((port, tryno))
+        return False
+
+    def _send_fresh_port(self, host: HostScanStats, now: float) -> bool:
+        if not host.ports_todo or not host.send_ok(now):
+            return False
+        if not self._try_launch(host, host.ports_todo[0], 0):
+            return False
+        host.ports_todo.popleft()
+        return True
+
+    def _send_timing_pings(self) -> None:
+        """
+        Odpowiednik doAnyPings().
+
+        Gdy od ponad sekundy nikt nie odpowiada, nie wiadomo, czy to firewall,
+        czy zator. Sonda do portu, który już raz odpowiedział, rozstrzyga:
+        odpowiedź otwiera okno szybciej, cisza je zmniejsza.
+        """
+        now = clock()
+        quiet_s = self.perf.pingtime_us / 1_000_000
+        for host in self.incomplete:
+            if (
+                host.ping_port is None
+                or host.probes_sent < host.probes_at_last_ping + 10
+                or now - host.last_reply_at <= quiet_s
+                or now - host.last_ping_at <= quiet_s
+                or not host.send_ok(now)
+                or not self._can_send(now)
+            ):
+                continue
+            if self._try_launch(host, host.ping_port, host.pings_sent, ping=True):
+                host.pings_sent += 1
+                host.last_ping_at = now
+                host.probes_at_last_ping = host.probes_sent
+
+    # -- nasłuch i timeouty -------------------------------------------------
+
+    def _next_event_at(self, now: float) -> float:
+        """Najbliższa chwila, w której pętla będzie miała co robić."""
+        can_send = self._can_send(now)
+        wake = now + MAX_WAIT_S
+        if self._deferred_until > now:
+            wake = min(wake, self._deferred_until)
+        for host in self.incomplete:
+            if host.completed():
+                return now
+            wake = min(wake, host.next_timeout_at(), host.deadline)
+            if can_send:
+                wake = min(wake, host.next_send_at(now))
+            if wake <= now:
+                return now
+        return wake
+
+    def _wait_for_replies(self) -> None:
+        now = clock()
+        self.group.listening(now)
+        self._poll(self._next_event_at(now) - now)
+        self.group.listening(clock())
+
+    def _answer(
+        self,
+        host: HostScanStats,
+        probe: Probe,
+        state: PortState,
+        reason: Reason,
+        now: float,
+        reason_ttl: int | None = None,
+    ) -> None:
+        """Wspólna droga każdej rozpoznanej odpowiedzi."""
+        if probe.ping:
+            host.register_ping_reply(probe, now)
+            return
+        host.register_reply(probe, state, reason, now, reason_ttl=reason_ttl)
+        score = 0 if state is PortState.FILTERED else self._ping_score(probe.port, state)
+        if score > host.ping_score:
+            host.ping_port, host.ping_score = probe.port, score
+
+    def _process_timeouts(self) -> None:
+        now = clock()
+        for host in self.incomplete:
+            if host.host_timed_out(now) and not host.completed():
+                host.timed_out = True
+                self._abandon(host)
+                continue
+            for probe in host.process_timeouts(now):
+                self._release(probe)
+
+    # -- koniec pracy nad hostem --------------------------------------------
+
+    def _abandon(self, host: HostScanStats) -> None:
+        for probe in host.outstanding_probes():
+            self._release(probe)
+        host.abandon()
+
+    def _skip_host(self, host: HostScanStats, reason: str) -> None:
+        """Hosta nie da się skanować dalej — zapisujemy powód i kończymy z nim."""
+        host.skip_reason = reason
+        self._abandon(host)
+
+    def _reap(self, reports: dict[int, HostReport]) -> None:
+        """Zdejmuje z pętli hosty, z którymi skończyliśmy."""
+        still_running = []
+        for host in self.incomplete:
+            if not host.completed():
+                still_running.append(host)
+                continue
+            for probe in host.outstanding_probes():
+                self._release(probe)
+            self._host_done(host)
+            # Host przerwany (--host-timeout) ani pominięty NIE dostaje stanu
+            # domyślnego dla reszty portów: byłyby to wyniki zmyślone, a -oG
+            # i -oJ, które się parsuje, nie odróżniłyby ich od zmierzonych.
+            if host.skip_reason is None and not host.timed_out:
+                host.finalize()
+            reports[id(host)] = self._build_report(host)
+        self.incomplete = still_running
+        self.group.hosts_left = len(still_running)
+
+    def _build_report(self, host: HostScanStats) -> HostReport:
+        started = host.started_at if host.started_at is not None else clock()
+        return HostReport(
+            target=host.target,
+            portlist=host.portlist,
+            scanned_ports=host.scanned_ports,
+            elapsed_s=clock() - started,
+            probes_sent=host.probes_sent,
+            replies_received=host.replies_received,
+            timed_out=host.timed_out,
+            host_up=host.skip_reason is None,
+            skip_reason=host.skip_reason,
+            srtt_us=host.to.srtt if host.to.srtt >= 0 else None,
+            notes=list(host.notes),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Pomocnicze
+# ---------------------------------------------------------------------------
 
 
 def max_sockets_allowed() -> int:

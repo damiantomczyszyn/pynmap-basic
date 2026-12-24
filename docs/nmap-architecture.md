@@ -69,17 +69,19 @@ main()                                  nmap.cc
              └─ removeCompletedHosts()
 ```
 
-`pynmap-basic` zachowuje dokładnie tę kolejność faz — zobacz
-`ConnectScanner.scan()` w `scan_connect.py` i `SynScanner.scan()`
-w `scan_syn.py`:
+`pynmap-basic` też ma jedną pętlę dla wszystkich typów skanów:
+`UltraScan._run()` w `engine.py`. Podklasy (`ConnectScanner`, `SynScanner`)
+mówią tylko, jak wysłać sondę i jak zrozumieć odpowiedź:
 
 ```python
-while incomplete:
-    now = time.monotonic()
-    self._handle_timeouts(incomplete, now)   # doAnyOutstandingRetransmits
-    self._send_new_probes(incomplete, now)   # doAnyNewProbes
-    self._wait_for_responses(incomplete)     # waitForResponses
-    # ... removeCompletedHosts
+while self.incomplete:
+    self._send_timing_pings()                      # doAnyPings
+    self._round_robin(self._retransmit)            # doAnyOutstandingRetransmits
+    self._round_robin(self._send_from_retry_stack) # doAnyRetryStackRetransmits
+    self._round_robin(self._send_fresh_port)       # doAnyNewProbes
+    self._wait_for_replies()                       # waitForResponses
+    self._process_timeouts()                       # processData
+    self._reap(reports)                            # removeCompletedHosts
 ```
 
 ---
@@ -100,7 +102,7 @@ Stan skanowania jednego hosta — najważniejsza struktura w silniku:
 - `timing` — `ultra_timing_vals` tego hosta (cwnd, ssthresh)
 - `to` — `timeout_info` tego hosta (srtt, rttvar, timeout)
 - `sendOK()` — czy wolno wysłać kolejną sondę
-- `allowedTryno()` — ile retransmisji jeszcze wolno
+- `allowedTryno()` — ile retransmisji jeszcze wolno (domyślnie jedna)
 - `freshPortsLeft()` / `completed()`
 
 ### `UltraProbe` (`scan_engine.h:153`)
@@ -152,11 +154,11 @@ ack()  (przyszła odpowiedź):
     jeśli cwnd < ssthresh:  cwnd += slow_incr * cc_scale      ← slow start
     w przeciwnym razie:     cwnd += ca_incr / cwnd * cc_scale ← congestion avoidance
 
-drop()  (timeout, per-host):
+drop()  (wykryta strata, per-host):
     cwnd     = low_cwnd                      ← kolaps do 1, jak RTO w TCP
     ssthresh = max(in_flight / 1.5, 2)
 
-drop_group()  (timeout, grupowo — łagodniej):
+drop_group()  (ta sama strata, grupowo — łagodniej):
     cwnd     = max(low_cwnd, cwnd / 2)
     ssthresh = max(in_flight / 1.5, 2)
 ```
@@ -167,8 +169,31 @@ drop_group()  (timeout, grupowo — łagodniej):
 cc_scale = min(num_replies_expected / num_replies_received, 50)
 ```
 
-Im więcej sond zostało bez odpowiedzi, tym **wolniej** rośnie okno —
-hamuje odbudowę tempa w sieci, która właśnie gubi pakiety.
+Im więcej sond zostało bez odpowiedzi, tym **szybciej** rośnie okno za każdą,
+która przyszła. W TCP potwierdzany jest każdy segment, a w skanie większość
+portów może milczeć z definicji, więc nieliczne odpowiedzi muszą nadrobić za
+pozostałe.
+
+### Co jest stratą, a co nie
+
+To najważniejsza różnica między skanerem a TCP. W TCP brak potwierdzenia
+**jest** stratą. W skanie brak odpowiedzi zwykle znaczy „firewall", więc
+`ultrascan_adjust_timing()` zmniejsza okno tylko w dwóch przypadkach:
+
+1. odpowiedź przyszła dopiero na **ponowioną** sondę, czyli pierwsza zginęła,
+2. zamilkł **ping czasowy**, czyli sonda do portu, który już raz odpowiedział.
+
+Sam timeout nie robi nic. Z tego samego powodu cichy port dostaje domyślnie
+jedną retransmisję, a `--max-retries` jest tylko sufitem (`allowedTryno()`).
+
+`pynmap-basic` długo robił to źle: zwijał okno do 1 przy każdym timeoucie
+i ponawiał każdy cichy port do limitu. Pomiar na 100 portach za regułą `DROP`,
+w izolowanej sieci (veth + nftables), bez wykrywania hostów:
+
+| 100 cichych portów | nmap 7.94 | przed poprawką | po poprawce |
+|---|---|---|---|
+| `-sS -T3` | 21,1 s | > 120 s (przerwany) | 21,0 s |
+| `-sT -T4` | 11,0 s | > 120 s (przerwany) | 11,0 s |
 
 ### Stałe — `scan_performance_vars::init()` (`timing.cc:267`)
 
@@ -183,7 +208,7 @@ hamuje odbudowę tempa w sieci, która właśnie gubi pakiety.
 | `cc_scale_max` | 50 | limit skalowania |
 | `group_drop_cwnd_divisor` | 2.0 | dzielnik przy stracie (grupowo) |
 | `ssthresh_divisor` | 1.5 (`≤T3`) / 1.333 (`T4`) / 1.25 (`T5`) | dzielnik ssthresh |
-| `MAX_RETRANSMISSIONS` | 10 | czyli 11 sond na port maksymalnie |
+| `MAX_RETRANSMISSIONS` | 10 | sufit: 11 sond na port, gdy sieć gubi pakiety |
 
 ### Szablony `-T0..-T5` (`nmap.cc:1376–1412`)
 
@@ -216,11 +241,10 @@ p=optarg+1;*p=*p>'5'?*p:*(p-1)!=*p?'\0':*(p-1)='\0'==(*p-'1')?(error("%s",(char*
 To żart autorów — obsługa `-T` zapisana celowo nieczytelnie. Nie ma
 odpowiednika w `pynmap` (u mnie to zwykły `choices=range(6)` w `argparse`).
 
-**`EAGAIN` oznacza port otwarty.** W `handleConnectResult()`
-`EAGAIN` z `SO_ERROR` jest mapowane na `PORT_OPEN`. To obejście
-specyfiki pętli lokalnej w Linuksie — wygląda na błąd, a jest
-celowym workaroundem. Przepisałem to razem z komentarzem, bo bez
-niego skan `localhost` dawałby fałszywe wyniki.
+**Skan samego siebie potrafi znaleźć port, którego nie ma.** Gdy jądro
+wybierze na port źródłowy dokładnie ten port, który badamy, `connect()`
+łączy gniazdo z nim samym. nmap porównuje więc adresy obu końców przy
+każdym otwartym porcie (`getsockname()` w `handleConnectResult()`).
 
 **`ENETDOWN` / `ENETRESET` / `ECONNABORTED` = `fatal()`.** nmap
 przerywa cały skan, uznając, że sieć padła i dalsze wyniki byłyby
