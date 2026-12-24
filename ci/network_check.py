@@ -31,7 +31,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from pynmap.constants import PortState, ScanType          # noqa: E402
 from pynmap.engine import ScanOptions, raw_scan_available  # noqa: E402
 from pynmap.scan_connect import connect_scan              # noqa: E402
-from pynmap.scan_syn import RawSocketError, syn_scan      # noqa: E402
+from pynmap.scan_raw import RawSocketError, syn_scan      # noqa: E402
 from pynmap.services import ServiceDB                     # noqa: E402
 from pynmap.targets import Target                          # noqa: E402
 from pynmap.timing import TIMING_TEMPLATES                 # noqa: E402
@@ -66,7 +66,6 @@ def run_scan(
         ports=ports,
         timing=TIMING_TEMPLATES[4],
         randomize_ports=False,
-        resolve_dns=False,
         max_retries=2,
     )
     targets = [Target(ip=ip) for ip in hosts]

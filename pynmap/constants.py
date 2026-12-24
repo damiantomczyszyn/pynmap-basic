@@ -61,6 +61,12 @@ class Reason(str, Enum):
     DESTUNREACH = "dest-unreach"
     TIMEEXCEEDED = "time-exceeded"
     NORESPONSE = "no-response"
+    # powody stanu hosta (wykrywanie hostów)
+    ARPRESPONSE = "arp-response"
+    ECHOREPLY = "echo-reply"
+    TIMESTAMPREPLY = "timestamp-reply"
+    LOCALHOST = "localhost-response"    # własny adres tej maszyny
+    USERSET = "user-set"                # -Pn, -sL: nikt nie pytał hosta
     UNKNOWN = "unknown"
 
     def __str__(self) -> str:  # pragma: no cover - trywialne
@@ -103,14 +109,33 @@ class TcpFlags(IntFlag):
 
 
 class ScanType(str, Enum):
-    CONNECT = "connect"   # -sT  (CONNECT_SCAN)
-    SYN = "syn"           # -sS  (SYN_SCAN)
+    """Wartości takie jak w atrybucie `type` elementu <scaninfo> w XML nmapa."""
 
-    def to_label(self) -> str:
-        return {
-            ScanType.CONNECT: "Connect Scan",
-            ScanType.SYN: "SYN Stealth Scan",
-        }[self]
+    CONNECT = "connect"   # -sT
+    SYN = "syn"           # -sS
+    ACK = "ack"           # -sA
+    WINDOW = "window"     # -sW
+    FIN = "fin"           # -sF
+    NULL = "null"         # -sN
+    XMAS = "xmas"         # -sX
+    MAIMON = "maimon"     # -sM
+
+    @property
+    def option(self) -> str:
+        """Opcja wiersza poleceń, np. '-sS'."""
+        return _SCAN_OPTIONS[self]
+
+
+_SCAN_OPTIONS = {
+    ScanType.CONNECT: "-sT",
+    ScanType.SYN: "-sS",
+    ScanType.ACK: "-sA",
+    ScanType.WINDOW: "-sW",
+    ScanType.FIN: "-sF",
+    ScanType.NULL: "-sN",
+    ScanType.XMAS: "-sX",
+    ScanType.MAIMON: "-sM",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -133,9 +158,9 @@ DEFAULT_MAX_SOCKETS = 1_024
 # select()") w środku skanu. Zostawiamy zapas na gniazda spoza skanu.
 WINDOWS_MAX_SOCKETS = 500
 
-# Rozmiar okna w wysyłanym SYN-ie. nmap używa 1024 dla SYN scan.
-SYN_PROBE_WINDOW = 1024
-SYN_PROBE_MSS = 1460
+# Okno i MSS w wysyłanych sondach TCP (MSS tylko w SYN), jak w nmapie.
+PROBE_WINDOW = 1024
+PROBE_MSS = 1460
 
 MIN_EPHEMERAL_PORT = 33_000
 MAX_EPHEMERAL_PORT = 61_000

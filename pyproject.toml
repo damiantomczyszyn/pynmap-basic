@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pynmap-basic"
-version = "0.1.0"
-description = "Nmapowy basic scan (TCP connect + SYN) przepisany z C/C++ na Pythona — projekt edukacyjny"
+version = "0.2.0"
+description = "Skaner portów nmapa napisany od nowa w Pythonie: skany TCP, wykrywanie hostów, wyjście XML — projekt edukacyjny"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }

@@ -1,12 +1,25 @@
 """
-TCP SYN scan (-sS) — odpowiednik fragmentu scan_engine_raw.cc.
+Skany surowymi pakietami TCP — odpowiednik scan_engine_raw.cc.
 
-Wysyłamy sam SYN i patrzymy, co wróci:
+Jeden skaner obsługuje siedem typów skanów. Różnią się tylko flagami sondy
+i tym, co znaczy RST, a co cisza:
 
-    SYN/ACK                 -> open      (jądro samo odeśle RST)
-    RST                     -> closed
-    ICMP unreachable / TTL  -> filtered
-    cisza po retransmisji   -> filtered  (no-response)
+    opcja  flagi        RST           cisza            SYN/ACK
+    -sS    SYN          closed        filtered         open
+    -sA    ACK          unfiltered    filtered         -
+    -sW    ACK          wg okna TCP   filtered         -
+    -sF    FIN          closed        open|filtered    -
+    -sN    (żadne)      closed        open|filtered    -
+    -sX    FIN PSH URG  closed        open|filtered    -
+    -sM    FIN ACK      closed        open|filtered    -
+
+ICMP unreachable i przekroczony TTL znaczą zawsze `filtered`.
+
+-sF, -sN i -sX korzystają z RFC 9293: na segment bez SYN, RST i ACK port
+zamknięty odpowiada RST, a otwarty milczy. Dlatego cisza nie odróżnia tam
+otwartego portu od firewalla. -sM liczy na to samo w części systemów BSD.
+Windows odpowiada RST w obu przypadkach, więc wychodzi cały zamknięty.
+-sA nie szuka otwartych portów, tylko sprawdza, które przepuszcza firewall.
 
 nmap wysyła pakiety przez libdnet i słucha przez libpcap. Tutaj robią to
 surowe sockety, więc nie ma zależności, ale działa to tylko na Linuksie
@@ -23,8 +36,10 @@ import os
 import selectors
 import socket
 import sys
+from dataclasses import dataclass
 
-from .constants import SYN_PROBE_MSS, SYN_PROBE_WINDOW, PortState, Reason, ScanType, TcpFlags
+from .bpf import accept_only_icmp_types, accept_only_ports
+from .constants import PROBE_MSS, PROBE_WINDOW, PortState, Reason, ScanType, TcpFlags
 from .engine import (
     HostReport,
     HostScanStats,
@@ -37,8 +52,11 @@ from .engine import (
 )
 from .targets import Target
 from .tcpip import (
+    ICMPHeader,
+    IcmpQuote,
+    IPHeader,
     TCPHeader,
-    build_syn_probe,
+    build_tcp_probe,
     get_source_address,
     icmp_error_reason,
     parse_icmp_header,
@@ -49,11 +67,33 @@ from .tcpip import (
 )
 from .timing import ScanPerformanceVars
 
+
+@dataclass(frozen=True)
+class RawScan:
+    """Wiersz tabeli z nagłówka modułu. on_rst = None: decyduje okno TCP."""
+
+    flags: TcpFlags
+    on_rst: PortState | None
+    on_silence: PortState
+
+
+RAW_SCANS: dict[ScanType, RawScan] = {
+    ScanType.SYN: RawScan(TcpFlags.SYN, PortState.CLOSED, PortState.FILTERED),
+    ScanType.ACK: RawScan(TcpFlags.ACK, PortState.UNFILTERED, PortState.FILTERED),
+    ScanType.WINDOW: RawScan(TcpFlags.ACK, None, PortState.FILTERED),
+    ScanType.FIN: RawScan(TcpFlags.FIN, PortState.CLOSED, PortState.OPEN_FILTERED),
+    ScanType.NULL: RawScan(TcpFlags(0), PortState.CLOSED, PortState.OPEN_FILTERED),
+    ScanType.XMAS: RawScan(
+        TcpFlags.FIN | TcpFlags.PSH | TcpFlags.URG, PortState.CLOSED, PortState.OPEN_FILTERED
+    ),
+    ScanType.MAIMON: RawScan(
+        TcpFlags.FIN | TcpFlags.ACK, PortState.CLOSED, PortState.OPEN_FILTERED
+    ),
+}
+
 RECV_BUFSIZE = 65535
 
-# Ile pakietów czytamy z jednego gniazda, zanim wrócimy do pętli. Surowy
-# socket dostaje cały ruch TCP maszyny, więc na ruchliwym hoście czytanie
-# "aż do pustego bufora" mogłoby się nie skończyć.
+# Ile pakietów czytamy z jednego gniazda, zanim wrócimy do pętli.
 MAX_PACKETS_PER_POLL = 4096
 
 # Numer próby kodujemy w porcie źródłowym, jak nmap: port + 0..15 to kolejne
@@ -88,7 +128,7 @@ class RawSocketError(RuntimeError):
 
 def raw_socket_hint() -> str:
     """
-    Co zrobić, gdy -sS nie działa — zależnie od systemu.
+    Co zrobić, gdy skan surowymi pakietami nie działa — zależnie od systemu.
 
     Tylko na Linuksie brakuje uprawnień. Gdzie indziej surowe sockety nie
     wystarczą nikomu, więc rada "uruchom jako root" prowadziłaby w ślepy
@@ -114,9 +154,9 @@ def raw_socket_hint() -> str:
     return f"{reason} Użyj -sT (connect scan), który na tym systemie działa normalnie."
 
 
-class SynScanner(UltraScan):
+class RawScanner(UltraScan):
     """
-    Sondy to surowe pakiety SYN.
+    Sondy to surowe pakiety TCP.
 
     Trzy sockety: jeden do wysyłania (IPPROTO_RAW + IP_HDRINCL), dwa do
     odbioru (IPPROTO_TCP i IPPROTO_ICMP).
@@ -124,10 +164,16 @@ class SynScanner(UltraScan):
 
     # surowy socket odbiera wszystko, więc odpowiedź po timeoucie też widać
     late_replies = True
+    # które komunikaty ICMP nas interesują: unreachable i przekroczony TTL
+    icmp_types: tuple[int, ...] = (3, 11)
 
     def __init__(self, opts: ScanOptions, perf: ScanPerformanceVars | None = None):
         super().__init__(opts, perf)
+        self.kind = RAW_SCANS[opts.scan_type]
+        self.flags = self.kind.flags if opts.tcp_flags is None else TcpFlags(opts.tcp_flags)
+        self.default_state = self.kind.on_silence
         self.source_port = pick_source_port(opts.source_port)
+        self.ttl = opts.ttl or 64
         self._hosts: dict[str, HostScanStats] = {}
 
         self._send_sock: socket.socket | None = None
@@ -141,46 +187,45 @@ class SynScanner(UltraScan):
         if not sys.platform.startswith("linux"):
             # Gniazda by się otworzyły, ale skan albo wywróciłby się przy
             # wysyłce (Windows), albo skłamał (macOS). Lepiej odmówić od razu.
-            raise RawSocketError(f"SYN scan (-sS) działa tylko na Linuksie. {raw_socket_hint()}")
-
+            raise RawSocketError(
+                f"Skan {self.opts.scan_type.option} działa tylko na Linuksie. "
+                f"{raw_socket_hint()}"
+            )
         try:
             self._send_sock = socket.socket(
                 socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW
             )
             self._send_sock.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
-
             self._tcp_sock = socket.socket(
                 socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP
             )
-            self._tcp_sock.setblocking(False)
-
             self._icmp_sock = socket.socket(
                 socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP
             )
-            self._icmp_sock.setblocking(False)
-        except PermissionError as exc:
-            self._close_sockets()
-            raise RawSocketError(
-                "SYN scan (-sS) wymaga uprawnień do surowych socketów "
-                f"(CAP_NET_RAW). {raw_socket_hint()}"
-            ) from exc
         except OSError as exc:
             self._close_sockets()
             if exc.errno in (errno.EPERM, errno.EACCES):
                 raise RawSocketError(
-                    f"Brak uprawnień do surowych socketów. {raw_socket_hint()}"
+                    f"Skan {self.opts.scan_type.option} wymaga uprawnień do surowych "
+                    f"socketów (CAP_NET_RAW). {raw_socket_hint()}"
                 ) from exc
             raise RawSocketError(f"Nie udało się otworzyć surowych socketów: {exc}") from exc
 
-        # powiększamy bufor odbiorczy — przy szybkim skanie łatwo go przepełnić
-        for sock in (self._tcp_sock, self._icmp_sock):
+        accept_only_ports(
+            self._tcp_sock, self.source_port, self.source_port + 2 * _TRIES_PER_PORT_RANGE - 1
+        )
+        accept_only_icmp_types(self._icmp_sock, self.icmp_types)
+        for sock, handler in (
+            (self._tcp_sock, self._handle_tcp_packet),
+            (self._icmp_sock, self._handle_icmp_packet),
+        ):
+            sock.setblocking(False)
             try:
+                # przy szybkim skanie domyślny bufor łatwo przepełnić
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 21)
             except OSError:
                 pass
-
-        self._selector.register(self._tcp_sock, selectors.EVENT_READ, self._handle_tcp_packet)
-        self._selector.register(self._icmp_sock, selectors.EVENT_READ, self._handle_icmp_packet)
+            self._selector.register(sock, selectors.EVENT_READ, handler)
 
     def _close_sockets(self) -> None:
         self._selector.close()
@@ -201,8 +246,9 @@ class SynScanner(UltraScan):
     def _make_host(self, target: Target) -> HostScanStats:
         host = super()._make_host(target)
         if target.is_ipv6:
-            # IPv6 w wersji basic obsługujemy tylko w -sT
-            self._skip_host(host, "IPv6 nie jest wspierane w -sS; użyj -sT")
+            self._skip_host(
+                host, f"{self.opts.scan_type.option} nie obsługuje IPv6; użyj -sT"
+            )
             return host
 
         host.source_ip = self.opts.source_ip or get_source_address(target.ip)
@@ -224,32 +270,41 @@ class SynScanner(UltraScan):
         offset = tryno % _TRIES_PER_PORT_RANGE
         return self.source_port + offset + (_TRIES_PER_PORT_RANGE if ping else 0)
 
-    def _launch(self, host: HostScanStats, port: int, tryno: int, ping: bool = False) -> Launch:
-        """Odpowiednik sendIPScanProbe()."""
-        seq = random_seq()
-        sport = self._probe_source_port(tryno, ping)
-        packet = build_syn_probe(
+    def _build_packet(self, host: HostScanStats, probe: Probe) -> bytes:
+        """Składa pakiet i zapisuje w sondzie to, po czym poznamy odpowiedź."""
+        return self._build_tcp(host, probe, probe.port, self.flags)
+
+    def _build_tcp(
+        self, host: HostScanStats, probe: Probe, dport: int, flags: TcpFlags
+    ) -> bytes:
+        probe.flags = flags
+        probe.sport = self._probe_source_port(probe.tryno, probe.ping)
+        probe.seq = random_seq()
+        probe.ack = random_seq() if flags & TcpFlags.ACK else 0
+        return build_tcp_probe(
             src_ip=host.source_ip,
             dst_ip=host.target.ip,
-            sport=sport,
-            dport=port,
-            seq=seq,
-            window=SYN_PROBE_WINDOW,
-            mss=SYN_PROBE_MSS,
-            ttl=self.opts.ttl,
+            sport=probe.sport,
+            dport=dport,
+            seq=probe.seq,
+            ack=probe.ack,
+            flags=flags,
+            window=PROBE_WINDOW,
+            mss=PROBE_MSS if flags & TcpFlags.SYN else None,
+            ttl=self.ttl,
             ip_id=int.from_bytes(os.urandom(2), "big"),
         )
 
-        sent_at = clock()
+    def _launch(self, host: HostScanStats, port: int, tryno: int, ping: bool = False) -> Launch:
+        """Odpowiednik sendIPScanProbe()."""
+        probe = Probe(port=port, tryno=tryno, sent_at=0.0, ping=ping)
+        packet = self._build_packet(host, probe)
+        probe.sent_at = clock()
         try:
             self._send_sock.sendto(packet, (host.target.ip, 0))
         except OSError as exc:
             return self._send_failed(host, port, exc)
-
-        host.register_sent(
-            Probe(port=port, tryno=tryno, sent_at=sent_at, seq=seq, sport=sport, ping=ping),
-            sent_at,
-        )
+        host.register_sent(probe, probe.sent_at)
         return Launch.SENT
 
     def _send_failed(self, host: HostScanStats, port: int, exc: OSError) -> Launch:
@@ -275,6 +330,10 @@ class SynScanner(UltraScan):
                     break   # zwykle BlockingIOError: bufor opróżniony
                 key.data(data, clock())
 
+    def _probes_to(self, host: HostScanStats, port: int) -> list[Probe]:
+        """Sondy TCP do danego portu, na które może przyjść odpowiedź."""
+        return host.find_probes(port)
+
     def _handle_tcp_packet(self, data: bytes, now: float) -> None:
         ip = parse_ip_header(data)
         if ip is None or ip.proto != socket.IPPROTO_TCP:
@@ -286,9 +345,9 @@ class SynScanner(UltraScan):
         if tcp is None:
             return
 
-        verdict = self._interpret(tcp.flags)
-        probe = self._match_probe(host, tcp)
-        if verdict is None or probe is None:
+        probe = self._match_probe(self._probes_to(host, tcp.sport), tcp)
+        verdict = self._interpret(probe, tcp) if probe else None
+        if verdict is None:
             return
         state, reason = verdict
         self._answer(host, probe, state, reason, now, reason_ttl=ip.ttl)
@@ -297,36 +356,43 @@ class SynScanner(UltraScan):
         # więc jądro samo odpowie RST-em na SYN/ACK i na wpół otwarte
         # połączenie zniknie. Na tym samym opiera się nmap.
 
-    @staticmethod
-    def _interpret(flags: int) -> tuple[PortState, Reason] | None:
+    def _interpret(self, probe: Probe, tcp: TCPHeader) -> tuple[PortState, Reason] | None:
         """Co flagi odpowiedzi mówią o porcie."""
-        if flags & TcpFlags.RST:
-            return PortState.CLOSED, Reason.RESETPEER
-        if flags & TcpFlags.SYN:
+        if tcp.flags & TcpFlags.RST:
+            state = self.kind.on_rst
+            if state is None:
+                # -sW: niektóre systemy w RST od otwartego portu zostawiają
+                # niezerowe okno. Reszta daje wtedy same `closed`.
+                state = PortState.OPEN if tcp.window else PortState.CLOSED
+            return state, Reason.RESETPEER
+        if tcp.flags & TcpFlags.SYN and self.opts.scan_type is ScanType.SYN:
             # goły SYN to "split handshake": też odpowiada ktoś, kto słucha
-            return PortState.OPEN, Reason.SYNACK if flags & TcpFlags.ACK else Reason.SYN
+            return PortState.OPEN, Reason.SYNACK if tcp.flags & TcpFlags.ACK else Reason.SYN
         return None
 
     @staticmethod
-    def _match_probe(host: HostScanStats, tcp: TCPHeader) -> Probe | None:
+    def _match_probe(probes: list[Probe], tcp: TCPHeader) -> Probe | None:
         """
-        Znajduje sondę, na którą przyszła ta odpowiedź.
+        Wybiera sondę, na którą przyszła ta odpowiedź.
 
         Surowy socket odbiera cały ruch TCP wchodzący na maszynę, więc same
-        adresy nie wystarczą: porty muszą się zgadzać, a ACK ma potwierdzać
-        nasz ISN + 1.
+        adresy nie wystarczą: porty muszą się zgadzać, a odpowiedź powinna
+        potwierdzać nasz numer sekwencyjny.
         """
         unproven = None
-        for probe in host.find_probes(tcp.sport):
+        for probe in probes:
             if tcp.dport != probe.sport:
+                continue
+            if tcp.flags == probe.flags and tcp.seq == probe.seq:
+                # Nasz własny pakiet. Na pętli lokalnej wraca on na surowy
+                # socket jak odpowiedź, a gdy badany port jest równy
+                # źródłowemu, zgadzają się też porty: zamknięty port
+                # wychodził jako open.
                 continue
             if tcp.flags & TcpFlags.ACK and tcp.ack == (probe.seq + 1) & 0xFFFFFFFF:
                 return probe
-            if not tcp.flags & TcpFlags.ACK and tcp.seq == probe.seq:
-                # Nasz własny SYN. Na pętli lokalnej wraca on na surowy socket
-                # jak odpowiedź, a gdy badany port jest równy źródłowemu,
-                # zgadzają się też porty: zamknięty port wychodził jako open.
-                continue
+            if tcp.flags & TcpFlags.RST and probe.ack and tcp.seq == probe.ack:
+                return probe   # RST na segment z ACK przejmuje jego numer
             if tcp.flags & TcpFlags.RST or not tcp.flags & TcpFlags.ACK:
                 # Proste stosy TCP (urządzenia wbudowane) wysyłają RST z ACK
                 # równym ISN albo zerem. Port źródłowy jest losowy i osobny
@@ -340,36 +406,56 @@ class SynScanner(UltraScan):
         if ip is None or ip.proto != socket.IPPROTO_ICMP:
             return
         icmp = parse_icmp_header(data[ip.header_len:])
-        if icmp is None:
-            return
-        reason = icmp_error_reason(icmp.type, icmp.code)
-        if reason is None:
-            return
+        if icmp is not None:
+            self._handle_icmp(ip, icmp, data[ip.header_len + 8:], now)
 
-        # Błąd ICMP cytuje początek pakietu, którego dotyczy
-        quote = parse_icmp_quote(data[ip.header_len + 8:])
-        if quote is None:
-            return
-        inner_ip, inner_tcp = quote
-        host = self._hosts.get(inner_ip.dst)
-        if host is None:
-            return
-        for probe in host.find_probes(inner_tcp.dport):
-            if (probe.sport, probe.seq) == (inner_tcp.sport, inner_tcp.seq):
-                self._answer(host, probe, PortState.FILTERED, reason, now, reason_ttl=ip.ttl)
-                return
+    def _handle_icmp(self, ip: IPHeader, icmp: ICMPHeader, body: bytes, now: float) -> None:
+        reason = icmp_error_reason(icmp.type, icmp.code)
+        quote = parse_icmp_quote(body) if reason else None
+        host = self._hosts.get(quote.ip.dst) if quote else None
+        probe = self._match_quote(host, quote) if host else None
+        if probe is not None:
+            self._icmp_error(host, probe, ip, icmp, reason, now)
+
+    def _icmp_error(
+        self, host: HostScanStats, probe: Probe, ip: IPHeader, icmp: ICMPHeader,
+        reason: Reason, now: float,
+    ) -> None:
+        self._answer(host, probe, PortState.FILTERED, reason, now, reason_ttl=ip.ttl)
+
+    def _match_quote(self, host: HostScanStats, quote: IcmpQuote) -> Probe | None:
+        """Znajduje sondę, którą cytuje błąd ICMP."""
+        if quote.ip.proto != socket.IPPROTO_TCP:
+            return None
+        sport, dport = quote.ports
+        for probe in self._probes_to(host, dport):
+            if (probe.sport, probe.seq) == (sport, quote.seq):
+                return probe
+        return None
 
     def _ping_score(self, port: int, state: PortState) -> int:
         """
-        Najlepszy port do pingowania jest zamknięty: RST kończy sprawę,
+        Najlepszy port do pingowania odpowiada RST: to kończy sprawę,
         a SYN/ACK zostawia celowi na wpół otwarte połączenie.
         """
-        if state is PortState.OPEN:
+        if state is PortState.OPEN and self.flags & TcpFlags.SYN:
             return 30
         return 50 if port in _OFTEN_SPOOFED else 60
 
 
+def check_raw_access(scan_type: ScanType) -> None:
+    """Rzuca RawSocketError, jeśli taki skan nie ma szans się udać."""
+    scanner = RawScanner(ScanOptions(scan_type=scan_type))
+    scanner._open_sockets()
+    scanner._close_sockets()
+
+
+def raw_scan(targets: list[Target], opts: ScanOptions) -> list[HostReport]:
+    """Wygodny wrapper: skan typu opts.scan_type (każdy poza CONNECT)."""
+    return RawScanner(opts).scan(targets)
+
+
 def syn_scan(targets: list[Target], opts: ScanOptions) -> list[HostReport]:
-    """Wygodny wrapper dla SYN scanu."""
+    """Skrót dla najczęstszego przypadku."""
     opts.scan_type = ScanType.SYN
-    return SynScanner(opts).scan(targets)
+    return raw_scan(targets, opts)

@@ -1,17 +1,33 @@
 """
 Testy warstwy CLI — odpowiednik parsowania opcji z nmap.cc.
 
-Ta warstwa nie miała dotąd żadnych testów, i właśnie dlatego przeszły
-przez nią dwa przypadki, w których skaner CICHO skanował coś innego,
-niż poproszono: `-p ""` oraz `--top-ports 0` wpadały w gałąź domyślną
-i skanowały top 100 portów z kodem wyjścia 0.
+Najgorszy błąd w tej warstwie to cichy: skan czegoś innego, niż poproszono,
+z kodem wyjścia 0.
 """
+
+import xml.etree.ElementTree as ET
+from pathlib import Path
 
 import pytest
 
-from pynmap.cli import DEFAULT_TOP_PORTS, build_parser, parse_time, resolve_ports
+from pynmap.cli import (
+    Outputs,
+    UsageError,
+    build_options,
+    build_parser,
+    build_plan,
+    build_timing,
+    main,
+    parse_args,
+    parse_time,
+    resolve_ports,
+)
+from pynmap.constants import ScanType, TcpFlags
+from pynmap.discovery import PingKind, PingProbe
+from pynmap.engine import HostReport
 from pynmap.ports import PortSpecError
 from pynmap.services import ServiceDB
+from pynmap.targets import Target
 
 
 @pytest.fixture
@@ -20,7 +36,7 @@ def services():
 
 
 def _args(argv):
-    return build_parser().parse_args(argv)
+    return parse_args(argv)
 
 
 # ---------------------------------------------------------------------------
@@ -28,19 +44,42 @@ def _args(argv):
 # ---------------------------------------------------------------------------
 
 
-def test_no_port_option_uses_default_top_ports(services):
-    """
-    Bez -p skanujemy top 100 portow.
+@pytest.fixture
+def big_services(tmp_path):
+    """Baza z 2000 portów; częstotliwość maleje z numerem."""
+    path = tmp_path / "nmap-services"
+    path.write_text(
+        "".join(f"usluga{p}\t{p}/tcp\t{1 / p:.6f}\n" for p in range(1, 2001)), encoding="utf-8"
+    )
+    return ServiceDB(services_path=str(path))
 
-    Liczba jest tu WPISANA WPROST, a nie porownana z DEFAULT_TOP_PORTS:
-    poprzednia wersja porownywala wynik z ta sama stala, ktorej uzywa kod,
-    wiec przechodzila takze po zmianie stalej na 50 — czyli nie pilnowala
-    niczego. Osobna asercja na sama stala dokumentuje zamiar, zeby zmiana
-    domyslnej wartosci byla swiadoma, a nie przypadkowa.
-    """
-    ports = resolve_ports(_args(["127.0.0.1"]), services)
-    assert len(ports) == 100
-    assert DEFAULT_TOP_PORTS == 100
+
+@pytest.mark.parametrize(
+    "options, count",
+    [([], 1000), (["-F"], 100), (["--top-ports", "7"], 7), (["-p", "-"], 65535)],
+)
+def test_default_port_counts_are_those_of_nmap(big_services, options, count):
+    """Liczby wpisane wprost, bo porównanie ze stałą z kodu niczego nie pilnuje."""
+    assert len(resolve_ports(_args([*options, "127.0.0.1"]), big_services)) == count
+
+
+def test_small_builtin_database_is_used_whole(services):
+    assert len(resolve_ports(_args(["127.0.0.1"]), services)) == services.available_top_ports
+
+
+@pytest.mark.parametrize("spec, ports", [
+    (["-p", "-3"], [1, 2, 3]), (["-p-3"], [1, 2, 3]), (["-p22"], [22]), (["-p", "80,22"], [22, 80]),
+])
+def test_port_option_spellings(services, spec, ports):
+    """`-p -1024` to w nmapie 1-1024, choć wygląda jak kolejna opcja."""
+    assert resolve_ports(_args([*spec, "127.0.0.1"]), services) == ports
+
+
+def test_exclude_ports(services):
+    args = _args(["-p", "1-10", "--exclude-ports", "2-9,http", "127.0.0.1"])
+    assert resolve_ports(args, services) == [1, 10]
+    with pytest.raises(PortSpecError, match="nie został"):
+        resolve_ports(_args(["-p", "80", "--exclude-ports", "-100", "127.0.0.1"]), services)
 
 
 def test_explicit_port_spec_wins(services):
@@ -60,22 +99,21 @@ def test_top_ports_zero_is_an_error(services):
 
 def test_top_ports_negative_is_an_error(services):
     with pytest.raises(PortSpecError):
-        resolve_ports(_args(["--top-ports", "-5", "127.0.0.1"]), services)
+        resolve_ports(_args(["--top-ports=-5", "127.0.0.1"]), services)
 
 
 def test_top_ports_positive_works(services):
     assert len(resolve_ports(_args(["--top-ports", "5", "127.0.0.1"]), services)) == 5
 
 
-def test_port_spec_and_top_ports_conflict(services):
-    with pytest.raises(SystemExit):
-        resolve_ports(_args(["-p", "22", "--top-ports", "5", "127.0.0.1"]), services)
-
-
-def test_empty_port_spec_still_conflicts_with_top_ports(services):
+@pytest.mark.parametrize("options", [
+    ["-p", "22", "--top-ports", "5"], ["-p", "", "--top-ports", "5"], ["-F", "-p", "22"],
+    ["-F", "--top-ports", "5"],
+])
+def test_port_options_are_mutually_exclusive(services, options):
     """Konflikt wykrywany po `is not None`, więc pusty -p też się liczy."""
-    with pytest.raises(SystemExit):
-        resolve_ports(_args(["-p", "", "--top-ports", "5", "127.0.0.1"]), services)
+    with pytest.raises(UsageError, match="wykluczają"):
+        resolve_ports(_args([*options, "127.0.0.1"]), services)
 
 
 def test_top_ports_clamped_to_database_size(services):
@@ -159,8 +197,6 @@ def test_non_integer_parallelism_is_rejected(flag):
 
 def test_min_above_max_parallelism_is_rejected():
     """Sprzeczne okno: dotad max bylo po cichu wyrzucane i flaga nic nie robila."""
-    from pynmap.cli import main
-
     assert main(["-sT", "-p", "22", "-n", "--min-parallelism", "5",
                  "--max-parallelism", "2", "127.0.0.1"]) == 2
 
@@ -224,21 +260,15 @@ def test_empty_output_path_is_an_error(flag):
     `-oJ ""` (np. z nierozwinietej zmiennej) bylo traktowane jak brak flagi:
     skan sie wykonywal, raport przepadal, kod wyjscia 0.
     """
-    from pynmap.cli import main
-
     assert main(["-sT", "-p", "22", "-n", flag, "", "127.0.0.1"]) == 2
 
 
 @pytest.mark.parametrize("flag", ["-oN", "-oG", "-oJ"])
 def test_whitespace_output_path_is_an_error(flag):
-    from pynmap.cli import main
-
     assert main(["-sT", "-p", "22", "-n", flag, "   ", "127.0.0.1"]) == 2
 
 
 def test_real_output_path_still_works(tmp_path):
-    from pynmap.cli import main
-
     out = tmp_path / "wynik.json"
     assert main(["-sT", "-p", "22", "-n", "-oJ", str(out), "127.0.0.1"]) == 0
     assert out.exists() and out.stat().st_size > 0
@@ -254,8 +284,6 @@ def test_unreadable_explicit_services_file_is_an_error():
     Literowka w --services dawala --top-ports N liczone z INNEJ bazy niz
     zamowiona, bez slowa ostrzezenia.
     """
-    from pynmap.cli import main
-
     assert main(["-sT", "--services", "/nie/ma/takiego/pliku",
                  "--top-ports", "3", "-n", "127.0.0.1"]) == 2
 
@@ -263,7 +291,274 @@ def test_unreadable_explicit_services_file_is_an_error():
 def test_services_file_without_tcp_entries_is_an_error(tmp_path):
     bad = tmp_path / "pusty-services"
     bad.write_text("# tylko komentarz\nfoo\t53/udp\t0.5\n", encoding="utf-8")
-    from pynmap.cli import main
-
     assert main(["-sT", "--services", str(bad),
                  "--top-ports", "3", "-n", "127.0.0.1"]) == 2
+
+
+# ---------------------------------------------------------------------------
+# Nowe opcje: od zapisu do ustawień skanu
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def privileged(monkeypatch):
+    monkeypatch.setattr("pynmap.cli.raw_scan_available", lambda: True)
+
+
+def _opts(*argv):
+    return build_options(_args([*argv, "127.0.0.1"]), [80])
+
+
+@pytest.mark.parametrize("option, scan_type", [
+    ("-sS", ScanType.SYN), ("-sT", ScanType.CONNECT), ("-sA", ScanType.ACK),
+    ("-sW", ScanType.WINDOW), ("-sF", ScanType.FIN), ("-sN", ScanType.NULL),
+    ("-sX", ScanType.XMAS), ("-sM", ScanType.MAIMON),
+])
+def test_scan_types(option, scan_type):
+    assert _opts(option).scan_type is scan_type
+
+
+@pytest.mark.parametrize("available, scan_type", [(True, ScanType.SYN), (False, ScanType.CONNECT)])
+def test_default_scan_type_depends_on_privileges(monkeypatch, available, scan_type):
+    monkeypatch.setattr("pynmap.cli.raw_scan_available", lambda: available)
+    assert _opts().scan_type is scan_type
+
+
+@pytest.mark.parametrize("text, flags", [
+    ("SYNFIN", TcpFlags.SYN | TcpFlags.FIN), ("urgPSH", TcpFlags.URG | TcpFlags.PSH),
+    ("9", TcpFlags.PSH | TcpFlags.FIN), ("0x12", TcpFlags.SYN | TcpFlags.ACK), ("0", TcpFlags(0)),
+])
+def test_scanflags(text, flags):
+    assert _opts("-sS", "--scanflags", text).tcp_flags == flags
+
+
+@pytest.mark.parametrize("text", ["FOO", "SYNFOO", "256", ""])
+def test_wrong_scanflags_are_rejected(text):
+    """nmap na "FOO" wysyła pakiety bez flag i nic o tym nie mówi."""
+    if text == "":
+        assert _opts("-sS", "--scanflags", text).tcp_flags == 0
+        return
+    with pytest.raises(SystemExit):
+        _args(["-sS", "--scanflags", text, "127.0.0.1"])
+
+
+def test_scanflags_need_a_raw_scan():
+    with pytest.raises(UsageError, match="scanflags"):
+        _opts("-sT", "--scanflags", "SYN")
+
+
+@pytest.mark.parametrize("name, level", [("4", 4), ("aggressive", 4), ("Paranoid", 0)])
+def test_timing_templates_have_names(name, level):
+    assert _opts("-T", name).timing.level == level
+    assert _opts(f"-T{name}").timing.level == level
+
+
+@pytest.mark.parametrize(
+    "options, expected",
+    [
+        ([], (100, 1000, 10_000)),
+        (["--initial-rtt-timeout", "50ms"], (50, 50, 10_000)),
+        (["--min-rtt-timeout", "3s"], (3000, 3000, 10_000)),
+        (["--max-rtt-timeout", "200ms"], (100, 200, 200)),
+        (["--max-rtt-timeout", "20ms"], (20, 20, 20)),
+        (["--min-rtt-timeout", "5s", "--max-rtt-timeout", "1s"], (1000, 1000, 1000)),
+    ],
+)
+def test_rtt_timeouts_stay_consistent(options, expected):
+    """Zawsze min <= initial <= max; przy sprzeczności decyduje max, jak w nmapie."""
+    timing = build_timing(_args([*options, "127.0.0.1"]))
+    assert (timing.min_rtt_timeout_ms, timing.initial_rtt_timeout_ms,
+            timing.max_rtt_timeout_ms) == expected
+
+
+def test_timing_details_do_not_leak_between_runs():
+    build_timing(_args(["-T4", "--max-rtt-timeout", "20ms", "127.0.0.1"]))
+    assert build_timing(_args(["-T4", "127.0.0.1"])).max_rtt_timeout_ms == 1250
+
+
+@pytest.mark.parametrize("option", ["--min-rate", "--max-rate"])
+@pytest.mark.parametrize("value", ["0", "-5", "abc", "inf", "nan"])
+def test_rates_must_be_positive(option, value):
+    with pytest.raises(SystemExit):
+        _args([f"{option}={value}", "127.0.0.1"])
+
+
+def test_contradictory_rates():
+    with pytest.raises(UsageError, match="min-rate"):
+        _opts("--min-rate", "100", "--max-rate", "10")
+    assert _opts("--min-rate", "10", "--max-rate", "100").max_rate == 100
+
+
+def test_ping_options():
+    plan = build_plan(_args(["-PE", "-PS22,443", "-PA", "-PP", "10.0.0.1"]))
+    assert plan.ping_probes == (
+        PingProbe(PingKind.ECHO), PingProbe(PingKind.SYN, 22), PingProbe(PingKind.SYN, 443),
+        PingProbe(PingKind.ACK, 80), PingProbe(PingKind.TIMESTAMP),
+    )
+
+
+def test_bare_ping_option_does_not_swallow_the_target():
+    """`-PS 10.0.0.1`: adres to cel, a nie lista portów."""
+    args = _args(["-PS", "10.0.0.1"])
+    assert args.targets == ["10.0.0.1"]
+    assert build_plan(args).ping_probes == (PingProbe(PingKind.SYN, 80),)
+
+
+@pytest.mark.parametrize("options, stages", [
+    ([], (False, True, True)), (["-Pn"], (False, True, False)),
+    (["-sn"], (False, False, True)), (["-sL"], (True, False, False)),
+])
+def test_stages(options, stages):
+    plan = build_plan(_args([*options, "10.0.0.1"]))
+    assert (plan.list_only, plan.port_scan, plan.ping) == stages
+
+
+@pytest.mark.parametrize("options", [
+    ["-sn", "-p", "80"], ["-sn", "-F"], ["-sL", "--top-ports", "5"], ["-sn", "-sS"],
+])
+def test_port_options_without_a_port_scan(options):
+    with pytest.raises(UsageError, match="nie ma sensu"):
+        build_plan(_args([*options, "10.0.0.1"]))
+
+
+@pytest.mark.parametrize("option, meaning", [
+    ("-sV", "wersji"), ("-sU", "UDP"), ("-O", "systemu"), ("-A", "agresywny"),
+    ("--script=vuln", "NSE"), ("-PU53", "ping UDP"),
+])
+def test_missing_nmap_options_are_explained(option, meaning, capsys):
+    assert main([option, "127.0.0.1"]) == 2
+    assert meaning in capsys.readouterr().err
+
+
+def test_really_unknown_option(capsys):
+    with pytest.raises(SystemExit):
+        main(["--nie-ma-takiej", "127.0.0.1"])
+    assert "nieznany argument: --nie-ma-takiej" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Cele z plików
+# ---------------------------------------------------------------------------
+
+
+def test_target_and_exclude_files(tmp_path, capsys):
+    cele, bez = tmp_path / "cele", tmp_path / "bez"
+    cele.write_text("10.0.0.0/30  # sieć\n", encoding="utf-8")
+    bez.write_text("10.0.0.1\n", encoding="utf-8")
+    assert main(["-sL", "-n", "-iL", str(cele), "--excludefile", str(bez),
+                 "--exclude", "10.0.0.3", "10.0.0.9"]) == 0
+    out = capsys.readouterr().out
+    assert [line.split()[-1] for line in out.splitlines() if "report for" in line] == [
+        "10.0.0.9", "10.0.0.0", "10.0.0.2"
+    ]
+
+
+@pytest.mark.parametrize("argv, message", [
+    (["-sL", "-iL", "/nie/ma/pliku"], "nie udało się odczytać"),
+    (["-sL"], "nie podano żadnego celu"),
+    (["-sL", "10.0.0.1", "--exclude", "10.0.0.0/24"], "nie został żaden cel"),
+    (["-sL", "10.0.0.0/99"], "CIDR"),
+])
+def test_target_errors(argv, message, capsys):
+    assert main(argv) == 2
+    assert message in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Pliki wynikowe
+# ---------------------------------------------------------------------------
+
+
+def _scan(port, *argv):
+    return main(["-sT", "-n", "-Pn", "-p", str(port), *argv, "127.0.0.1"])
+
+
+def test_all_formats_at_once(listener, tmp_path, capsys):
+    base = tmp_path / "wynik"
+    assert _scan(listener, "-oA", str(base), "-oJ", str(tmp_path / "wynik.json")) == 0
+    screen = capsys.readouterr().out
+    assert f"{listener}/tcp open" in screen
+    assert base.with_suffix(".nmap").read_text(encoding="utf-8") == screen
+    assert f"{listener}/open/tcp" in base.with_suffix(".gnmap").read_text(encoding="utf-8")
+    assert f'portid="{listener}"' in base.with_suffix(".xml").read_text(encoding="utf-8")
+    assert f'"port": {listener}' in (tmp_path / "wynik.json").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("option, first", [("-oX", "<?xml"), ("-oG", "# pynmap"), ("-oJ", "{")])
+def test_dash_sends_one_format_to_the_screen(listener, capsys, option, first):
+    """`-oX - | xmllint -` nie zadziała, jeśli zmieszamy XML z tabelą."""
+    assert _scan(listener, option, "-") == 0
+    out = capsys.readouterr().out
+    assert out.startswith(first)
+    assert "Host is up" not in out
+    assert _scan(listener, "-oX", "-", "-oG", "-") == 2
+
+
+def test_results_reach_the_file_as_they_come(tmp_path, services):
+    """
+    Skan sieci trwa godzinę, a proces może zostać zabity. To, co pokazaliśmy
+    na ekranie, ma już być na dysku, a nie w buforze.
+    """
+    path = tmp_path / "wynik"
+    outputs = Outputs(_args(["-oG", str(path), "10.0.0.1"]), services)
+    outputs.emit("host", HostReport.without_ports(Target(ip="10.0.0.1", up=True)))
+    assert "Host: 10.0.0.1" in path.read_text(encoding="utf-8")
+    outputs.close()
+
+
+def test_append_output(listener, tmp_path):
+    path = tmp_path / "log"
+    for _ in range(2):
+        assert _scan(listener, "-oG", str(path), "--append-output") == 0
+    assert path.read_text(encoding="utf-8").count("Status: Up") == 2
+    assert _scan(listener, "-oG", str(path)) == 0
+    assert path.read_text(encoding="utf-8").count("Status: Up") == 1
+
+
+def test_unwritable_path_is_reported_before_scanning(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("pynmap.cli.run", lambda *_: pytest.fail("skan ruszył"))
+    assert _scan(80, "-oX", str(tmp_path / "nie-ma" / "wynik.xml")) == 2
+    assert "nie udało się zapisać" in capsys.readouterr().err
+
+
+def test_ctrl_c_keeps_what_was_found(listener, monkeypatch, capsys, tmp_path):
+    """Przerwany skan ma oddać zmierzone porty i zamknąć pliki poprawnie."""
+    from pynmap.engine import UltraScan
+
+    waits = []
+    wait = UltraScan._wait_for_replies
+
+    def interrupted(self):
+        waits.append(1)
+        if len(waits) > 3:
+            raise KeyboardInterrupt
+        wait(self)
+
+    monkeypatch.setattr(UltraScan, "_wait_for_replies", interrupted)
+    # -r: port otwarty idzie pierwszy, zanim zabraknie obrotów pętli
+    path = tmp_path / "wynik.xml"
+    assert main(["-sT", "-n", "-Pn", "-r", "-p", f"{listener}-65535", "--max-parallelism", "1",
+                 "-oX", str(path), "127.0.0.1"]) == 130
+    captured = capsys.readouterr()
+    assert f"{listener}/tcp" in captured.out
+    assert "przerwano przez użytkownika" in captured.out
+    assert "przerwano" in captured.err
+    root = ET.parse(path).getroot()
+    assert root.find("runstats/finished").get("exit") == "error"
+    assert [p.get("portid") for p in root.iter("port") if
+            p.find("state").get("state") == "open"] == [str(listener)]
+
+
+def test_verbose_announces_open_ports_at_once(listener, capsys):
+    assert _scan(listener, "-v") == 0
+    out = capsys.readouterr().out
+    assert out.index(f"Discovered open port {listener}/tcp on 127.0.0.1") < out.index("PORT")
+
+
+def test_version_is_the_same_everywhere(capsys):
+    """Wersja z pyproject.toml (pakiet) i z output.py (raporty) to jedna liczba."""
+    text = (Path(__file__).parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+    declared = next(line for line in text.splitlines() if line.startswith("version = "))
+    with pytest.raises(SystemExit):
+        main(["--version"])
+    assert capsys.readouterr().out.split()[-1] == declared.split('"')[1]

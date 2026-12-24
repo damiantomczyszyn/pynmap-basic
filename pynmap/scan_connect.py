@@ -256,7 +256,7 @@ class ConnectScanner(UltraScan):
             # Użytkownik zażądał konkretnego źródła (-S / -g). Skan z innego
             # adresu lub portu to nie to samo, więc nie robimy go po cichu.
             sock.close()
-            self._skip_host(host, f"bind(): {exc.strerror or exc}")
+            self._skip_host(host, f"nie da się użyć -S/-g: {exc.strerror or exc}")
             return Launch.HOST_LOST
 
         probe = Probe(port=port, tryno=tryno, sent_at=clock(), sock=sock, ping=ping)
@@ -320,6 +320,11 @@ class ConnectScanner(UltraScan):
         except OSError:
             pass
         disable_syn_retransmissions(sock)   # tylko Windows
+        if self.opts.ttl:
+            if host.target.is_ipv6:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_UNICAST_HOPS, self.opts.ttl)
+            else:
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, self.opts.ttl)
 
         if self.opts.source_ip or self.opts.source_port:
             # wiele gniazd naraz ma wychodzić z tego samego portu źródłowego

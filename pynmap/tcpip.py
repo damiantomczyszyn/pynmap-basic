@@ -159,6 +159,50 @@ def build_mss_option(mss: int = 1460) -> bytes:
     return struct.pack("!BBH", 2, 4, mss)
 
 
+def build_tcp_probe(
+    src_ip: str,
+    dst_ip: str,
+    sport: int,
+    dport: int,
+    seq: int,
+    flags: TcpFlags | int,
+    ack: int = 0,
+    window: int = 1024,
+    mss: int | None = None,
+    ttl: int = 64,
+    ip_id: int | None = None,
+) -> bytes:
+    """Gotowa sonda TCP z dowolnymi flagami: nagłówek IP + TCP."""
+    tcp = build_tcp_header(
+        src_ip=src_ip,
+        dst_ip=dst_ip,
+        sport=sport,
+        dport=dport,
+        seq=seq,
+        ack=ack,
+        flags=flags,
+        window=window,
+        options=build_mss_option(mss) if mss else b"",
+    )
+    return build_ip_header(src_ip, dst_ip, len(tcp), IPPROTO_TCP, ttl=ttl, ip_id=ip_id) + tcp
+
+
+def build_icmp_query(
+    src_ip: str, dst_ip: str, icmp_type: int, ident: int, ttl: int = 64
+) -> bytes:
+    """
+    Zapytanie ICMP: 8 = echo ("ping"), 13 = timestamp.
+
+    Timestamp niesie trzy pola czasu po 4 bajty; zera są poprawne, a zegar
+    celu i tak nas nie interesuje, tylko to, czy odpowie.
+    """
+    body = b"\x00" * 12 if icmp_type == 13 else b""
+    header = struct.pack("!BBHHH", icmp_type, 0, 0, ident, 0)
+    csum = checksum(header + body)
+    icmp = struct.pack("!BBHHH", icmp_type, 0, csum, ident, 0) + body
+    return build_ip_header(src_ip, dst_ip, len(icmp), IPPROTO_ICMP, ttl=ttl) + icmp
+
+
 def build_syn_probe(
     src_ip: str,
     dst_ip: str,
@@ -171,19 +215,10 @@ def build_syn_probe(
     ip_id: int | None = None,
 ) -> bytes:
     """Gotowa sonda SYN: nagłówek IP + TCP SYN z opcją MSS."""
-    options = build_mss_option(mss) if mss else b""
-    tcp = build_tcp_header(
-        src_ip=src_ip,
-        dst_ip=dst_ip,
-        sport=sport,
-        dport=dport,
-        seq=seq,
-        flags=TcpFlags.SYN,
-        window=window,
-        options=options,
+    return build_tcp_probe(
+        src_ip, dst_ip, sport, dport, seq, TcpFlags.SYN,
+        window=window, mss=mss, ttl=ttl, ip_id=ip_id,
     )
-    ip = build_ip_header(src_ip, dst_ip, len(tcp), IPPROTO_TCP, ttl=ttl, ip_id=ip_id)
-    return ip + tcp
 
 
 # ---------------------------------------------------------------------------
@@ -294,38 +329,42 @@ def parse_icmp_header(data: bytes) -> ICMPHeader | None:
     return ICMPHeader(type=icmp_type, code=code, checksum=csum, rest=data[4:ICMP_HEADER_LEN])
 
 
-def parse_icmp_quote(payload: bytes) -> tuple[IPHeader, TCPHeader] | None:
+@dataclass(frozen=True)
+class IcmpQuote:
     """
-    ICMP unreachable zawiera cytat z oryginalnego pakietu (nagłówek IP +
-    pierwsze 8 bajtów danych). Wystarczy to, by dopasować odpowiedź do
-    naszej sondy — nmap robi dokładnie to samo w readpacket/validate.
+    Początek pakietu cytowany w błędzie ICMP.
 
-    Zwraca (IPHeader, TCPHeader) cytowanego pakietu albo None. Uwaga: z
-    8 bajtów TCP znamy tylko porty i numer sekwencyjny, dlatego budujemy
-    nagłówek z dopełnieniem zerami.
+    Standard gwarantuje nagłówek IP i 8 bajtów za nim. Dla TCP to porty
+    i numer sekwencyjny, dla ICMP typ i identyfikator — akurat tyle, ile
+    trzeba, żeby rozpoznać własną sondę.
     """
-    inner_ip = parse_ip_header(payload)
-    if inner_ip is None or inner_ip.proto != IPPROTO_TCP:
-        return None
 
-    inner_start = inner_ip.header_len
-    quoted = payload[inner_start:inner_start + 8]
-    if len(quoted) < 8:
-        return None
+    ip: IPHeader
+    payload: bytes
 
-    sport, dport, seq = struct.unpack("!HHI", quoted)
-    inner_tcp = TCPHeader(
-        sport=sport,
-        dport=dport,
-        seq=seq,
-        ack=0,
-        data_offset=5,
-        flags=TcpFlags(0),
-        window=0,
-        checksum=0,
-        urgent=0,
-    )
-    return inner_ip, inner_tcp
+    @property
+    def ports(self) -> tuple[int, int]:
+        """(źródłowy, docelowy) dla TCP i UDP."""
+        return struct.unpack("!HH", self.payload[:4])
+
+    @property
+    def seq(self) -> int:
+        """Numer sekwencyjny dla TCP."""
+        return struct.unpack("!I", self.payload[4:8])[0]
+
+    @property
+    def icmp_ident(self) -> int:
+        """Identyfikator dla zapytań ICMP."""
+        return struct.unpack("!H", self.payload[4:6])[0]
+
+
+def parse_icmp_quote(payload: bytes) -> IcmpQuote | None:
+    """Czyta cytat z błędu ICMP (typ 3 albo 11); None, gdy jest niepełny."""
+    ip = parse_ip_header(payload)
+    if ip is None:
+        return None
+    quoted = payload[ip.header_len:ip.header_len + 8]
+    return IcmpQuote(ip, quoted) if len(quoted) == 8 else None
 
 
 # ---------------------------------------------------------------------------

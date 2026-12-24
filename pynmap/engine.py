@@ -9,7 +9,7 @@ jak wysłać sondę i jak zrozumieć odpowiedź:
     Probe           <- UltraProbe (jedna wysłana sonda)
     GroupScanStats  <- GroupScanStats (okno i RTT całej grupy, tempo wysyłki)
     HostScanStats   <- HostScanStats (kolejki portów i stan jednego hosta)
-    UltraScan       <- pętla ultra_scan(); podklasy w scan_connect.py i scan_syn.py
+    UltraScan       <- pętla ultra_scan(); podklasy w scan_connect.py i scan_raw.py
 
 Droga portu przez kolejki jednego hosta:
 
@@ -34,7 +34,8 @@ import socket
 import sys
 import time
 from collections import OrderedDict, deque
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from enum import Enum
 
 from .constants import (
@@ -106,15 +107,15 @@ class ScanOptions:
     randomize_ports: bool = True
     source_port: int | None = None
     source_ip: str | None = None
-    ttl: int = 64
-    show_only_open: bool = False
-    show_reason: bool = False
-    verbose: int = 0
-    debug: int = 0
-    resolve_dns: bool = True
+    ttl: int | None = None           # None = 64 w sondach surowych, w -sT jak system
     min_parallelism: int = 0
     max_parallelism: int = 0
+    min_rate: float = 0.0            # sondy na sekundę, 0 = bez wymuszenia
+    max_rate: float = 0.0
+    tcp_flags: int | None = None     # --scanflags; None = zależnie od typu skanu
     seed: int | None = None
+    # wołane od razu, gdy znajdzie się otwarty port: (adres, port)
+    on_open: Callable[[str, int], None] | None = None
 
     def effective_max_retries(self) -> int:
         return self.timing.max_retries if self.max_retries is None else self.max_retries
@@ -164,8 +165,10 @@ class Probe:
     tryno: int
     sent_at: float
     sock: object | None = None       # tylko connect scan
-    seq: int | None = None           # tylko surowe sockety
-    sport: int | None = None         # tylko surowe sockety
+    seq: int = 0                     # surowe sockety; dla ICMP identyfikator
+    ack: int = 0
+    flags: int = 0
+    sport: int = 0
     ping: bool = False               # ping czasowy, tryno to jego numer
 
     @property
@@ -200,16 +203,30 @@ class GroupScanStats:
         # ile sond poszło od ostatniego nasłuchu i kiedy on był
         self.burst = 0
         self.last_wait = now
+        # --max-rate: przed tą chwilą nie wolno wysyłać,
+        # --min-rate: od tej chwili trzeba, choćby okno było pełne
+        self.max_rate = opts.max_rate
+        self.min_rate = opts.min_rate
+        self.send_no_earlier_than = now
+        self.send_no_later_than = now if opts.min_rate else _FOREVER
 
     def listening(self, now: float) -> None:
         """Pętla właśnie nasłuchuje — seria wysyłek zaczyna się od nowa."""
         self.burst = 0
         self.last_wait = now
 
-    def register_sent(self) -> None:
+    def register_sent(self, now: float) -> None:
         self.in_flight += 1
         self.probes_sent += 1
         self.burst += 1
+        if self.max_rate:
+            # Termin może zostać w tyle, żeby nadrobić spóźnioną pobudkę, ale
+            # tylko o 0,1 s. nmap nie ma tu granicy, więc po dłuższej ciszy
+            # wysyła zaległości jedną serią, mimo --max-rate.
+            due = max(self.send_no_earlier_than, now - 0.1)
+            self.send_no_earlier_than = due + 1.0 / self.max_rate
+        if self.min_rate:
+            self.send_no_later_than = min(self.send_no_later_than, now) + 1.0 / self.min_rate
 
     def send_ok(self, now: float) -> bool:
         """
@@ -222,7 +239,9 @@ class GroupScanStats:
             return False
         if self.burst and now - self.last_wait > max(self.to.srtt * 0.75e-6, 0.05):
             return False
-        if self.hosts_left < 2:
+        if now < self.send_no_earlier_than and self.max_rate:
+            return False
+        if self.hosts_left < 2 or now >= self.send_no_later_than:
             return True
         return self.timing.room_for(self.in_flight)
 
@@ -254,6 +273,7 @@ class HostScanStats:
         now: float | None = None,
         group: GroupScanStats | None = None,
         late_replies: bool = False,
+        default_state: PortState = PortState.FILTERED,
     ):
         now = clock() if now is None else now
 
@@ -293,7 +313,12 @@ class HostScanStats:
         self.notes: list[str] = []
 
         self.timing = UltraTimingVals.init_for(perf, group=False)
-        self.to = TimeoutInfo.from_template(opts.timing, opts.effective_scan_delay_s())
+        # Wykrywanie hostów zmierzyło już RTT, więc skan portów zaczyna od
+        # dobrego timeoutu, a nie od pełnej sekundy.
+        self.to = (
+            replace(target.rtt) if target.rtt is not None
+            else TimeoutInfo.from_template(opts.timing, opts.effective_scan_delay_s())
+        )
 
         self.scan_delay_s = opts.effective_scan_delay_s()
         self._delay_changed_at = float("-inf")
@@ -308,7 +333,7 @@ class HostScanStats:
         self.probes_at_last_ping = 0
 
         self.portlist = PortList(
-            default_state=PortState.FILTERED,
+            default_state=default_state,
             default_reason=Reason.NORESPONSE,
         )
 
@@ -320,7 +345,7 @@ class HostScanStats:
         self.probes_sent = 0
         self.replies_received = 0
         self.timed_out = False
-        # ustawiane przez SYN scan (adres źródłowy wybrany dla tej trasy)
+        # ustawiane przez skany surowe (adres źródłowy wybrany dla tej trasy)
         self.source_ip: str | None = None
         # powód pominięcia hosta (np. brak IPv6 w jądrze) — gdy jest
         # ustawiony, host nie trafia do raportu jako przeskanowany
@@ -420,12 +445,16 @@ class HostScanStats:
         główna przesypia czas do najbliższego z takich punktów, więc wynik
         musi się zgadzać z send_ok() — inaczej kręciłaby się w miejscu.
         """
-        if not self.sendable() or not self._timing_in_use().room_for(self.in_flight):
+        if not self.sendable():
             return _FOREVER
-        at = max(now, self.hold_until)
-        if self.scan_delay_s > 0 and self.last_probe_sent is not None:
-            at = max(at, self.last_probe_sent + self.scan_delay_s)
-        return at
+        if self._timing_in_use().room_for(self.in_flight):
+            at = max(now, self.hold_until)
+            if self.scan_delay_s > 0 and self.last_probe_sent is not None:
+                at = max(at, self.last_probe_sent + self.scan_delay_s)
+        else:
+            at = _FOREVER
+        # --min-rate każe wysłać mimo pełnego okna i trwającej przerwy
+        return min(at, max(now, self.group.send_no_later_than))
 
     def next_timeout_at(self) -> float:
         """Kiedy wygaśnie najstarsza sonda w locie."""
@@ -443,7 +472,7 @@ class HostScanStats:
         if self.started_at is None:
             self.started_at = now
         self.probes_sent += 1
-        self.group.register_sent()
+        self.group.register_sent(now)
 
     def register_reply(
         self,
@@ -463,10 +492,12 @@ class HostScanStats:
         already_known = self.portlist.has_result(probe.port)
 
         rtt_us = self._learn_rtt(probe, now)
-        self.portlist.update_state(
+        changed = self.portlist.update_state(
             probe.port, state,
             reason=reason, reason_ttl=reason_ttl, rtt_us=rtt_us, tryno=probe.tryno,
         )
+        if changed and state is PortState.OPEN and self.opts.on_open:
+            self.opts.on_open(self.target.ip, probe.port)
 
         # "filtered" znaczy, że przyszedł błąd ICMP. Te są limitowane w jądrze
         # celu (Linux: ok. jeden na sekundę), więc odpowiedź dopiero na
@@ -717,30 +748,67 @@ class HostReport:
     host_up: bool = True
     skip_reason: str | None = None
     # wygładzony RTT; nmap pokazuje go jako "latency"
-    srtt_us: int | None = None
+    rtt: TimeoutInfo | None = None
     # ostrzeżenia, które osłabiają wiarygodność wyniku
     notes: list[str] = field(default_factory=list)
+    started_at: float | None = None      # czas zegarowy (time.time())
+    listed: bool = False                 # -sL: tylko wypisany, o nic nie pytany
 
-    def interesting(self, only_open: bool) -> list:
-        results = self.portlist.sorted_results()
-        if not only_open:
-            return results
-        return [r for r in results if r.state in (PortState.OPEN, PortState.OPEN_FILTERED)]
+    @property
+    def srtt_us(self) -> int | None:
+        return self.rtt.srtt if self.rtt is not None and self.rtt.srtt >= 0 else None
+
+    @classmethod
+    def without_ports(cls, target: Target, listed: bool = False) -> HostReport:
+        """Host, na którym nie było skanu portów: -sL, -sn albo martwy."""
+        return cls(
+            target=target, portlist=PortList(), scanned_ports=[], elapsed_s=0.0,
+            probes_sent=0, replies_received=0, host_up=bool(target.up),
+            skip_reason=target.problem, rtt=target.rtt, listed=listed,
+        )
 
 
 @dataclass
 class ScanReport:
+    """Dane całego przebiegu. `hosts` bywa puste, gdy wyniki idą strumieniem."""
+
     scan_type: ScanType
     hosts: list[HostReport] = field(default_factory=list)
     started_at: float = 0.0
     elapsed_s: float = 0.0
     command_line: str = ""
     services_source: str = "builtin"
+    ports: list[int] = field(default_factory=list)
+    pinged: bool = False                 # czy było wykrywanie hostów
+    interrupted: bool = False
+    hosts_total: int = 0
+    hosts_up: int = 0
+
+    def __post_init__(self) -> None:
+        for host in self.hosts:
+            self.count(host)
+
+    def count(self, host: HostReport) -> None:
+        self.hosts_total += 1
+        self.hosts_up += host.host_up
 
 
 # ---------------------------------------------------------------------------
 # Pętla skanowania — odpowiednik ultra_scan()
 # ---------------------------------------------------------------------------
+
+
+class ScanInterrupted(KeyboardInterrupt):
+    """
+    Ctrl+C w trakcie skanu. Niesie raporty z tym, co zdążyliśmy zmierzyć.
+
+    Dziedziczy po KeyboardInterrupt, więc kto o niej nie wie, zachowa się jak
+    przy zwykłym przerwaniu.
+    """
+
+    def __init__(self, reports: list[HostReport]):
+        super().__init__("przerwano skan")
+        self.reports = reports
 
 
 class Launch(Enum):
@@ -764,6 +832,8 @@ class UltraScan:
     """
 
     late_replies = False
+    # stan portu, który nie odpowiedział
+    default_state = PortState.FILTERED
 
     def __init__(self, opts: ScanOptions, perf: ScanPerformanceVars | None = None):
         self.opts = opts
@@ -801,7 +871,8 @@ class UltraScan:
 
     def _make_host(self, target: Target) -> HostScanStats:
         return HostScanStats(
-            target, self.opts, self.perf, group=self.group, late_replies=self.late_replies
+            target, self.opts, self.perf, group=self.group,
+            late_replies=self.late_replies, default_state=self.default_state,
         )
 
     def _run(self, hosts: list[HostScanStats]) -> list[HostReport]:
@@ -809,14 +880,20 @@ class UltraScan:
         reports: dict[int, HostReport] = {}
         self.incomplete = list(hosts)
         self._reap(reports)
-        while self.incomplete:
-            self._send_timing_pings()
-            self._round_robin(self._retransmit)
-            self._round_robin(self._send_from_retry_stack)
-            self._round_robin(self._send_fresh_port)
-            self._wait_for_replies()
-            self._process_timeouts()
+        try:
+            while self.incomplete:
+                self._send_timing_pings()
+                self._round_robin(self._retransmit)
+                self._round_robin(self._send_from_retry_stack)
+                self._round_robin(self._send_fresh_port)
+                self._wait_for_replies()
+                self._process_timeouts()
+                self._reap(reports)
+        except KeyboardInterrupt:
+            for host in self.incomplete:
+                self._skip_host(host, "przerwano przez użytkownika")
             self._reap(reports)
+            raise ScanInterrupted([reports[id(host)] for host in hosts]) from None
         return [reports[id(host)] for host in hosts]
 
     # -- wysyłanie ----------------------------------------------------------
@@ -913,8 +990,11 @@ class UltraScan:
         """Najbliższa chwila, w której pętla będzie miała co robić."""
         can_send = self._can_send(now)
         wake = now + MAX_WAIT_S
-        if self._deferred_until > now:
-            wake = min(wake, self._deferred_until)
+        for blocked_until in (self._deferred_until, self.group.send_no_earlier_than):
+            if blocked_until > now:
+                wake = min(wake, blocked_until)
+        if any(host.sendable() for host in self.incomplete):
+            wake = min(wake, self.group.send_no_later_than)
         for host in self.incomplete:
             if host.completed():
                 return now
@@ -991,18 +1071,20 @@ class UltraScan:
         self.group.hosts_left = len(still_running)
 
     def _build_report(self, host: HostScanStats) -> HostReport:
-        started = host.started_at if host.started_at is not None else clock()
+        now = clock()
+        elapsed = now - host.started_at if host.started_at is not None else 0.0
         return HostReport(
             target=host.target,
             portlist=host.portlist,
             scanned_ports=host.scanned_ports,
-            elapsed_s=clock() - started,
+            elapsed_s=elapsed,
+            started_at=time.time() - elapsed,
             probes_sent=host.probes_sent,
             replies_received=host.replies_received,
             timed_out=host.timed_out,
             host_up=host.skip_reason is None,
             skip_reason=host.skip_reason,
-            srtt_us=host.to.srtt if host.to.srtt >= 0 else None,
+            rtt=host.to,
             notes=list(host.notes),
         )
 
@@ -1058,7 +1140,7 @@ def raw_scan_available() -> bool:
 
     Sprawdzamy to wprost, a nie przez uid 0: root w kontenerze często nie ma
     CAP_NET_RAW, a zwykły użytkownik może je mieć z setcap. Poza Linuksem
-    odpowiedź brzmi zawsze "nie", patrz raw_socket_hint() w scan_syn.py.
+    odpowiedź brzmi zawsze "nie", patrz raw_socket_hint() w scan_raw.py.
     """
     if not sys.platform.startswith("linux"):
         return False

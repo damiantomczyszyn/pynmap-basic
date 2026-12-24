@@ -37,7 +37,7 @@ from pynmap.engine import (                                             # noqa: 
     raw_scan_available,
 )
 from pynmap.scan_connect import connect_scan                           # noqa: E402
-from pynmap.scan_syn import RawSocketError, syn_scan                   # noqa: E402
+from pynmap.scan_raw import RawSocketError, syn_scan                   # noqa: E402
 from pynmap.targets import Target                                      # noqa: E402
 from pynmap.timing import TIMING_TEMPLATES                             # noqa: E402
 from pynmap.winsock import disable_syn_retransmissions                 # noqa: E402

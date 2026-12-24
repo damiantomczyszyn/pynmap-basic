@@ -214,8 +214,11 @@ class ServiceDB:
         self._name_to_port = dict(n2p)
         self._ranked = list(order)
 
+    def lookup(self, port: int) -> str | None:
+        return self._port_to_name.get(port)
+
     def service_name(self, port: int) -> str:
-        return self._port_to_name.get(port, "unknown")
+        return self.lookup(port) or "unknown"
 
     def port_for_name(self, name: str) -> int | None:
         return self._name_to_port.get(name.strip().lower())

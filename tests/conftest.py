@@ -20,6 +20,7 @@ for path in (ROOT, ROOT / "web"):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
+from pynmap.winsock import disable_syn_retransmissions  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Prawdziwe porty na localhost
@@ -79,6 +80,9 @@ def silent_port():
             except OSError:
                 pass
         clients[-1].settimeout(0.2)
+        # Windows ponad limit odmawia, ale z domyślnym ponawianiem SYN widać
+        # to dopiero po 2 s, więc wyglądałby na cichy.
+        disable_syn_retransmissions(clients[-1])
         try:
             clients[-1].connect(address)
         except TimeoutError:

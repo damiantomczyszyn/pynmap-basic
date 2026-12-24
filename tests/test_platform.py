@@ -18,7 +18,7 @@ import pytest
 from pynmap.constants import WINDOWS_MAX_SOCKETS, PortState, Reason
 from pynmap.engine import ScanOptions, raw_scan_available
 from pynmap.scan_connect import connect_scan
-from pynmap.scan_syn import RawSocketError, raw_socket_hint, syn_scan
+from pynmap.scan_raw import RawSocketError, raw_socket_hint, syn_scan
 from pynmap.targets import Target
 from pynmap.winsock import disable_syn_retransmissions
 
@@ -97,10 +97,18 @@ def test_every_probe_turns_off_kernel_syn_retries(monkeypatch, closed_port):
     tu pilnujemy, że wywołanie w ogóle następuje, i to przed connect().
     """
     calls = []
+    connect_ex = socket.socket.connect_ex
+
+    class Spy(socket.socket):
+        def connect_ex(self, address):
+            calls.append("connect")
+            return connect_ex(self, address)
+
+    monkeypatch.setattr(socket, "socket", Spy)
     monkeypatch.setattr("pynmap.scan_connect.disable_syn_retransmissions",
-                        lambda sock: calls.append(sock.getsockname()[1]))
-    connect_scan([Target(ip="127.0.0.1")], ScanOptions(ports=[closed_port]))
-    assert calls == [0], "gniazdo ma nie mieć jeszcze portu, czyli być przed connect()"
+                        lambda _sock: calls.append("bez ponowień"))
+    connect_scan([Target(ip="127.0.0.1")], ScanOptions(ports=[closed_port], max_retries=0))
+    assert calls == ["bez ponowień", "connect"]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="dotyczy tylko Windowsa")

@@ -1,0 +1,375 @@
+"""
+Wykrywanie hostów — odpowiednik massping() i arpping() z targets.cc.
+
+Zanim zaczniemy skanować porty, sprawdzamy, które adresy żyją. W sieci /24
+zwykle odpowiada kilkanaście z 256, a każdy martwy adres kosztowałby pełne
+timeouty na każdym porcie. Przy okazji mierzymy RTT, więc skan portów od
+początku wie, jak długo czekać.
+
+To ten sam silnik co skan portów (UltraScan), tylko zamiast portów kolejkuje
+sondy, a pierwsza odpowiedź kończy pracę nad hostem. Trzy sposoby pytania:
+
+    ArpPing      sieć lokalna, Linux z CAP_NET_RAW. Na ARP host musi
+                 odpowiedzieć, żeby w ogóle działać w sieci, więc firewall
+                 go nie ukryje.
+    RawPing      dalej niż sieć lokalna: ICMP echo (-PE), ICMP timestamp
+                 (-PP), TCP SYN (-PS), TCP ACK (-PA)
+    ConnectPing  bez uprawnień: zwykłe connect(). Odmowa też dowodzi, że
+                 host żyje.
+"""
+
+from __future__ import annotations
+
+import errno
+import select
+import socket
+import struct
+import sys
+from collections import defaultdict
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
+from enum import Enum
+
+from .constants import PortState, Reason, ScanType, TcpFlags
+from .engine import (
+    HostScanStats,
+    Launch,
+    Probe,
+    ScanOptions,
+    UltraScan,
+    clock,
+    raw_scan_available,
+)
+from .scan_connect import ConnectScanner
+from .scan_raw import RawScanner
+from .targets import Target
+from .tcpip import build_icmp_query, get_source_address, random_seq
+
+
+class PingKind(str, Enum):
+    ECHO = "echo"              # -PE
+    TIMESTAMP = "timestamp"    # -PP
+    SYN = "syn"                # -PS
+    ACK = "ack"                # -PA
+
+
+@dataclass(frozen=True)
+class PingProbe:
+    kind: PingKind
+    port: int = 0
+
+
+# Domyślny zestaw nmapa: -PE -PS443 -PA80 -PP. Cztery różne pytania, bo
+# każde z osobna jakiś firewall blokuje.
+DEFAULT_PROBES = (
+    PingProbe(PingKind.ECHO),
+    PingProbe(PingKind.SYN, 443),
+    PingProbe(PingKind.ACK, 80),
+    PingProbe(PingKind.TIMESTAMP),
+)
+DEFAULT_CONNECT_PORTS = (80, 443)
+
+# Na ARP odpowiada się od razu, więc nie ma sensu czekać sekundy z -T3.
+_ARP_INITIAL_TIMEOUT_MS = 200
+
+
+# ---------------------------------------------------------------------------
+# Wspólne dla wszystkich sposobów
+# ---------------------------------------------------------------------------
+
+
+class _StopAtFirstAnswer:
+    """
+    Dokładany do skanera: zmienia skan portów w pytanie "czy żyjesz".
+
+    Stan `filtered` znaczy tu "przyszedł błąd ICMP z drogi" i niczego nie
+    rozstrzyga. Każdy inny stan to odpowiedź samego hosta.
+    """
+
+    def _answer(self, host, probe, state, reason, now, reason_ttl=None):
+        super()._answer(host, probe, state, reason, now, reason_ttl=reason_ttl)
+        if state is not PortState.FILTERED:
+            self._abandon(host)
+
+    def _host_done(self, host: HostScanStats) -> None:
+        super()._host_done(host)
+        target = host.target
+        results = sorted(
+            host.portlist.results.values(),
+            key=lambda r: (r.state is PortState.FILTERED, r.reason is Reason.NORESPONSE),
+        )
+        target.up = bool(results) and results[0].state is not PortState.FILTERED
+        if results:
+            target.up_reason = results[0].reason
+            target.up_reason_ttl = results[0].reason_ttl
+        if target.up and host.to.srtt >= 0:
+            target.rtt = host.to
+        target.problem = host.skip_reason
+
+
+def _ping_options(opts: ScanOptions, questions: Iterable, **changes) -> ScanOptions:
+    """Opcje skanu portów przerobione na skan sond wykrywających."""
+    return replace(
+        opts,
+        ports=list(questions),
+        randomize_ports=False,
+        scan_type=ScanType.SYN,
+        tcp_flags=None,
+        host_timeout_s=float("inf"),    # --host-timeout dotyczy skanu portów
+        on_open=None,
+        **changes,
+    )
+
+
+class ConnectPing(_StopAtFirstAnswer, ConnectScanner):
+    """connect() na kilka portów. Działa wszędzie i bez uprawnień."""
+
+
+class RawPing(_StopAtFirstAnswer, RawScanner):
+    """ICMP i TCP przez surowe sockety. Elementem kolejki jest PingProbe."""
+
+    icmp_types = (0, 3, 11, 14)
+
+    def _build_packet(self, host: HostScanStats, probe: Probe) -> bytes:
+        question: PingProbe = probe.port
+        if question.kind is PingKind.SYN:
+            return self._build_tcp(host, probe, question.port, TcpFlags.SYN)
+        if question.kind is PingKind.ACK:
+            return self._build_tcp(host, probe, question.port, TcpFlags.ACK)
+        probe.seq = random_seq() & 0xFFFF    # tu: identyfikator ICMP
+        icmp_type = 8 if question.kind is PingKind.ECHO else 13
+        return build_icmp_query(
+            host.source_ip, host.target.ip, icmp_type, probe.seq, ttl=self.ttl
+        )
+
+    def _probes_to(self, host: HostScanStats, port: int) -> list[Probe]:
+        return [p for p in host.outstanding_probes() if p.port.port == port]
+
+    def _handle_icmp(self, ip, icmp, body, now):
+        kind, reason = {
+            0: (PingKind.ECHO, Reason.ECHOREPLY),
+            14: (PingKind.TIMESTAMP, Reason.TIMESTAMPREPLY),
+        }.get(icmp.type, (None, None))
+        if kind is None:
+            super()._handle_icmp(ip, icmp, body, now)
+            return
+        host = self._hosts.get(ip.src)
+        if host is None:
+            return
+        ident = struct.unpack("!H", icmp.rest[:2])[0]
+        for probe in host.outstanding_probes():
+            if probe.port.kind is kind and probe.seq == ident:
+                self._answer(host, probe, PortState.OPEN, reason, now, reason_ttl=ip.ttl)
+                return
+
+    def _match_quote(self, host, quote):
+        if quote.ip.proto != socket.IPPROTO_ICMP:
+            return super()._match_quote(host, quote)
+        for probe in host.outstanding_probes():
+            if not probe.port.port and probe.seq == quote.icmp_ident:
+                return probe
+        return None
+
+    def _icmp_error(self, host, probe, ip, icmp, reason, now):
+        # Błąd wysłany przez SAM cel (np. firewall z REJECT) dowodzi, że cel
+        # żyje. Ten sam błąd od routera mówi tylko, że po drodze jest problem.
+        from_target = icmp.type == 3 and ip.src == host.target.ip
+        state = PortState.OPEN if from_target else PortState.FILTERED
+        self._answer(host, probe, state, reason, now, reason_ttl=ip.ttl)
+
+
+# ---------------------------------------------------------------------------
+# ARP
+# ---------------------------------------------------------------------------
+
+_ETH_P_ARP = 0x0806
+_ARPHRD_ETHER = 1
+_ARP_REQUEST, _ARP_REPLY = 1, 2
+_ARP_HEADER = struct.Struct("!HHBBH6s4s6s4s")
+
+
+def build_arp_request(source_mac: bytes, source_ip: str, target_ip: str) -> bytes:
+    """Ramka ethernetowa z pytaniem "kto ma target_ip?" do wszystkich."""
+    return (
+        b"\xff" * 6 + source_mac + struct.pack("!H", _ETH_P_ARP)
+        + _ARP_HEADER.pack(
+            1, 0x0800, 6, 4, _ARP_REQUEST,
+            source_mac, socket.inet_aton(source_ip),
+            b"\x00" * 6, socket.inet_aton(target_ip),
+        )
+    )
+
+
+def parse_arp_reply(frame: bytes) -> tuple[str, str] | None:
+    """(adres IP, adres MAC) nadawcy odpowiedzi albo None."""
+    if len(frame) < 14 + _ARP_HEADER.size or frame[12:14] != b"\x08\x06":
+        return None
+    hardware, protocol, hw_len, proto_len, operation, mac, ip, _tmac, _tip = (
+        _ARP_HEADER.unpack_from(frame, 14)
+    )
+    if (hardware, protocol, hw_len, proto_len, operation) != (1, 0x0800, 6, 4, _ARP_REPLY):
+        return None
+    return socket.inet_ntoa(ip), mac.hex(":").upper()
+
+
+class ArpPing(_StopAtFirstAnswer, UltraScan):
+    """Pytania ARP w jednej sieci lokalnej, przez gniazdo AF_PACKET."""
+
+    late_replies = True
+
+    def __init__(self, opts: ScanOptions, interface: str):
+        super().__init__(opts)
+        self.interface = interface
+        self._hosts: dict[str, HostScanStats] = {}
+        self._sock: socket.socket | None = None
+        self._mac = b""
+
+    def scan(self, targets: list[Target]) -> None:
+        with _arp_socket(self.interface) as sock:
+            self._sock = sock
+            self._mac = sock.getsockname()[4]
+            hosts = [self._make_host(target) for target in targets]
+            for host in hosts:
+                host.source_ip = self.opts.source_ip or get_source_address(host.target.ip)
+                self._hosts[host.target.ip] = host
+            self._run(hosts)
+
+    def _launch(self, host, port, tryno, ping=False):
+        probe = Probe(port=port, tryno=tryno, sent_at=clock(), ping=ping)
+        try:
+            self._sock.send(build_arp_request(self._mac, host.source_ip, host.target.ip))
+        except OSError as exc:
+            if exc.errno in (errno.ENOBUFS, errno.EAGAIN):
+                return Launch.DEFERRED
+            self._skip_host(host, f"ARP na {self.interface}: {exc.strerror or exc}")
+            return Launch.HOST_LOST
+        host.register_sent(probe, probe.sent_at)
+        return Launch.SENT
+
+    def _poll(self, timeout: float) -> None:
+        while select.select([self._sock], [], [], timeout)[0]:
+            timeout = 0.0
+            reply = parse_arp_reply(self._sock.recv(2048))
+            host = self._hosts.get(reply[0]) if reply else None
+            if host is None:
+                continue
+            # Odpowiedź ARP nie mówi, na którą próbę przyszła. Zakładamy
+            # najnowszą: zawyżone RTT wydłużyłoby timeouty całego skanu.
+            probes = host.find_probes(host.scanned_ports[0])
+            if probes:
+                host.target.mac = reply[1]
+                self._answer(host, probes[-1], PortState.OPEN, Reason.ARPRESPONSE, clock())
+
+
+def _arp_socket(interface: str) -> socket.socket:
+    sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(_ETH_P_ARP))
+    try:
+        sock.bind((interface, _ETH_P_ARP))
+    except OSError:
+        sock.close()
+        raise
+    return sock
+
+
+def _speaks_arp(interface: str) -> bool:
+    """Tunele i pętla lokalna nie mają adresów MAC, więc nie ma kogo pytać."""
+    try:
+        with _arp_socket(interface) as sock:
+            *_, hardware_type, mac = sock.getsockname()
+    except OSError:
+        return False
+    return hardware_type == _ARPHRD_ETHER and any(mac)
+
+
+def local_interface(ip: str, routes: str | None = None) -> str | None:
+    """
+    Interfejs, przez który adres jest osiągalny bez routera; None, gdy nie jest.
+
+    Czyta /proc/net/route i wybiera trasę o najdłuższej masce, a przy równej
+    o najniższej metryce, jak jądro.
+    """
+    if routes is None:
+        try:
+            with open("/proc/net/route", encoding="ascii") as handle:
+                routes = handle.read()
+        except OSError:
+            return None
+
+    address = int.from_bytes(socket.inet_aton(ip), "big")
+    best: tuple[int, int, str, bool] | None = None
+    for line in routes.splitlines()[1:]:
+        fields = line.split()
+        # jądro drukuje adresy jako liczby w kolejności bajtów maszyny
+        network, gateway, mask = (
+            int.from_bytes(int(fields[i], 16).to_bytes(4, sys.byteorder), "big")
+            for i in (1, 2, 7)
+        )
+        if address & mask != network:
+            continue
+        candidate = (mask, -int(fields[6]), fields[0], gateway == 0)
+        if best is None or candidate[:2] > best[:2]:
+            best = candidate
+    return best[2] if best and best[3] else None
+
+
+# ---------------------------------------------------------------------------
+# Wejście
+# ---------------------------------------------------------------------------
+
+
+def connect_ports(probes: Iterable[PingProbe]) -> tuple[int, ...]:
+    """
+    Jak zapytać bez surowych socketów o to, o co prosił użytkownik.
+
+    -PS i -PA stają się zwykłym connect() na te same porty. ICMP nie da się
+    niczym zastąpić, więc samo -PE oznacza zestaw domyślny.
+    """
+    ports = tuple(dict.fromkeys(probe.port for probe in probes if probe.port))
+    return ports or DEFAULT_CONNECT_PORTS
+
+
+def discover(
+    targets: list[Target],
+    opts: ScanOptions,
+    probes: Iterable[PingProbe] = (),
+    use_arp: bool = True,
+) -> None:
+    """
+    Sprawdza, które cele żyją, i zapisuje to w polach Target.up*, rtt i mac.
+
+    Pusta lista `probes` oznacza zestaw domyślny.
+    """
+    raw = raw_scan_available()
+    by_connect: list[Target] = []
+    by_raw: list[Target] = []
+    by_arp: dict[str, list[Target]] = defaultdict(list)
+    speaks_arp: dict[str, bool] = {}
+
+    for target in targets:
+        if get_source_address(target.ip) == target.ip:
+            target.up, target.up_reason = True, Reason.LOCALHOST
+        elif target.is_ipv6 or not raw:
+            by_connect.append(target)
+        else:
+            interface = local_interface(target.ip) if use_arp else None
+            if interface and interface not in speaks_arp:
+                speaks_arp[interface] = _speaks_arp(interface)
+            if interface and speaks_arp[interface]:
+                by_arp[interface].append(target)
+            else:
+                by_raw.append(target)
+
+    if by_connect:
+        ConnectPing(_ping_options(opts, connect_ports(probes))).scan(by_connect)
+    if by_raw:
+        RawPing(_ping_options(opts, probes or DEFAULT_PROBES)).scan(by_raw)
+    for interface, group in by_arp.items():
+        timing = replace(
+            opts.timing,
+            initial_rtt_timeout_ms=max(
+                opts.timing.min_rtt_timeout_ms,
+                min(opts.timing.initial_rtt_timeout_ms, _ARP_INITIAL_TIMEOUT_MS),
+            ),
+        )
+        ArpPing(_ping_options(opts, ["arp"], timing=timing), interface).scan(group)
+

@@ -54,7 +54,7 @@ def test_wasm_guard_allows_literals(monkeypatch):
     result = bridge.parse_targets("10.0.0.0/30")
 
     assert result["ok"] is True
-    assert result["targets"] == ["10.0.0.1", "10.0.0.2"]
+    assert result["targets"] == ["10.0.0.0", "10.0.0.1", "10.0.0.2", "10.0.0.3"]
 
 
 # ---------------------------------------------------------------------------

@@ -1,94 +1,166 @@
-"""Testy formatowania wyników (odpowiednik output.cc)."""
+"""Testy formatów wyjścia (odpowiednik output.cc)."""
 
 import json
+import time
+import xml.etree.ElementTree as ET
 
 import pytest
 
 from pynmap.constants import PortState, Reason, ScanType
 from pynmap.engine import HostReport, ScanReport
-from pynmap.output import format_grepable, format_json, format_normal
+from pynmap.output import (
+    GrepableFormat,
+    JsonFormat,
+    NormalFormat,
+    XmlFormat,
+    render,
+    split_results,
+)
 from pynmap.ports import PortList
 from pynmap.services import ServiceDB
 from pynmap.targets import Target
+from pynmap.timing import TimeoutInfo
+
+SERVICES = ServiceDB(prefer_system=False)
+OPEN, CLOSED, FILTERED = PortState.OPEN, PortState.CLOSED, PortState.FILTERED
+OPEN_FILTERED, UNFILTERED = PortState.OPEN_FILTERED, PortState.UNFILTERED
 
 
-@pytest.fixture
-def services():
-    return ServiceDB(prefer_system=False)
+def _host(ports=None, ip="192.0.2.10", srtt_us=1433, **fields):
+    """ports: {numer: (stan, powód)} albo {numer: (stan, powód, ttl)}"""
+    portlist = PortList()
+    for port, (state, reason, *ttl) in (ports or {}).items():
+        portlist.set_state(port, state, reason, reason_ttl=ttl[0] if ttl else None, rtt_us=100)
+    target_fields = {k: fields.pop(k) for k in list(fields) if k in Target.__dataclass_fields__}
+    target = Target(ip=ip, up=True, **target_fields)
+    report = {
+        "target": target, "portlist": portlist, "scanned_ports": list(ports or ()),
+        "elapsed_s": 1.25, "probes_sent": 4, "replies_received": 3,
+        "rtt": TimeoutInfo(srtt=srtt_us) if srtt_us else None, "started_at": 1_700_000_000.0,
+    }
+    return HostReport(**{**report, **fields})
 
 
-@pytest.fixture
-def report():
-    pl = PortList()
-    pl.set_state(22, PortState.OPEN, Reason.SYNACK, rtt_us=1500, reason_ttl=64)
-    pl.set_state(80, PortState.OPEN, Reason.SYNACK, rtt_us=1600)
-    pl.set_state(443, PortState.CLOSED, Reason.CONREFUSED, rtt_us=1200)
-    pl.set_state(8080, PortState.FILTERED, Reason.NORESPONSE)
+def _down(ip="192.0.2.99", reason=Reason.NORESPONSE):
+    return HostReport.without_ports(Target(ip=ip, up=False, up_reason=reason))
 
-    host = HostReport(
-        target=Target(ip="192.0.2.10", hostname="example.test"),
-        portlist=pl,
-        scanned_ports=[22, 80, 443, 8080],
-        elapsed_s=1.25,
-        probes_sent=4,
-        replies_received=3,
-        srtt_us=1433,
-    )
-    return ScanReport(
-        scan_type=ScanType.SYN,
-        hosts=[host],
-        started_at=1_700_000_000.0,
-        elapsed_s=1.30,
-        command_line="-sS -p 22,80,443,8080 192.0.2.10",
-    )
+
+def _report(*hosts, **fields):
+    ports = sorted({p for host in hosts for p in host.scanned_ports})
+    return ScanReport(**{
+        "scan_type": ScanType.SYN, "hosts": list(hosts), "started_at": 1_700_000_000.0,
+        "elapsed_s": 1.3, "command_line": "pynmap -sS 192.0.2.10", "ports": ports, **fields,
+    })
+
+
+def _text(fmt, *hosts, report=None, **settings):
+    return render(fmt(SERVICES, **settings), report or _report(*hosts))
+
+
+FOUR = {
+    22: (OPEN, Reason.SYNACK, 64), 80: (OPEN, Reason.SYNACK),
+    443: (CLOSED, Reason.RESETPEER), 8080: (FILTERED, Reason.NORESPONSE),
+}
+
+
+def _many(count, state=CLOSED, reason=Reason.RESETPEER, start=1):
+    return dict.fromkeys(range(start, start + count), (state, reason))
 
 
 # ---------------------------------------------------------------------------
-# Format normalny
+# Które porty zwijamy
 # ---------------------------------------------------------------------------
 
 
-def test_normal_contains_header_and_ports(report, services):
-    text = format_normal(report, services)
-    assert "pynmap-basic scan report for example.test (192.0.2.10)" in text
-    assert "Host is up" in text
-    assert "22/tcp" in text and "ssh" in text
-    assert "80/tcp" in text and "http" in text
-    assert "443/tcp" in text
-    assert "PORT" in text and "STATE" in text and "SERVICE" in text
+@pytest.mark.parametrize(
+    "state, count, verbose, only_open, shown",
+    [
+        (CLOSED, 25, 0, False, True),
+        (CLOSED, 26, 0, False, False),
+        # próg rośnie o 25 z każdym -v, a nie znika
+        (CLOSED, 50, 1, False, True),
+        (CLOSED, 51, 1, False, False),
+        (CLOSED, 75, 2, False, True),
+        # "open" zawsze widać; "open|filtered" zwija się jak każdy inny stan
+        (OPEN, 500, 0, False, True),
+        (OPEN_FILTERED, 26, 0, False, False),
+        # --open zostawia tylko to, co może być otwarte
+        (CLOSED, 1, 0, True, False),
+        (FILTERED, 1, 0, True, False),
+        (OPEN_FILTERED, 25, 0, True, True),
+        (UNFILTERED, 25, 0, True, True),
+        (UNFILTERED, 26, 0, True, False),
+    ],
+)
+def test_ignored_states_follow_nmap(state, count, verbose, only_open, shown):
+    fmt = NormalFormat(SERVICES, only_open=only_open, verbose=verbose)
+    host = _host(_many(count, state))
+    visible, hidden = fmt._split(host)
+    assert (len(visible), sum(group[0] for group in hidden)) == (
+        (count, 0) if shown else (0, count)
+    )
 
 
-def test_normal_only_open_hides_others(report, services):
-    text = format_normal(report, services, only_open=True)
-    assert "22/tcp" in text
-    assert "80/tcp" in text
-    # zamknięte/filtrowane trafiają do podsumowania "Not shown"
-    assert "Not shown:" in text
-    lines = [ln for ln in text.splitlines() if ln.startswith(("443/tcp", "8080/tcp"))]
-    assert lines == []
+def test_debug_shows_practically_everything():
+    assert NormalFormat(SERVICES, debug=1).threshold == 25 * 21
 
 
-def test_normal_shows_reason_when_requested(report, services):
-    text = format_normal(report, services, show_reason=True)
-    assert "REASON" in text
-    assert "syn-ack" in text
-    assert "ttl 64" in text
+def test_hidden_ports_are_split_by_reason():
+    """
+    990 portów milczy, a 10 odpowiada błędem ICMP. Jeden wspólny powód
+    twierdziłby, że te 10 też milczało.
+    """
+    host = _host({**_many(990, FILTERED, Reason.NORESPONSE),
+                  **_many(10, FILTERED, Reason.ADMINPROHIBITED, start=2000),
+                  **_many(30, CLOSED, start=3000), 22: (OPEN, Reason.SYNACK)})
+    assert (
+        "Not shown: 989 filtered tcp ports (no-response), "
+        "10 filtered tcp ports (admin-prohibited), 30 closed tcp ports (reset)\n"
+    ) in _text(NormalFormat, host)
 
 
-def test_normal_hides_reason_by_default(report, services):
-    text = format_normal(report, services)
-    assert "REASON" not in text
+def test_splitting_is_linear():
+    """`r not in shown` na liście formatowało wynik `-p -` przez 157 s."""
+    results = _host(_many(65535)).portlist.sorted_results()
+    started = time.perf_counter()
+    split_results(results)
+    assert time.perf_counter() - started < 2.0
 
 
-def test_normal_verbose_adds_counters(report, services):
-    text = format_normal(report, services, verbose=1)
-    assert "sondy wysłane: 4" in text
-    assert "odpowiedzi: 3" in text
+# ---------------------------------------------------------------------------
+# Ekran i -oN
+# ---------------------------------------------------------------------------
 
 
-def test_normal_latency_is_reported(report, services):
-    text = format_normal(report, services)
-    assert "Host is up (0.0014s latency)." in text
+def test_normal_report_looks_like_nmap():
+    host = _host(FOUR, hostname="example.test")
+    assert _text(NormalFormat, host).splitlines()[1:] == [
+        "pynmap-basic scan report for example.test (192.0.2.10)",
+        "Host is up (0.0014s latency).",
+        "PORT     STATE    SERVICE",
+        "22/tcp   open     ssh",
+        "80/tcp   open     http",
+        "443/tcp  closed   https",
+        "8080/tcp filtered http-proxy",
+        "",
+        "pynmap-basic done: 1 IP address (1 host up) scanned in 1.30 seconds",
+    ]
+
+
+def test_reason_column_and_host_reason():
+    host = _host(FOUR, up_reason=Reason.ECHOREPLY, up_reason_ttl=57)
+    text = _text(NormalFormat, host, show_reason=True)
+    assert "Host is up, received echo-reply ttl 57 (0.0014s latency)." in text
+    assert "PORT     STATE    SERVICE    REASON" in text
+    assert "22/tcp   open     ssh        syn-ack ttl 64" in text
+    assert "80/tcp   open     http       syn-ack\n" in text
+
+
+def test_all_ports_in_ignored_states():
+    text = _text(NormalFormat, _host(_many(200)))
+    assert "All 200 scanned ports on 192.0.2.10 are in ignored states.\n" \
+           "Not shown: 200 closed tcp ports (reset)\n" in text
+    assert "PORT" not in text
 
 
 @pytest.mark.parametrize(
@@ -96,326 +168,235 @@ def test_normal_latency_is_reported(report, services):
     [(18, "0.000018s"), (100, "0.00010s"), (135, "0.00014s"), (52_340, "0.052s"),
      (999, "0.00100s"), (1_234_567, "1.2s"), (12_000_000, "12s")],
 )
-def test_latency_has_two_significant_digits(report, services, srtt_us, shown):
-    report.hosts[0].srtt_us = srtt_us
-    assert f"({shown} latency)" in format_normal(report, services)
+def test_latency_has_two_significant_digits(srtt_us, shown):
+    assert f"Host is up ({shown} latency)." in _text(NormalFormat, _host(FOUR, srtt_us=srtt_us))
 
 
-def test_unknown_latency_is_not_shown(report, services):
-    report.hosts[0].srtt_us = None
-    assert "Host is up.\n" in format_normal(report, services)
+def test_unknown_latency_is_not_shown():
+    assert "Host is up.\n" in _text(NormalFormat, _host(FOUR, srtt_us=None))
 
 
-def test_notes_weakening_the_result_are_printed(report, services):
-    report.hosts[0].notes = ["sieć gubi pakiety"]
-    assert "Uwaga: sieć gubi pakiety." in format_normal(report, services)
-    assert json.loads(format_json(report, services))["hosts"][0]["notes"] == ["sieć gubi pakiety"]
+def test_mac_address_and_other_addresses(monkeypatch):
+    monkeypatch.setattr("pynmap.output.mac_vendor", lambda mac: {"A4": "Espressif"}.get(mac[:2]))
+    known = _host({}, mac="A4:CF:12:00:00:01", hostname="esp", other_addresses=("2001:db8::7",))
+    text = _text(NormalFormat, known, _host({}, ip="192.0.2.11", mac="02:00:00:00:00:01"))
+    assert "MAC Address: A4:CF:12:00:00:01 (Espressif)" in text
+    assert "MAC Address: 02:00:00:00:00:01 (Unknown)" in text
+    assert "Other addresses for esp (not scanned): 2001:db8::7" in text
 
 
-def test_normal_footer_counts_hosts(report, services):
-    text = format_normal(report, services)
-    assert "1 IP address" in text
-    assert "1 host up" in text
+def test_notes_weakening_the_result_are_printed():
+    text = _text(NormalFormat, _host(FOUR, notes=["sieć gubi pakiety"]))
+    assert "Uwaga: sieć gubi pakiety." in text
+
+
+@pytest.mark.parametrize("fmt", [NormalFormat, GrepableFormat, XmlFormat])
+def test_dead_hosts_are_shown_only_with_v(fmt):
+    alive, dead = _host(FOUR), _down()
+    assert dead.target.ip not in _text(fmt, alive, dead)
+    assert dead.target.ip in _text(fmt, alive, dead, verbose=1)
+    # --open szuka otwartych portów, martwy host ich nie ma
+    assert dead.target.ip not in _text(fmt, alive, dead, verbose=1, only_open=True)
+    assert "1 host up" in _text(fmt, alive, dead)
+
+
+def test_dead_host_line_and_hint():
+    text = _text(NormalFormat, _down(reason=Reason.HOSTUNREACH), verbose=1, show_reason=True)
+    assert "scan report for 192.0.2.99 [host down, received host-unreach]" in text
+
+    # podpowiedź tylko przy jednym celu i tylko, gdy go pytaliśmy
+    assert "try -Pn" in _text(NormalFormat, report=_report(_down(), pinged=True))
+    assert "try -Pn" not in _text(NormalFormat, report=_report(_down(), pinged=False))
+    assert "try -Pn" not in _text(NormalFormat, report=_report(_down(), _down(), pinged=True))
+
+
+@pytest.mark.parametrize("fmt", [NormalFormat, GrepableFormat, XmlFormat, JsonFormat])
+def test_open_hides_hosts_without_open_ports(fmt):
+    """`--open` na całej sieci ma pokazać kilka hostów, a nie 250 pustych wpisów."""
+    boring = _host({80: (CLOSED, Reason.RESETPEER)}, ip="192.0.2.20")
+    maybe = _host({80: (OPEN_FILTERED, Reason.NORESPONSE)}, ip="192.0.2.21")
+    text = _text(fmt, boring, maybe, only_open=True)
+    assert "192.0.2.20" not in text
+    assert "192.0.2.21" in text
+    assert "192.0.2.20" in _text(fmt, boring, maybe)
+
+
+def test_listed_targets():
+    listed = HostReport.without_ports(Target(ip="192.0.2.5"), listed=True)
+    report = _report(listed)
+    assert "scan report for 192.0.2.5\npynmap-basic done: 1 IP address (0 hosts up)" in _text(
+        NormalFormat, report=report)
+    assert "Status: Unknown" in _text(GrepableFormat, report=report)
+    assert 'state="unknown"' in _text(XmlFormat, report=report)
+    assert json.loads(_text(JsonFormat, report=report))["hosts"][0]["up"] is None
 
 
 # ---------------------------------------------------------------------------
-# Format grepable
+# Wynik częściowy nie może przepaść ani udawać pełnego
 # ---------------------------------------------------------------------------
 
 
-def test_grepable_single_line_per_host(report, services):
-    text = format_grepable(report, services)
-    host_lines = [ln for ln in text.splitlines() if ln.startswith("Host:")]
-    assert len(host_lines) == 1
-    assert "192.0.2.10" in host_lines[0]
-    assert "Status: Up" in host_lines[0]
+def _partial(**fields):
+    host = _host({8899: (OPEN, Reason.SYNACK), 22: (CLOSED, Reason.RESETPEER)}, **fields)
+    host.scanned_ports = list(range(1, 41))
+    return host
 
 
-def test_grepable_port_field_format(report, services):
-    text = format_grepable(report, services)
-    # format nmapa: port/stan/proto//usługa//wersja/
-    assert "22/open/tcp//ssh///" in text
-    assert "443/closed/tcp//https///" in text
+@pytest.mark.parametrize(
+    "fields, note, status",
+    [
+        ({"timed_out": True}, "Host timeout; zmierzono 2 z 40 portów.", "Timeout"),
+        ({"host_up": False, "skip_reason": "sendto(): zły adres"},
+         "Skan przerwany (sendto(): zły adres); zmierzono 2 z 40 portów.", "Aborted"),
+    ],
+)
+def test_partial_results_are_kept_and_marked(fields, note, status):
+    host = _partial(**fields)
+    normal, grepable = _text(NormalFormat, host), _text(GrepableFormat, host)
+    assert "8899/tcp open" in normal
+    assert note in normal
+    assert "8899/open/tcp" in grepable
+    assert f"Status: {status}\n" in grepable
+    data = json.loads(_text(JsonFormat, host))["hosts"][0]
+    assert (data["ports_scanned"], data["ports_requested"]) == (2, 40)
 
 
-def test_grepable_has_comment_header_and_footer(report, services):
-    text = format_grepable(report, services)
+def test_partial_host_is_shown_even_when_nothing_is_open():
+    """--open ukrywa hosty zbadane, a nie takie, o których nie wiadomo wszystkiego."""
+    host = _partial(timed_out=True)
+    del host.portlist.results[8899]
+    assert "Host timeout" in _text(NormalFormat, host, only_open=True)
+
+
+def test_skipped_host_without_results():
+    host = _host({}, host_up=False, skip_reason="brak trasy do tego adresu")
+    host.scanned_ports = [80]
+    assert "Skipping 192.0.2.10 (brak trasy do tego adresu)" in _text(NormalFormat, host)
+    assert "Status: Skipped" in _text(GrepableFormat, host)
+    assert "<host" not in _text(XmlFormat, host).replace("<hosts", "")
+    assert json.loads(_text(JsonFormat, host))["hosts"][0]["skip_reason"]
+
+
+# ---------------------------------------------------------------------------
+# -oG
+# ---------------------------------------------------------------------------
+
+
+def test_grepable_keeps_status_and_ports_in_separate_lines():
+    """Popularne `awk '/Up$/{print $2}'` wymaga, by Status kończył wiersz."""
+    text = _text(GrepableFormat, _host({**FOUR, **_many(40, start=1000)}, hostname="example.test"))
     lines = text.splitlines()
-    assert lines[0].startswith("# pynmap-basic")
-    assert lines[-1].startswith("# pynmap-basic done")
-
-
-# ---------------------------------------------------------------------------
-# Format JSON
-# ---------------------------------------------------------------------------
-
-
-def test_json_is_valid_and_structured(report, services):
-    data = json.loads(format_json(report, services))
-
-    assert data["tool"] == "pynmap-basic"
-    assert data["scan_type"] == "syn"
-    assert len(data["hosts"]) == 1
-
-    host = data["hosts"][0]
-    assert host["ip"] == "192.0.2.10"
-    assert host["hostname"] == "example.test"
-    assert host["up"] is True
-    assert host["ports_scanned"] == 4
-    assert len(host["ports"]) == 4
-
-
-def test_json_port_entries_have_expected_fields(report, services):
-    data = json.loads(format_json(report, services))
-    entry = next(p for p in data["hosts"][0]["ports"] if p["port"] == 22)
-
-    assert entry["state"] == "open"
-    assert entry["reason"] == "syn-ack"
-    assert entry["protocol"] == "tcp"
-    assert entry["service"] == "ssh"
-    assert entry["rtt_us"] == 1500
-    assert entry["reason_ttl"] == 64
-
-
-def test_json_summary_counts_states(report, services):
-    data = json.loads(format_json(report, services))
-    summary = data["hosts"][0]["summary"]
-    assert summary["open"] == 2
-    assert summary["closed"] == 1
-    assert summary["filtered"] == 1
-
-
-def test_json_handles_skipped_host(services):
-    host = HostReport(
-        target=Target(ip="::1"),
-        portlist=PortList(),
-        scanned_ports=[],
-        elapsed_s=0.0,
-        probes_sent=0,
-        replies_received=0,
-        host_up=False,
+    assert lines[1] == "Host: 192.0.2.10 (example.test)\tStatus: Up"
+    assert lines[2] == (
+        "Host: 192.0.2.10 (example.test)\tPorts: 22/open/tcp//ssh///, 80/open/tcp//http///, "
+        "8080/filtered/tcp//http-proxy///\tIgnored State: closed (41)"
     )
-    rep = ScanReport(scan_type=ScanType.SYN, hosts=[host], started_at=0.0)
-    data = json.loads(format_json(rep, services))
-    assert data["hosts"][0]["up"] is False
-    assert data["hosts"][0]["ports"] == []
+    assert lines[-1].endswith("-- 1 IP address (1 host up) scanned in 1.30 seconds")
+
+
+def test_grepable_names_an_ignored_state_only_when_there_is_one():
+    host = _host({**_many(30), **_many(30, FILTERED, start=100)})
+    assert "Ignored State" not in _text(GrepableFormat, host)
+
+
+def test_grepable_lists_scanned_ports_with_v():
+    text = _text(GrepableFormat, _host(FOUR), verbose=1)
+    assert "# Ports scanned: TCP(4;22,80,443,8080) UDP(0;)" in text
 
 
 # ---------------------------------------------------------------------------
-# Zwijanie stanów ("ignored states") — odpowiednik printportoutput()
+# -oX
 # ---------------------------------------------------------------------------
 
 
-def _report_with(n_closed: int, open_ports=(), state=PortState.CLOSED):
-    pl = PortList()
-    for port in range(1, n_closed + 1):
-        pl.set_state(port, state, Reason.CONREFUSED)
-    for port in open_ports:
-        pl.set_state(port, PortState.OPEN, Reason.SYNACK)
-    scanned = list(range(1, n_closed + 1)) + list(open_ports)
-    host = HostReport(
-        target=Target(ip="192.0.2.10"),
-        portlist=pl,
-        scanned_ports=scanned,
-        elapsed_s=0.1,
-        probes_sent=len(scanned),
-        replies_received=len(scanned),
+def _xml(*hosts, report=None, **settings):
+    return ET.fromstring(_text(XmlFormat, *hosts, report=report, **settings))
+
+
+def test_xml_carries_the_whole_report():
+    host = _host(
+        {**FOUR, **_many(29, start=1000), **_many(1, CLOSED, Reason.HOSTUNREACH, start=2000)},
+        hostname="example.test", reverse_dns="ptr.test", mac="A4:CF:12:00:00:01",
+        up_reason=Reason.ARPRESPONSE,
     )
-    return ScanReport(scan_type=ScanType.CONNECT, hosts=[host], started_at=0.0)
+    root = _xml(host, _down())
+    assert root.tag == "nmaprun"
+    assert root.get("scanner") == "pynmap-basic", "nie udajemy nmapa"
+    info = root.find("scaninfo")
+    assert (info.get("type"), info.get("numservices")) == ("syn", "34")
+    assert info.get("services") == "22,80,443,1000-1028,2000,8080"
 
-
-def test_split_results_keeps_everything_below_threshold(services):
-    rep = _report_with(10)
-    text = format_normal(rep, services)
-    assert "Not shown:" not in text
-    assert "10/tcp" in text
-
-
-def test_split_results_collapses_above_threshold(services):
-    rep = _report_with(200, open_ports=(8080,))
-    text = format_normal(rep, services)
-    assert "Not shown: 200 closed tcp ports (conn-refused)" in text
-    assert "8080/tcp" in text
-    # zwinięte porty nie mają własnych wierszy
-    assert "199/tcp" not in text
-
-
-def test_all_ports_ignored_uses_nmap_wording(services):
-    rep = _report_with(200)
-    text = format_normal(rep, services)
-    assert "All 200 scanned ports on 192.0.2.10 are in ignored states." in text
-    assert "Not shown: 200 closed tcp ports (conn-refused)" in text
-    assert "PORT" not in text
-
-
-def test_verbose_disables_collapsing(services):
-    rep = _report_with(200)
-    text = format_normal(rep, services, verbose=1)
-    assert "Not shown:" not in text
-    assert "199/tcp" in text
-
-
-def test_open_ports_are_never_collapsed(services):
-    rep = _report_with(0, open_ports=tuple(range(1, 101)))
-    text = format_normal(rep, services)
-    assert "Not shown:" not in text
-    assert "100/tcp" in text
-
-
-def test_collapsing_is_linear_not_quadratic(services):
-    """
-    Regresja wydajnościowa: poprzednia wersja liczyła `r not in shown`,
-    czyli O(n^2). Przy `-p -` samo formatowanie zajmowało ~157 s.
-    """
-    import time as _time
-
-    rep = _report_with(20000)
-    start = _time.monotonic()
-    format_normal(rep, services)
-    assert _time.monotonic() - start < 5.0
-
-
-def test_threshold_zero_shows_everything(services):
-    rep = _report_with(50)
-    text = format_normal(rep, services, threshold=0)
-    assert "Not shown:" not in text
-    assert "50/tcp" in text
-
-
-def test_skip_reason_is_reported(services):
-    host = HostReport(
-        target=Target(ip="::1"),
-        portlist=PortList(),
-        scanned_ports=[],
-        elapsed_s=0.0,
-        probes_sent=0,
-        replies_received=0,
-        host_up=False,
-        skip_reason="socket(AF_INET6): Address family not supported by protocol",
-    )
-    rep = ScanReport(scan_type=ScanType.CONNECT, hosts=[host], started_at=0.0)
-    text = format_normal(rep, services)
-    assert "Skipping ::1 (socket(AF_INET6)" in text
-
-
-def test_skip_reason_lands_in_json(services):
-    host = HostReport(
-        target=Target(ip="::1"),
-        portlist=PortList(),
-        scanned_ports=[],
-        elapsed_s=0.0,
-        probes_sent=0,
-        replies_received=0,
-        host_up=False,
-        skip_reason="IPv6 nie jest wspierane w -sS; użyj -sT",
-    )
-    rep = ScanReport(scan_type=ScanType.SYN, hosts=[host], started_at=0.0)
-    data = json.loads(format_json(rep, services))
-    assert data["hosts"][0]["skip_reason"] == "IPv6 nie jest wspierane w -sS; użyj -sT"
-
-
-# ---------------------------------------------------------------------------
-# Wynik czesciowy nie moze przepadac
-# ---------------------------------------------------------------------------
-
-
-def _partial_host(**kwargs):
-    pl = PortList()
-    pl.set_state(8899, PortState.OPEN, Reason.CONACCEPT, rtt_us=120)
-    pl.set_state(22, PortState.CLOSED, Reason.CONREFUSED, rtt_us=90)
-    defaults = {
-        "target": Target(ip="127.0.0.1"),
-        "portlist": pl,
-        "scanned_ports": list(range(1, 41)),
-        "elapsed_s": 0.1,
-        "probes_sent": 2,
-        "replies_received": 2,
+    (node,) = root.findall("host")
+    assert node.get("starttime") == "1700000000"
+    assert node.find("status").attrib == {
+        "state": "up", "reason": "arp-response", "reason_ttl": "0"
     }
-    defaults.update(kwargs)
-    return HostReport(**defaults)
+    assert [a.get("addrtype") for a in node.findall("address")] == ["ipv4", "mac"]
+    assert [(h.get("name"), h.get("type")) for h in node.iter("hostname")] == [
+        ("example.test", "user"), ("ptr.test", "PTR")
+    ]
+    extra = node.find("ports/extraports")
+    assert extra.attrib == {"state": "closed", "count": "31"}
+    assert [(r.get("reason"), r.get("count"), r.get("ports")) for r in extra] == [
+        ("reset", "30", "443,1000-1028"), ("host-unreach", "1", "2000")
+    ]
+    ports = {p.get("portid"): p for p in node.findall("ports/port")}
+    assert set(ports) == {"22", "80", "8080"}
+    assert ports["22"].find("state").attrib == {
+        "state": "open", "reason": "syn-ack", "reason_ttl": "64"
+    }
+    assert ports["22"].find("service").get("name") == "ssh"
+    assert node.find("times").get("srtt") == "1433"
+    assert root.find("runstats/hosts").attrib == {"up": "1", "down": "1", "total": "2"}
+    assert root.find("runstats/finished").get("exit") == "success"
 
 
-def _report(host):
-    return ScanReport(scan_type=ScanType.CONNECT, hosts=[host], started_at=0.0)
+def test_xml_survives_hostile_names():
+    """Nazwę z odwrotnego DNS ustala właściciel skanowanego adresu, nie my."""
+    evil = 'a"><script>&--\x07'
+    host = _host(FOUR, reverse_dns=evil)
+    root = _xml(report=_report(host, command_line='pynmap --open -oX "a&b"'))
+    assert next(root.iter("hostname")).get("name") == 'a"><script>&--?'
+    assert root.get("args") == 'pynmap --open -oX "a&b"'
 
 
-def test_aborted_host_keeps_measured_ports_in_normal(services):
-    """
-    Galaz "Skipping <host>" wychodzila z petli PRZED tabela portow, wiec
-    port znaleziony jako open przepadal z -oN. To byly prawdziwe pomiary,
-    nie domysly — gorsze niz brak raportu, bo nie da sie ich odzyskac.
-    """
-    host = _partial_host(host_up=False, skip_reason="socket(AF_INET): ENOBUFS")
-    text = format_normal(_report(host), services)
-
-    assert "8899/tcp" in text
-    assert "open" in text
-    assert "Skan przerwany" in text
-    assert "2 z 40" in text, "brak informacji, ze wynik jest niepelny"
+def test_xml_of_an_interrupted_scan_is_complete_and_says_so():
+    root = _xml(report=_report(_host(FOUR), interrupted=True))
+    assert root.find("runstats/finished").get("exit") == "error"
 
 
-def test_timed_out_host_keeps_measured_ports_in_normal(services):
-    host = _partial_host(timed_out=True)
-    text = format_normal(_report(host), services)
-
-    assert "8899/tcp" in text
-    assert "Host timeout" in text
-    assert "2 z 40" in text
+def test_xml_without_port_scan_has_no_scaninfo():
+    root = _xml(_host({}))
+    assert root.find("scaninfo") is None
+    assert root.find("host/ports") is None
 
 
-def test_aborted_host_keeps_measured_ports_in_grepable(services):
-    host = _partial_host(host_up=False, skip_reason="socket(AF_INET): ENOBUFS")
-    text = format_grepable(_report(host), services)
-
-    assert "8899/open/tcp" in text
-    assert "Status: Aborted" in text, "parser -oG musi wiedziec, ze lista jest niepelna"
+def test_unknown_service_is_left_out():
+    root = _xml(_host({54321: (OPEN, Reason.SYNACK)}))
+    assert root.find("host/ports/port/service") is None
 
 
-def test_timed_out_host_marked_in_grepable(services):
-    host = _partial_host(timed_out=True)
-    text = format_grepable(_report(host), services)
-
-    assert "8899/open/tcp" in text
-    assert "Status: Timeout" in text
+# ---------------------------------------------------------------------------
+# -oJ
+# ---------------------------------------------------------------------------
 
 
-def test_host_with_no_results_is_still_just_skipped(services):
-    """Bez ani jednego pomiaru nie ma czego raportowac — zostaje 'Skipping'."""
-    host = HostReport(
-        target=Target(ip="::1"),
-        portlist=PortList(),
-        scanned_ports=[80, 443],
-        elapsed_s=0.0,
-        probes_sent=0,
-        replies_received=0,
-        host_up=False,
-        skip_reason="socket(AF_INET6): nie wspierane",
-    )
-    text = format_normal(_report(host), services)
-
-    assert "Skipping ::1" in text
-    assert "PORT" not in text
+def test_json_carries_the_whole_report():
+    host = _host({**FOUR, **_many(40, start=1000)}, hostname="example.test", notes=["uwaga"])
+    data = json.loads(_text(JsonFormat, host, _down()))
+    assert (data["tool"], data["scan_type"], data["interrupted"]) == ("pynmap-basic", "syn", False)
+    assert (data["hosts_total"], data["hosts_up"]) == (2, 1)
+    (entry,) = data["hosts"]
+    assert (entry["ip"], entry["hostname"], entry["up"]) == ("192.0.2.10", "example.test", True)
+    assert entry["summary"] == {"open": 2, "closed": 41, "filtered": 1}
+    assert (entry["srtt_us"], entry["notes"]) == (1433, ["uwaga"])
+    assert len(entry["ports"]) == 44, "JSON nie zwija portów"
+    assert entry["ports"][0] == {
+        "port": 22, "protocol": "tcp", "state": "open", "reason": "syn-ack", "reason_ttl": 64,
+        "service": "ssh", "rtt_us": 100, "tryno": 0,
+    }
 
 
-def test_no_results_host_is_skipped_in_grepable(services):
-    host = HostReport(
-        target=Target(ip="::1"),
-        portlist=PortList(),
-        scanned_ports=[80],
-        elapsed_s=0.0,
-        probes_sent=0,
-        replies_received=0,
-        host_up=False,
-        skip_reason="socket(AF_INET6): nie wspierane",
-    )
-    assert "Status: Skipped" in format_grepable(_report(host), services)
-
-
-def test_complete_host_has_no_partial_annotation(services):
-    """Kontrola: pelny wynik nie moze dostac adnotacji o przerwaniu."""
-    host = _partial_host(scanned_ports=[22, 8899])
-    text = format_normal(_report(host), services)
-
-    assert "Skan przerwany" not in text
-    assert "Host timeout" not in text
-    assert "Status: Up" in format_grepable(_report(host), services)
+def test_json_with_open_lists_only_open_ports():
+    data = json.loads(_text(JsonFormat, _host(FOUR), only_open=True))
+    assert [p["port"] for p in data["hosts"][0]["ports"]] == [22, 80]

@@ -6,7 +6,7 @@ Każda funkcja zwraca strukturę serializowalną do JSON — żadnych obiektów
 Pythona nie przekazujemy przez granicę.
 
 Co tu NIE działa i dlaczego: przeglądarka nie daje dostępu do socketów,
-więc moduły scan_connect i scan_syn nie są importowane. Uruchamiamy
+więc moduły scan_connect i scan_raw nie są importowane. Uruchamiamy
 wyłącznie warstwę algorytmiczną: parsowanie, estymator RTT, okno
 zatłoczenia i budowanie pakietów. To jest uczciwa granica tego demo —
 realny skan robi GitHub Actions i jego wynik wczytujemy jako dane.
@@ -50,8 +50,8 @@ _IS_WASM = sys.platform == "emscripten"
 
 def _needs_dns(spec: str) -> bool:
     """Czy rozwinięcie tej specyfikacji wymagałoby zapytania DNS."""
-    spec = spec.strip()
-    if not spec or "/" in spec or _looks_like_octet_spec(spec):
+    spec = spec.strip().partition("/")[0]      # nazwa.pl/24 też wymaga DNS
+    if not spec or _looks_like_octet_spec(spec):
         return False
     try:
         ipaddress.ip_address(spec)
@@ -351,7 +351,7 @@ def parse_targets(spec: str) -> dict:
 
     try:
         targets = []
-        for target in expand_spec(spec, resolve=False):
+        for target in expand_spec(spec):
             targets.append(target.ip)
             if len(targets) > MAX_LISTED + 1:
                 break

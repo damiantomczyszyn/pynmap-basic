@@ -1,6 +1,6 @@
 """
-Testy SYN scanu (-sS): rozpoznawanie pakietów, błędy wysyłki i skany
-prawdziwych portów na pętli lokalnej. Tempo i retransmisje: test_engine.py.
+Testy skanów surowymi pakietami: rozpoznawanie odpowiedzi, błędy wysyłki
+i skany prawdziwych portów na pętli lokalnej. Tempo: test_engine.py.
 
 Testy wymagające surowych socketów są pomijane bez CAP_NET_RAW, żeby
 `pytest` przechodził też na zwykłym koncie użytkownika.
@@ -12,9 +12,10 @@ import struct
 
 import pytest
 
+from pynmap.bpf import accept_only_ports
 from pynmap.constants import PortState, Reason, ScanType, TcpFlags
 from pynmap.engine import Launch, ScanOptions, raw_scan_available
-from pynmap.scan_syn import SynScanner, syn_scan
+from pynmap.scan_raw import RawScanner, raw_scan, syn_scan
 from pynmap.targets import Target
 from pynmap.tcpip import build_ip_header, icmp_error_reason, parse_ip_header, parse_tcp_header
 from pynmap.timing import TIMING_TEMPLATES
@@ -29,11 +30,10 @@ SYN, ACK, RST = TcpFlags.SYN, TcpFlags.ACK, TcpFlags.RST
 
 def _opts(ports, **options):
     options.setdefault("timing", TIMING_TEMPLATES[4])
+    options.setdefault("scan_type", ScanType.SYN)
     return ScanOptions(
-        scan_type=ScanType.SYN,
         ports=list(ports),
         randomize_ports=False,
-        resolve_dns=False,
         **options,
     )
 
@@ -53,15 +53,17 @@ class _Wire:
 
 def _scanner(ports=(80,), error=None, ip=CEL, **options):
     """Skaner i host gotowe do pracy, ale bez surowych gniazd (i bez roota)."""
-    scanner = SynScanner(_opts(ports, **options))
+    scanner = RawScanner(_opts(ports, **options))
     scanner._send_sock = _Wire(error)
     scanner.opts.source_ip = MY
     host = scanner._make_host(Target(ip=ip))
     return scanner, host
 
 
-def _tcp(sport, dport, flags, ack=0, seq=0, src=CEL, dst=MY, ttl=57):
-    segment = struct.pack("!HHIIBBHHH", sport, dport, seq, ack, 5 << 4, int(flags), 1024, 0, 0)
+def _tcp(sport, dport, flags, ack=0, seq=0, src=CEL, dst=MY, ttl=57, window=1024):
+    segment = struct.pack(
+        "!HHIIBBHHH", sport, dport, seq, ack, 5 << 4, int(flags), window, 0, 0
+    )
     return build_ip_header(src, dst, len(segment), socket.IPPROTO_TCP, ttl=ttl) + segment
 
 
@@ -204,6 +206,133 @@ def test_malformed_packets_are_ignored(garbage):
 
 
 # ---------------------------------------------------------------------------
+# Typy skanów: co znaczy RST, cisza i SYN/ACK
+# ---------------------------------------------------------------------------
+
+F, P, U = TcpFlags.FIN, TcpFlags.PSH, TcpFlags.URG
+CLOSED, OPEN = PortState.CLOSED, PortState.OPEN
+FILTERED, UNFILTERED = PortState.FILTERED, PortState.UNFILTERED
+OPEN_FILTERED = PortState.OPEN_FILTERED
+
+
+@pytest.mark.parametrize(
+    "scan_type, flags, on_rst, on_silence",
+    [
+        (ScanType.SYN, SYN, CLOSED, FILTERED),
+        (ScanType.ACK, ACK, UNFILTERED, FILTERED),
+        (ScanType.WINDOW, ACK, CLOSED, FILTERED),
+        (ScanType.FIN, F, CLOSED, OPEN_FILTERED),
+        (ScanType.NULL, TcpFlags(0), CLOSED, OPEN_FILTERED),
+        (ScanType.XMAS, F | P | U, CLOSED, OPEN_FILTERED),
+        (ScanType.MAIMON, F | ACK, CLOSED, OPEN_FILTERED),
+    ],
+)
+def test_scan_type_decides_flags_and_meaning(scan_type, flags, on_rst, on_silence):
+    """Tabela zgodna z prawdziwym nmapem 7.94 (ci/nmap_diff.py porównuje na żywo)."""
+    scanner, host = _scanner([80, 81], scan_type=scan_type)
+    probe = _launch(scanner, host)
+    tcp = parse_tcp_header(scanner._send_sock.packets[0][20:])
+    assert tcp.flags == flags
+    assert (tcp.ack != 0) is bool(flags & ACK), "pole ACK bez flagi zdradza skaner"
+    assert tcp.header_len == (24 if flags & SYN else 20), "MSS tylko w SYN"
+
+    # RST zgodny z RFC: na segment z ACK bez własnego ACK, z naszym numerem
+    if flags & ACK:
+        reply = _tcp(80, probe.sport, RST, seq=probe.ack, window=0)
+    else:
+        reply = _tcp(80, probe.sport, RST | ACK, ack=probe.seq + bool(flags & (SYN | F)), window=0)
+    scanner._handle_tcp_packet(reply, now=probe.sent_at)
+    assert host.portlist.get(80).state is on_rst
+
+    host.finalize()
+    assert host.portlist.get(81).state is on_silence
+
+
+def test_window_scan_reads_the_window():
+    scanner, host = _scanner(scan_type=ScanType.WINDOW)
+    probe = _launch(scanner, host)
+    scanner._handle_tcp_packet(
+        _tcp(80, probe.sport, RST, seq=probe.ack, window=4096), now=probe.sent_at
+    )
+    assert host.portlist.get(80).state is OPEN
+
+
+def test_syn_ack_means_nothing_unless_we_sent_a_syn_scan():
+    scanner, host = _scanner(scan_type=ScanType.FIN)
+    probe = _launch(scanner, host)
+    scanner._handle_tcp_packet(
+        _tcp(80, probe.sport, SYN | ACK, ack=probe.seq + 1), now=probe.sent_at
+    )
+    assert host.portlist.results == {}
+
+
+def test_scanflags_change_the_probe_but_not_the_meaning():
+    """--scanflags SYNFIN z -sS: inny pakiet, ta sama tabela odpowiedzi."""
+    scanner, host = _scanner(tcp_flags=SYN | F)
+    probe = _launch(scanner, host)
+    assert parse_tcp_header(scanner._send_sock.packets[0][20:]).flags == SYN | F
+    scanner._handle_tcp_packet(
+        _tcp(80, probe.sport, SYN | ACK, ack=probe.seq + 1), now=probe.sent_at
+    )
+    assert host.portlist.get(80).state is OPEN
+
+
+@requires_raw
+@pytest.mark.parametrize(
+    "scan_type, on_open, on_closed",
+    [
+        (ScanType.ACK, UNFILTERED, UNFILTERED),
+        (ScanType.WINDOW, CLOSED, CLOSED),          # Linux zeruje okno w RST
+        (ScanType.FIN, OPEN_FILTERED, CLOSED),
+        (ScanType.NULL, OPEN_FILTERED, CLOSED),
+        (ScanType.XMAS, OPEN_FILTERED, CLOSED),
+        (ScanType.MAIMON, CLOSED, CLOSED),
+    ],
+)
+def test_scan_types_against_the_real_linux_stack(
+    scan_type, on_open, on_closed, listener, closed_port
+):
+    opts = _opts([listener, closed_port], scan_type=scan_type)
+    report = raw_scan([Target(ip="127.0.0.1")], opts)[0]
+    assert report.portlist.get(listener).state is on_open
+    assert report.portlist.get(closed_port).state is on_closed
+
+
+# ---------------------------------------------------------------------------
+# Filtr BPF
+# ---------------------------------------------------------------------------
+
+
+@requires_raw
+def test_kernel_filter_lets_through_only_our_ports(listener):
+    """
+    Filtr działa w jądrze, więc jego błąd wyglądałby jak cisza ze wszystkich
+    portów. Sprawdzamy na żywym ruchu, co dociera do gniazda.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP) as raw:
+        raw.settimeout(1.0)
+        assert accept_only_ports(raw, listener, listener)
+        with socket.create_connection(("127.0.0.1", listener)):
+            seen = [raw.recv(4096) for _ in range(2)]   # SYN i ACK klienta
+        ports = {parse_tcp_header(data[20:]).dport for data in seen}
+    assert ports == {listener}
+
+
+@requires_raw
+def test_scanner_sockets_are_filtered(listener):
+    """Miejsce wywołania: cudzy ruch nie może trafić do skanera."""
+    scanner = RawScanner(_opts([80]))
+    scanner._open_sockets()
+    try:
+        with socket.create_connection(("127.0.0.1", listener)):
+            pass
+        with pytest.raises(BlockingIOError):
+            scanner._tcp_sock.recv(4096)
+    finally:
+        scanner._close_sockets()
+
+
+# ---------------------------------------------------------------------------
 # Błędy ICMP
 # ---------------------------------------------------------------------------
 
@@ -324,11 +453,11 @@ def test_full_send_buffer_is_not_an_answer():
 
 
 def test_ipv6_and_unroutable_targets_are_skipped(monkeypatch):
-    scanner = SynScanner(_opts([80]))
+    scanner = RawScanner(_opts([80]))
     host = scanner._make_host(Target(ip="::1", family=socket.AF_INET6))
     assert "-sT" in host.skip_reason
 
-    monkeypatch.setattr("pynmap.scan_syn.get_source_address", lambda _ip: None)
+    monkeypatch.setattr("pynmap.scan_raw.get_source_address", lambda _ip: None)
     host = scanner._make_host(Target(ip=CEL))
     assert "trasy" in host.skip_reason
 

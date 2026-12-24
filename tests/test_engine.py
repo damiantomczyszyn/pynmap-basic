@@ -12,7 +12,7 @@ from simnet import SimNet, closed, icmp_error, opened
 from pynmap.constants import PortState, Reason
 from pynmap.engine import MAX_BURST, HostScanStats, Launch, Probe, ScanOptions
 from pynmap.targets import Target
-from pynmap.timing import TIMING_TEMPLATES
+from pynmap.timing import TIMING_TEMPLATES, TimeoutInfo
 
 T3 = TIMING_TEMPLATES[3]
 T4 = TIMING_TEMPLATES[4]
@@ -498,6 +498,74 @@ def test_burst_is_interrupted_to_listen():
     net.scan([CEL], ports=list(range(1, 1001)), timing=T4, min_parallelism=300)
     longest = max(polls_seen.count(n) for n in set(polls_seen))
     assert longest <= MAX_BURST
+
+
+# ---------------------------------------------------------------------------
+# --max-rate i --min-rate
+# ---------------------------------------------------------------------------
+
+
+def _busiest(sent, window_s):
+    """Najwięcej sond wysłanych w dowolnym oknie czasu o tej długości."""
+    times = [s.at for s in sent]
+    return max(sum(1 for t in times if start <= t < start + window_s) for start in times)
+
+
+def test_max_rate_is_never_exceeded():
+    net = SimNet(lambda s: closed(0.001))
+    net.scan([CEL], ports=list(range(1, 201)), timing=T4, max_rate=100)
+    assert net.elapsed == pytest.approx(2.0, abs=0.15)
+    assert _busiest(net.sent, 1.0) <= 111     # 100 + zapas na spóźnioną pobudkę
+
+
+def test_max_rate_does_not_save_up_for_a_burst():
+    """
+    Po sekundzie ciszy nie wolno wysłać zaległych stu sond naraz. nmap to
+    robi, a --max-rate podaje się właśnie po to, żeby nie zalać urządzenia.
+    """
+    net = SimNet(lambda s: closed(0.001) if s.port > 10 else None)
+    net.scan([CEL], ports=list(range(1, 301)), timing=T4, max_rate=100, max_parallelism=10)
+    assert _busiest(net.sent, 0.1) <= 21
+
+
+def test_min_rate_forces_the_pace_over_a_closed_window():
+    """
+    100 cichych portów z oknem 10 trwa 21 s. Przy --min-rate 100 sondy idą
+    mimo pełnego okna, więc zostają same timeouty i pauza.
+    """
+    net = SimNet(silence)
+    net.scan([CEL], ports=list(range(1, 101)), timing=T3, min_rate=100)
+    assert net.elapsed < 5
+    first_tries = [s.at for s in net.sent if s.tryno == 0]
+    assert max(first_tries) - min(first_tries) <= 1.05
+    assert net.max_in_flight > 50
+
+
+def test_rate_limits_are_shared_by_all_hosts():
+    net = SimNet(lambda s: closed(0.001))
+    net.scan([f"192.0.2.{i}" for i in range(1, 6)], ports=list(range(1, 41)), timing=T4,
+             max_rate=100)
+    assert net.elapsed == pytest.approx(2.0, abs=0.15)
+
+
+# ---------------------------------------------------------------------------
+# RTT zmierzone wcześniej
+# ---------------------------------------------------------------------------
+
+
+def test_scan_starts_with_the_rtt_measured_by_discovery():
+    """
+    Cichy port hosta, który odpowiedział na ping po 1 ms, czeka 100 ms, a nie
+    sekundę. Skan nie może przy tym psuć pomiaru zapisanego w celu.
+    """
+    net = SimNet(silence)
+    scanner = net.scanner_for(ports=[80], timing=T3)
+    target = Target(ip=CEL, rtt=TimeoutInfo.from_template(T3))
+    target.rtt.adjust(1000)
+    host = scanner._make_host(target)
+    assert host.probe_timeout_s() == pytest.approx(0.1)
+    host.to.adjust(500_000)
+    assert target.rtt.srtt == 1000
 
 
 # ---------------------------------------------------------------------------

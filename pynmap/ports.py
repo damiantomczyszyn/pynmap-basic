@@ -16,6 +16,7 @@ Obsługiwane formaty -p (jak w nmapie):
 from __future__ import annotations
 
 import random
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from .constants import PortState, Reason
@@ -104,6 +105,26 @@ def parse_port_spec(spec: str, service_lookup=None) -> list[int]:
         raise PortSpecError(f"Specyfikacja '{spec}' nie dała żadnego portu TCP")
 
     return sorted(ports)
+
+
+def without_ports(ports: list[int], excluded: Iterable[int]) -> list[int]:
+    """--exclude-ports. Pusty wynik to błąd, a nie skan bez portów."""
+    dropped = set(excluded)
+    left = [port for port in ports if port not in dropped]
+    if not left:
+        raise PortSpecError("po --exclude-ports nie został żaden port do skanowania")
+    return left
+
+
+def format_port_ranges(ports: Iterable[int]) -> str:
+    """[22, 80, 81, 82] -> "22,80-82" — odwrotność parse_port_spec()."""
+    ranges: list[list[int]] = []
+    for port in sorted(ports):
+        if ranges and port == ranges[-1][1] + 1:
+            ranges[-1][1] = port
+        else:
+            ranges.append([port, port])
+    return ",".join(f"{lo}" if lo == hi else f"{lo}-{hi}" for lo, hi in ranges)
 
 
 def _lookup(name: str, service_lookup=None) -> int | None:

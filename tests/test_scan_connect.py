@@ -37,7 +37,6 @@ def _opts(ports, **options):
         scan_type=ScanType.CONNECT,
         ports=list(ports),
         randomize_ports=False,
-        resolve_dns=False,
         **options,
     )
 
@@ -154,7 +153,6 @@ def test_connect_scan_detects_open_and_closed(listener, closed_port):
         ports=[listener, closed_port],
         timing=TIMING_TEMPLATES[4],
         randomize_ports=False,
-        resolve_dns=False,
         max_retries=1,
     )
 
@@ -174,7 +172,6 @@ def test_connect_scan_records_rtt(listener):
         ports=[listener],
         timing=TIMING_TEMPLATES[4],
         randomize_ports=False,
-        resolve_dns=False,
     )
     report = connect_scan([Target(ip="127.0.0.1")], opts)[0]
     entry = report.portlist.get(listener)
@@ -189,7 +186,6 @@ def test_connect_scan_many_ports_stays_within_socket_budget(listener):
         ports=ports,
         timing=TIMING_TEMPLATES[5],
         randomize_ports=True,
-        resolve_dns=False,
         max_retries=0,
         seed=1234,
     )
@@ -208,7 +204,6 @@ def test_connect_scan_multiple_hosts(listener):
         ports=[listener],
         timing=TIMING_TEMPLATES[4],
         randomize_ports=False,
-        resolve_dns=False,
         max_retries=0,
     )
     targets = [Target(ip="127.0.0.1"), Target(ip="127.0.0.2")]
@@ -290,7 +285,7 @@ def test_unusable_source_address_is_an_error_not_a_silent_change(listener):
     na źródło), więc nie wolno go wykonać po cichu.
     """
     report = connect_scan([LOCAL], _opts([listener], source_ip="192.0.2.77"))[0]
-    assert report.skip_reason.startswith("bind()")
+    assert "-S/-g" in report.skip_reason
     assert report.probes_sent == 0
     assert report.portlist.results == {}
 
@@ -317,6 +312,38 @@ def test_source_port_is_used(listener):
         socket.socket = original
     assert seen == [source_port]
     assert report.portlist.get(listener).state is PortState.OPEN
+
+
+@pytest.mark.parametrize("ttl", [None, 5])
+def test_ttl_applies_to_connect_scans_too(listener, monkeypatch, ttl):
+    """Opcja, która w -sT nic nie robi i o tym milczy, wprowadza w błąd."""
+    seen = []
+    connect_ex = socket.socket.connect_ex
+
+    class Spy(socket.socket):
+        def connect_ex(self, address):
+            seen.append(self.getsockopt(socket.IPPROTO_IP, socket.IP_TTL))
+            return connect_ex(self, address)
+
+    with socket.socket() as plain:
+        system_default = plain.getsockopt(socket.IPPROTO_IP, socket.IP_TTL)
+    monkeypatch.setattr(socket, "socket", Spy)
+    connect_scan([LOCAL], _opts([listener], ttl=ttl))
+    assert seen == [ttl or system_default]
+
+
+def test_ipv6_scan(monkeypatch):
+    """-sT obsługuje IPv6; na maszynie bez niego nie ma czego sprawdzać."""
+    try:
+        srv = socket.create_server(("::1", 0), family=socket.AF_INET6)
+    except OSError:
+        pytest.skip("brak IPv6")
+    with srv:
+        port = srv.getsockname()[1]
+        target = Target(ip="::1", family=socket.AF_INET6)
+        report = connect_scan([target], _opts([port], ttl=9))[0]
+    assert report.skip_reason is None
+    assert report.portlist.get(port).state is PortState.OPEN
 
 
 # ---------------------------------------------------------------------------
@@ -397,7 +424,6 @@ def test_unsupported_address_family_skips_host_not_scan(monkeypatch):
         ports=[80],
         timing=TIMING_TEMPLATES[4],
         randomize_ports=False,
-        resolve_dns=False,
         max_retries=0,
     )
     targets = [
@@ -457,7 +483,6 @@ def test_fd_exhaustion_requeues_port_instead_of_skipping(monkeypatch, closed_por
         ports=[closed_port],
         timing=TIMING_TEMPLATES[4],
         randomize_ports=False,
-        resolve_dns=False,
         max_retries=0,
     )
     report = connect_scan([Target(ip="127.0.0.1")], opts)[0]
@@ -490,7 +515,6 @@ def test_host_timeout_end_to_end_never_invents_states(listener):
         ports=ports,
         timing=TIMING_TEMPLATES[4],
         randomize_ports=False,
-        resolve_dns=False,
         host_timeout_s=0.1,
         max_retries=0,
     )
@@ -579,7 +603,6 @@ def test_single_fd_failure_still_only_requeues(monkeypatch):
         ports=[80],
         timing=TIMING_TEMPLATES[4],
         randomize_ports=False,
-        resolve_dns=False,
         max_retries=0,
     )
     report = connect_scan([Target(ip="127.0.0.1")], opts)[0]
