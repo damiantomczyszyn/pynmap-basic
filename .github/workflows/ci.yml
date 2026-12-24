@@ -99,6 +99,28 @@ jobs:
           python -m pytest tests/ -q
 
   # ---------------------------------------------------------------------
+  # 1c. Te same polecenia w nmapie i w pynmap, ten sam cel, porównanie wyników
+  # ---------------------------------------------------------------------
+  nmap:
+    name: Porównanie z prawdziwym nmapem
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalacja nmapa
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq nmap nftables libxml2-utils
+
+      - name: Scenariusze w izolowanej sieci
+        run: sudo "$(which python)" ci/nmap_diff.py
+
+  # ---------------------------------------------------------------------
   # 2. Realny test sieciowy: usługi w kontenerach, skanowane przez docker0
   # ---------------------------------------------------------------------
   network:
@@ -203,7 +225,7 @@ jobs:
         run: |
           SUBNET="$(echo "${{ steps.targets.outputs.nginx }}" | cut -d. -f1-3)"
           sudo "$(which python)" -m pynmap -sT -p 80 -n --reason \
-            -T5 --max-retries 0 "$SUBNET.250" || true
+            -Pn -T5 --max-retries 0 "$SUBNET.250" || true
 
       - name: Logi kontenerów przy niepowodzeniu
         if: failure()
@@ -266,14 +288,11 @@ jobs:
   # ---------------------------------------------------------------------
   pages:
     name: Publikacja na GitHub Pages
-    needs: [test, network, page]
-    # needs.network.result jest sprawdzany CELOWO: job `network` weryfikuje,
-    # ze skaner zwraca prawidlowe stany portow na prawdziwym ruchu. Bez tego
-    # warunku strona publikowala sie, mimo ze realny skan wykryl rozbieznosc —
-    # a naglowek tego joba obiecuje, ze publiczny URL odpowiada PRZETESTOWANEMU
-    # commitowi. Samo BRAK artefaktu nadal nie blokuje publikacji (krok
-    # download ma continue-on-error) — to inna sytuacja niz oblany skan.
-    if: ${{ always() && needs.test.result == 'success' && needs.page.result == 'success' && needs.network.result == 'success' && github.ref == 'refs/heads/main' }}
+    needs: [test, platforms, nmap, network, page]
+    # Publiczny adres ma odpowiadać PRZETESTOWANEMU commitowi, więc oblany
+    # którykolwiek job wstrzymuje publikację. Sam brak artefaktu ze skanem jej
+    # nie blokuje (krok download ma continue-on-error).
+    if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
 
     permissions:
