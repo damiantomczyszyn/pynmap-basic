@@ -712,7 +712,8 @@ def test_progress_is_the_share_of_finished_ports(servers):
     ports = [servers.tcp(quick) for _ in range(3)] + [servers.tcp(slow)]
     _identify(_report(*ports), opts=ScanOptions(
         timing=FAST, on_progress=lambda completion: seen.append(completion())))
-    assert len(seen) >= 3 and set(seen) == {0.75}
+    assert len(seen) >= 3 and seen[0] == 0.75
+    assert set(seen) <= {0.75, 1} and sorted(seen) == seen      # 1: tuż przed samym końcem
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="na Windowsie nie da się wysłać Ctrl+C procesowi")
