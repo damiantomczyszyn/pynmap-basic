@@ -9,15 +9,15 @@ więc różnice w kodzie wynikają z języka, a nie z projektu.
 |---|---|---|---|
 | **nmap** (oryginał) | C++ | ~17 000 w plikach o podobnym zakresie, ~59 000 w głównym katalogu | wszystko |
 | **`c_reference/connect_scan.c`** | C11 | 731 | `-sT`, jeden host, IPv4 |
-| **`pynmap/`** | Python 3.10+ | 4 523 w 22 modułach | [README](../README.md#użycie) |
-| z tego silnik `-sT` | | 1 544 | `engine`, `scan_connect`, `scan_socket`, `timing`, `ports`, `constants` |
+| **`pynmap/`** | Python 3.10+ | 5 446 w 24 modułach | [README](../README.md#użycie) |
+| z tego silnik `-sT` | | 1 555 | `engine`, `scan_connect`, `scan_socket`, `timing`, `ports`, `constants` |
 
 \* dla C i Pythona bez komentarzy, pustych linii i docstringów; dla nmapa
 wszystkie linie.
 
 Wersji w Pythonie nie należy czytać jako „dwa razy dłuższa niż C". Obsługuje
-grupy hostów, IPv6, Windows, pingi czasowe, UDP i skany surowe, a wersja w C
-żadnej z tych rzeczy.
+grupy hostów, IPv6, Windows, pingi czasowe, UDP, skany surowe i wykrywanie usług,
+a wersja w C żadnej z tych rzeczy.
 
 ---
 
@@ -317,7 +317,7 @@ go to samo: licznik kolejnych porażek przy pustym zbiorze sond.
 | Funkcja | Dlaczego |
 |---|---|
 | SCTP, protokoły IP, idle scan, FTP bounce | niezrobione; jest 9 z 14 typów skanu portów |
-| wersje usług (`-sV`), system (`-O`), skrypty (NSE) | osobne, duże podsystemy |
+| system (`-O`), skrypty (NSE) | osobne, duże podsystemy |
 | skany surowe na Windowsie i macOS | trzeba Npcapa albo `/dev/bpf` |
 | IPv6 w skanach surowych | inny nagłówek i suma kontrolna |
 | fragmentacja, wabiki, fałszywy MAC | poza zakresem |

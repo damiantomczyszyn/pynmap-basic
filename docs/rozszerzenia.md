@@ -1,44 +1,27 @@
 # Plan rozwoju
 
-Stan na grudzień 2026, wersja 0.3. Oznaczenia: **[S]** dzień–dwa, **[M]**
+Stan na grudzień 2026, wersja 0.4. Oznaczenia: **[S]** dzień–dwa, **[M]**
 tydzień, **[L]** kilka tygodni, **[XL]** osobny projekt.
 
 **Jest:** 9 z 14 typów skanu portów (`-sS -sT -sU -sA -sW -sF -sN -sX -sM`)
-i `--scanflags`, wykrywanie hostów (ARP, ICMP, TCP, UDP), skanowanie grupami,
-limity tempa, `-oN`/`-oG`/`-oX`/`-oJ`. Wyniki i czasy zgodne z nmapem,
-sprawdzane w CI.
+i `--scanflags`, wykrywanie hostów (ARP, ICMP, TCP, UDP), wersje usług (`-sV`),
+skanowanie grupami, limity tempa, `-oN`/`-oG`/`-oX`/`-oJ`. Wyniki i czasy zgodne
+z nmapem, sprawdzane w CI.
 
-**Nie ma** żadnego z systemów rozpoznawania (`-sV`, `-O`, skrypty). To one
-dzielą ten projekt od nmapa.
+**Nie ma** skryptów i rozpoznawania systemu (`-O`). To one dzielą ten projekt
+od nmapa.
 
 | | Element | Koszt | Po co |
 |---|---|---|---|
-| 1 | [Wersje usług](#1-wersje-usług--sv-xl) | XL | „8080 open" to za mało, żeby coś z tym zrobić |
-| 2 | [Skrypty](#2-skrypty-l) | L | tu Python ma przewagę nad C++ |
-| 3 | [IPv6 w skanach surowych](#3-ipv6-w-skanach-surowych-m) | M | dziś IPv6 obsługują tylko `-sT` i `-sU` |
-| 4 | [Skany surowe na Windowsie i macOS](#4-skany-surowe-poza-linuksem-l) | L | dziś tylko Linux |
-| 5 | [System operacyjny](#5-system-operacyjny--o-xl) | XL | |
-| 6 | [Drobniejsze rzeczy](#6-drobniejsze-rzeczy) | S–M | |
+| 1 | [Skrypty](#1-skrypty-l) | L | tu Python ma przewagę nad C++ |
+| 2 | [IPv6 w skanach surowych](#2-ipv6-w-skanach-surowych-m) | M | dziś IPv6 obsługują tylko `-sT` i `-sU` |
+| 3 | [Skany surowe na Windowsie i macOS](#3-skany-surowe-poza-linuksem-l) | L | dziś tylko Linux |
+| 4 | [System operacyjny](#4-system-operacyjny--o-xl) | XL | |
+| 5 | [Drobniejsze rzeczy](#5-drobniejsze-rzeczy) | S–M | |
 
 ---
 
-## 1. Wersje usług (`-sV`) **[XL]**
-
-Jak robi to nmap:
-
-1. łączy się i **nic nie wysyła**, czeka do 5 s na powitanie (SSH, SMTP, FTP),
-2. jeśli cisza, wysyła kolejne sondy, od najczęściej skutecznych,
-3. dopasowuje odpowiedź do wzorców; słabsze dopasowanie zawęża dalsze sondy.
-
-Plik `nmap-service-probes` ma ok. 180 sond i 12 tysięcy wzorców, ale nie wolno
-go tu dołączyć. Można czytać systemowy, jak dziś `nmap-services`, albo napisać
-własny, mały zestaw dla kilkudziesięciu usług. Drugie więcej uczy.
-
-W Pythonie część pracy odpada: wyrażenia regularne ma `re`, a TLS `ssl`.
-
----
-
-## 2. Skrypty **[L]**
+## 1. Skrypty **[L]**
 
 nmap wbudowuje interpreter Lua i ok. 7500 linii kodu klejącego. Tu interpreter
 już jest. Minimalny skrypt mógłby wyglądać tak:
@@ -61,13 +44,12 @@ formacie wyjścia. Dwie decyzje trzeba podjąć na początku:
   razem z uczciwą informacją, że to nie jest piaskownica.
 - **Co jest domyślne.** Kategorie `intrusive`, `dos` i `exploit` nie mogą być.
 
-Dobre pierwsze skrypty: `mqtt-info` (1883), `modbus-discover` (502),
-`snmp-info` (161), `upnp-info` (1900), `esphome-info` (6053),
-`home-assistant-detect` (8123), `ssl-cert`, `ssh-hostkey`.
+Dobre pierwsze skrypty to te, które mówią więcej niż `-sV`: `ssl-cert`,
+`ssh-hostkey`, `http-title`, `snmp-info`, `mqtt-subscribe`, `modbus-discover`.
 
 ---
 
-## 3. IPv6 w skanach surowych **[M]**
+## 2. IPv6 w skanach surowych **[M]**
 
 Do wysłania SYN-a wystarczy gniazdo surowe TCP, w którym nagłówek IP buduje
 jądro. Dochodzi suma kontrolna z innym pseudonagłówkiem, ICMPv6 z innymi typami
@@ -76,7 +58,7 @@ multicaście, bo `/64` nie da się przejrzeć po kolei.
 
 ---
 
-## 4. Skany surowe poza Linuksem **[L]**
+## 3. Skany surowe poza Linuksem **[L]**
 
 - **Windows:** Npcap przez `ctypes` i `wpcap.dll`, z budowaniem ramek
   ethernetowych.
@@ -88,7 +70,7 @@ system miał własny.
 
 ---
 
-## 5. System operacyjny (`-O`) **[XL]**
+## 4. System operacyjny (`-O`) **[XL]**
 
 nmap wysyła 16 sond i z odpowiedzi wylicza cechy stosu TCP/IP: przyrost numerów
 sekwencyjnych, kolejność opcji, rozmiary okna, reakcje na nietypowe flagi.
@@ -100,12 +82,13 @@ jeśli jest nmap. Tani krok pośredni **[S]**: zgadywanie z samego TTL i okna
 
 ---
 
-## 6. Drobniejsze rzeczy
+## 5. Drobniejsze rzeczy
 
 | Element | Koszt | Uwagi |
 |---|---|---|
 | `--packet-trace` | S | log pakietów; najbardziej pomaga przy nauce |
 | `--stats-every`, stan po klawiszu | S | liczniki już są |
+| `servicefp` w `-oX` | S | odcisk nieznanej usługi w formacie nmapa |
 | `-sO` (protokoły IP) | S | tablica ICMP jest gotowa |
 | `-PO` | S | ping dowolnym protokołem IP |
 | `-e <interfejs>`, `--randomize-hosts` | S | |
@@ -123,7 +106,7 @@ Poza zakresem na stałe: dołączanie plików danych nmapa, SCTP, `-b`.
   sprawdza.
 - **Pomiar czasu w CI.** Test porównawczy wykryje skan wyraźnie wolniejszy niż
   w nmapie, ale nie wzrost zużycia procesora przy tysiącach hostów.
-- **Własna lista popularnych portów.** Wbudowana ma 176 pozycji TCP i 102 UDP,
+- **Własna lista popularnych portów.** Wbudowana ma 198 pozycji TCP i 102 UDP,
   więc bez nmapa w systemie domyślny skan jest krótszy niż 1000 portów.
 
 ### Czego nauczyło testowanie
