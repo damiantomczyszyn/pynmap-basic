@@ -103,6 +103,11 @@ class UdpScanner(SocketScanner):
     # -- wysyłanie ----------------------------------------------------------
 
     def _launch(self, host: HostScanStats, port: int, tryno: int, ping: bool = False) -> Launch:
+        if self.opts.source_port:
+            # Dwa gniazda nie mogą mieć obu końców takich samych (na macOS to
+            # EADDRINUSE), więc ponowienie zajmuje miejsce poprzedniej próby.
+            for earlier in host.find_probes(port):
+                self._release(earlier)
         if len(self._pending) >= self.max_sockets:
             self._release(self._oldest_timed_out())
         sock = self._open_socket(host)

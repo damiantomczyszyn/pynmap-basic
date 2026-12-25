@@ -311,6 +311,8 @@ def check_scanner(label: str, scan, ports=tcp_ports, source_port: int | None = N
             for port, state in expected.items()
             if report.portlist.get(port).state.value != state
         }
+        if report.skip_reason:
+            wrong["host"] = f"pominięty: {report.skip_reason}"
         truthful &= not wrong
         verdict = "zgodne" if not wrong else f"NIEPRAWDA: {wrong}, a miało być {expected}"
         line(f"{label} -T{level}", f"{elapsed:.2f} s, sond {report.probes_sent}: {verdict}")

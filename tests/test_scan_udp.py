@@ -41,7 +41,8 @@ def _opts(*ports, **options):
 
 
 def _scan(*ports, ip="127.0.0.1", **options):
-    report, = UdpScanner(_opts(*ports, **options)).scan([Target(ip=ip)])
+    family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+    report, = UdpScanner(_opts(*ports, **options)).scan([Target(ip=ip, family=family)])
     return report
 
 
@@ -110,6 +111,29 @@ def test_source_port(udp_server, closed_udp_port):
     report = _scan(*ports, closed_udp_port, source_port=source)
     assert _verdicts(report) == {**dict.fromkeys(ports, OPEN), closed_udp_port: CLOSED}
     assert {port for server in servers for _data, port in server.received} == {source}
+
+
+def test_retry_with_a_fixed_source_port_replaces_the_first_try(udp_server, monkeypatch):
+    """macOS odmawia dwóch gniazd z tymi samymi końcami, a skaner porzucał wtedy hosta."""
+    connected = {}
+
+    class Strict(socket.socket):
+        def connect_ex(self, address):
+            pair = self.getsockname()[1], address
+            if connected.get(pair, self).fileno() not in (-1, self.fileno()):
+                return errno.EADDRINUSE
+            connected[pair] = self
+            return super().connect_ex(address)
+
+    silent = udp_server(None)
+    with socket.socket(type=socket.SOCK_DGRAM) as tmp:
+        tmp.bind(("127.0.0.1", 0))
+        source = tmp.getsockname()[1]
+    monkeypatch.setattr(socket, "socket", Strict)
+    report = _scan(silent.port, source_port=source)
+    assert report.skip_reason is None
+    assert _verdicts(report) == {silent.port: SILENT}
+    assert [port for _data, port in silent.received] == [source, source]
 
 
 def test_shared_source_port_goes_one_by_one_where_the_system_mixes_answers(monkeypatch):
@@ -216,7 +240,7 @@ def test_unknown_error_is_not_an_answer(udp_server, monkeypatch):
 def test_unknown_error_while_sending_skips_the_host(monkeypatch):
     monkeypatch.setattr(scan_udp, "_send", lambda _sock, _payload: errno.EMSGSIZE)
     report = _scan(1, 2, 3)
-    assert report.skip_reason == "UDP: EMSGSIZE"
+    assert report.skip_reason == f"UDP: {errno.errorcode[errno.EMSGSIZE]}"
     assert _verdicts(report) == {}
 
 
