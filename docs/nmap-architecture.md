@@ -211,6 +211,34 @@ w izolowanej sieci (veth + nftables), bez wykrywania hostów:
 | `-sS -T3` | 21,1 s | > 120 s (przerwany) | 21,0 s |
 | `-sT -T4` | 11,0 s | > 120 s (przerwany) | 11,0 s |
 
+### UDP: gdy cisza nic nie mówi
+
+Zamknięty port UDP odpowiada błędem ICMP, a Linux wysyła jednemu odbiorcy
+średnio jeden taki błąd na sekundę. Reszta zamkniętych portów milczy, czyli
+wygląda jak otwarte.
+
+nmap traktuje to jak zator. Każda odpowiedź dopiero na ponowienie wydłuża przerwę
+między sondami (50 ms, 100 ms… do sekundy), a limit prób rośnie. Ponawia od
+najnowszej sondy, żeby drążyć kilka portów, zamiast każdemu zmarnować próbę. Nie
+wie jednak, które próby miały szansę na odpowiedź, więc przy domieszce portów
+milczących próby się kończą, zanim cel zdąży odmówić.
+
+`pynmap-basic` prowadzi osobny rachunek (`icmp_budget.py`): pamięta, kiedy cel
+zużył prawo do odpowiedzi, i nie liczy ciszy portów zapytanych w tym czasie.
+Pomiar na 12 rodzajach celów, liczba zamkniętych portów podanych jako
+`open|filtered`:
+
+| Cel | nmap 7.94 | pynmap |
+|---|---|---|
+| Linux, 10 zamkniętych i 100 milczących, `-T3` | 3 z 10 (2,0 s) | 0 (7,4 s) |
+| Linux, 30 zamkniętych, `-T4` | 13 z 30 (11,4 s) | 0 (24,6 s) |
+| Linux, 20 zamkniętych, `-T5` | 12 z 20 (2,7 s) | 0 (14,4 s) |
+| 1000 zamkniętych, limit 200/s jak w BSD, `-T3` | 0 (4,6 s) | 0 (5,0 s) |
+| 200 zamkniętych i 100 milczących, 10% strat, `-T3` | 0 (11,3 s) | 0 (4,5 s) |
+
+Szybciej niż jeden zamknięty port na sekundę się tu nie da. Dokładność kosztuje
+więc tyle, ile trwa czekanie.
+
 ### Stałe — `scan_performance_vars::init()` (`timing.cc:267`)
 
 | Parametr | Wartość | Znaczenie |

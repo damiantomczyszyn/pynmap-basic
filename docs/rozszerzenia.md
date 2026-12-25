@@ -1,55 +1,28 @@
 # Plan rozwoju
 
-Stan na grudzień 2026, wersja 0.2. Oznaczenia: **[S]** dzień–dwa, **[M]**
+Stan na grudzień 2026, wersja 0.3. Oznaczenia: **[S]** dzień–dwa, **[M]**
 tydzień, **[L]** kilka tygodni, **[XL]** osobny projekt.
 
-**Jest:** 8 z 14 typów skanu portów (`-sS -sT -sA -sW -sF -sN -sX -sM`)
-i `--scanflags`, wykrywanie hostów (ARP, ICMP, TCP), skanowanie grupami,
+**Jest:** 9 z 14 typów skanu portów (`-sS -sT -sU -sA -sW -sF -sN -sX -sM`)
+i `--scanflags`, wykrywanie hostów (ARP, ICMP, TCP, UDP), skanowanie grupami,
 limity tempa, `-oN`/`-oG`/`-oX`/`-oJ`. Wyniki i czasy zgodne z nmapem,
 sprawdzane w CI.
 
-**Nie ma** żadnego z systemów rozpoznawania (`-sV`, `-O`, skrypty) ani UDP.
-To one dzielą ten projekt od nmapa.
+**Nie ma** żadnego z systemów rozpoznawania (`-sV`, `-O`, skrypty). To one
+dzielą ten projekt od nmapa.
 
 | | Element | Koszt | Po co |
 |---|---|---|---|
-| 1 | [Skan UDP](#1-skan-udp--su-l) | L | DNS, SNMP, mDNS, CoAP: większość IoT |
-| 2 | [Wersje usług](#2-wersje-usług--sv-xl) | XL | „8080 open" to za mało, żeby coś z tym zrobić |
-| 3 | [Skrypty](#3-skrypty-l) | L | tu Python ma przewagę nad C++ |
-| 4 | [IPv6 w skanach surowych](#4-ipv6-w-skanach-surowych-m) | M | dziś IPv6 obsługuje tylko `-sT` |
-| 5 | [Skany surowe na Windowsie i macOS](#5-skany-surowe-poza-linuksem-l) | L | dziś tylko Linux |
-| 6 | [System operacyjny](#6-system-operacyjny--o-xl) | XL | |
-| 7 | [Drobniejsze rzeczy](#7-drobniejsze-rzeczy) | S–M | |
+| 1 | [Wersje usług](#1-wersje-usług--sv-xl) | XL | „8080 open" to za mało, żeby coś z tym zrobić |
+| 2 | [Skrypty](#2-skrypty-l) | L | tu Python ma przewagę nad C++ |
+| 3 | [IPv6 w skanach surowych](#3-ipv6-w-skanach-surowych-m) | M | dziś IPv6 obsługują tylko `-sT` i `-sU` |
+| 4 | [Skany surowe na Windowsie i macOS](#4-skany-surowe-poza-linuksem-l) | L | dziś tylko Linux |
+| 5 | [System operacyjny](#5-system-operacyjny--o-xl) | XL | |
+| 6 | [Drobniejsze rzeczy](#6-drobniejsze-rzeczy) | S–M | |
 
 ---
 
-## 1. Skan UDP (`-sU`) **[L]**
-
-| Odpowiedź | Stan |
-|---|---|
-| datagram UDP | `open` |
-| ICMP 3, kod 3 (port unreachable) | `closed` |
-| ICMP 3, inny kod | `filtered` |
-| cisza | `open\|filtered` |
-
-Kolejki, retransmisje, dopasowanie cytatu z ICMP i filtr jądra już są.
-Zostają trzy rzeczy, przez które to nie jest „`-sS` z innym protokołem":
-
-1. **Limit ICMP w jądrze.** Linux wysyła do jednego odbiorcy średnio jeden
-   błąd ICMP na sekundę (`net.ipv4.icmp_ratelimit`). Jeśli skaner tego nie
-   zauważy, zamknięte porty wyjdą jako `open|filtered`. Trzeba zwalniać, gdy
-   odpowiedzi przestają przychodzić. Silnik umie już wydłużać przerwy
-   (`scan_delay`), ale musi się nauczyć, kiedy to robić przy UDP.
-2. **Treść sond.** Pusty datagram na port 53 albo 161 zwykle nic nie zwróci.
-   nmap bierze treść z `nmap-service-probes`, którego licencja (NPSL) nie
-   pozwala dołączyć do tego projektu. Potrzebny jest własny zestaw: DNS, SNMP,
-   NTP, NetBIOS, mDNS, SSDP, CoAP, IKE.
-3. **`open|filtered` jako zwykły wynik.** Większość portów UDP tak wyjdzie,
-   więc raport musi jasno mówić, co to znaczy.
-
----
-
-## 2. Wersje usług (`-sV`) **[XL]**
+## 1. Wersje usług (`-sV`) **[XL]**
 
 Jak robi to nmap:
 
@@ -65,7 +38,7 @@ W Pythonie część pracy odpada: wyrażenia regularne ma `re`, a TLS `ssl`.
 
 ---
 
-## 3. Skrypty **[L]**
+## 2. Skrypty **[L]**
 
 nmap wbudowuje interpreter Lua i ok. 7500 linii kodu klejącego. Tu interpreter
 już jest. Minimalny skrypt mógłby wyglądać tak:
@@ -94,7 +67,7 @@ Dobre pierwsze skrypty: `mqtt-info` (1883), `modbus-discover` (502),
 
 ---
 
-## 4. IPv6 w skanach surowych **[M]**
+## 3. IPv6 w skanach surowych **[M]**
 
 Do wysłania SYN-a wystarczy gniazdo surowe TCP, w którym nagłówek IP buduje
 jądro. Dochodzi suma kontrolna z innym pseudonagłówkiem, ICMPv6 z innymi typami
@@ -103,7 +76,7 @@ multicaście, bo `/64` nie da się przejrzeć po kolei.
 
 ---
 
-## 5. Skany surowe poza Linuksem **[L]**
+## 4. Skany surowe poza Linuksem **[L]**
 
 - **Windows:** Npcap przez `ctypes` i `wpcap.dll`, z budowaniem ramek
   ethernetowych.
@@ -115,7 +88,7 @@ system miał własny.
 
 ---
 
-## 6. System operacyjny (`-O`) **[XL]**
+## 5. System operacyjny (`-O`) **[XL]**
 
 nmap wysyła 16 sond i z odpowiedzi wylicza cechy stosu TCP/IP: przyrost numerów
 sekwencyjnych, kolejność opcji, rozmiary okna, reakcje na nietypowe flagi.
@@ -127,14 +100,14 @@ jeśli jest nmap. Tani krok pośredni **[S]**: zgadywanie z samego TTL i okna
 
 ---
 
-## 7. Drobniejsze rzeczy
+## 6. Drobniejsze rzeczy
 
 | Element | Koszt | Uwagi |
 |---|---|---|
 | `--packet-trace` | S | log pakietów; najbardziej pomaga przy nauce |
 | `--stats-every`, stan po klawiszu | S | liczniki już są |
 | `-sO` (protokoły IP) | S | tablica ICMP jest gotowa |
-| `-PU`, `-PO` | S | po zrobieniu UDP |
+| `-PO` | S | ping dowolnym protokołem IP |
 | `-e <interfejs>`, `--randomize-hosts` | S | |
 | `--resume` | M | trzeba zapisywać stan kolejek |
 | `-sI` (idle scan) | L | przewidywanie IP ID hosta pośredniczącego |
@@ -150,8 +123,8 @@ Poza zakresem na stałe: dołączanie plików danych nmapa, SCTP, `-b`.
   sprawdza.
 - **Pomiar czasu w CI.** Test porównawczy wykryje skan wyraźnie wolniejszy niż
   w nmapie, ale nie wzrost zużycia procesora przy tysiącach hostów.
-- **Własna lista popularnych portów.** Wbudowana ma 176 pozycji, więc bez
-  nmapa w systemie domyślny skan jest krótszy niż 1000 portów.
+- **Własna lista popularnych portów.** Wbudowana ma 176 pozycji TCP i 102 UDP,
+  więc bez nmapa w systemie domyślny skan jest krótszy niż 1000 portów.
 
 ### Czego nauczyło testowanie
 

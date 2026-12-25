@@ -25,7 +25,7 @@ from .ports import PortResult, format_port_ranges
 from .services import ServiceDB
 from .vendors import mac_vendor
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 TOOL = "pynmap-basic"
 PROJECT_URL = "https://github.com/damiantomczyszyn/pynmap-basic"
 

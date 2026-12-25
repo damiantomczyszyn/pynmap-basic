@@ -2,19 +2,18 @@
 
 Program nie widzi portu, widzi tylko odpowiedź albo jej brak. Tu jest zapisane,
 jaki stan z czego wynika i dlaczego. Kod: `scan_connect.py`, `scan_raw.py`,
-`discovery.py`. Zgodność z nmapem sprawdza w CI `ci/nmap_diff.py`.
+`scan_udp.py`, `discovery.py`. Zgodność z nmapem sprawdza w CI `ci/nmap_diff.py`.
 
 ## 1. Co znaczą stany
 
 | Stan | Co się stało | Co to znaczy w praktyce |
 |---|---|---|
-| **open** | ktoś przyjął połączenie | usługa nasłuchuje |
-| **closed** | przyszedł `RST` | host żyje, ale nic tu nie nasłuchuje |
+| **open** | ktoś przyjął połączenie albo odpisał | usługa nasłuchuje |
+| **closed** | przyszedł `RST` albo odmowa ICMP (UDP) | host żyje, ale nic tu nie nasłuchuje |
 | **filtered** | nie przyszło nic albo ICMP unreachable | coś blokuje ruch: firewall, ACL, routing |
 | **unfiltered** | przyszedł `RST` na sam `ACK` | firewall przepuszcza, ale nie wiadomo, czy ktoś nasłuchuje |
 | **open\|filtered** | cisza tam, gdzie otwarty port też milczy | jedno z dwojga, nie da się rozróżnić |
-
-nmap ma jeszcze `closed|filtered`, ale tylko w idle scanie, którego tu nie ma.
+| **closed\|filtered** | cisza w `-sU --defeat-icmp-ratelimit` | nie czekaliśmy, aż cel zdąży odmówić |
 
 **`filtered` to nie `closed`.** `closed` jest informacją pozytywną: host
 odpowiedział. Jeśli skan daje 1000 portów `closed` i 24 `filtered`, ciekawsze
@@ -44,7 +43,7 @@ stanie się gotowe do zapisu.
 | `ENETUNREACH` | filtered | `net-unreach` | ICMP network unreachable |
 | `ENONET` | filtered | `dest-unreach` | tylko Linux |
 | `ETIMEDOUT`, `EHOSTDOWN` | filtered | `no-response` | jądro samo się poddało |
-| brak odpowiedzi | filtered | `no-response` | po wszystkich próbach (sekcja 5) |
+| brak odpowiedzi | filtered | `no-response` | po wszystkich próbach (sekcja 6) |
 | cokolwiek innego | — | — | nie mówi nic o porcie, więc sonda jest ponawiana |
 
 Windows zgłasza te same sytuacje kodami Winsock (`WSAECONNREFUSED` = 10061
@@ -150,7 +149,42 @@ cokolwiek wyślemy. Żaden z tych błędów nie przerywa skanu pozostałych cel�
 
 ---
 
-## 4. Czy host żyje
+## 4. Skan UDP (`-sU`)
+
+| Odpowiedź | Stan | Powód |
+|---|---|---|
+| datagram, choćby pusty | **open** | `udp-response` |
+| ICMP port unreachable od **samego celu** | **closed** | `port-unreach` |
+| ICMP port unreachable od kogoś innego | filtered | `port-unreach` |
+| pozostałe ICMP z tabeli wyżej | filtered | według kodu |
+| cisza | open\|filtered | `no-response` |
+
+Pytania idą przez zwykłe gniazdo połączone z badanym portem. Jądro samo
+dopasowuje błąd ICMP do gniazda, które go wywołało. Na Linuksie można odczytać
+cały błąd z kolejki gniazda (`IP_RECVERR`): typ, kod, nadawcę i TTL. macOS
+i Windows podają tylko kod błędu:
+
+| Kod | Stan | Skąd się bierze |
+|---|---|---|
+| `ECONNREFUSED`, na Windowsie `WSAECONNRESET` | closed | ICMP port unreachable |
+| `EHOSTUNREACH`, `ENETUNREACH`, `ENOPROTOOPT` | filtered | inne ICMP unreachable |
+| `WSAENETRESET` (Windows) | filtered | skończył się TTL |
+| `EPERM`, `EACCES` | filtered | lokalny firewall |
+
+**Cisza to nie dowód.** Systemy limitują błędy ICMP (Linux: jeden na sekundę dla
+jednego odbiorcy), więc zamknięty port też potrafi milczeć. Skaner pamięta,
+kiedy cel zużył prawo do odpowiedzi. Cisza portu zapytanego w tym czasie się nie
+liczy i port dostaje to samo pytanie jeszcze raz. Dopiero port, który milczał,
+choć cel miał z czego odpowiedzieć, wychodzi jako `open|filtered`. Szczegóły:
+nagłówek `icmp_budget.py`.
+
+**Pytanie ma znaczenie.** Usługa zwykle ignoruje datagramy spoza swojego
+protokołu. Porty z listy w `udp_payloads.py` dostają właściwe pytanie, reszta
+pusty datagram.
+
+---
+
+## 5. Czy host żyje
 
 | Sonda | Kiedy | Host żyje, gdy |
 |---|---|---|
@@ -158,6 +192,7 @@ cokolwiek wyślemy. Żaden z tych błędów nie przerywa skanu pozostałych cel�
 | ICMP echo, ICMP timestamp, `SYN` na 443, `ACK` na 80 | poza siecią lokalną, `CAP_NET_RAW` | odpowie na którąkolwiek, choćby `RST` |
 | `connect()` na 80 i 443 | bez uprawnień i dla IPv6 | połączenie się uda **albo** zostanie odrzucone |
 | ARP przez system (`SendARP`) | Windows, sieć lokalna, razem z `connect()` | odpowie |
+| datagram UDP | tylko na życzenie (`-PU`), do hostów, które zignorowały resztę | odpowie albo odmówi przez ICMP |
 
 Błąd ICMP „unreachable" od **samego celu** też dowodzi, że żyje. Ten sam błąd
 od routera nie mówi o nim nic.
@@ -168,13 +203,13 @@ nie ma sensu. Wyłącza to `--disable-arp-ping`.
 
 ---
 
-## 5. Ile razy pytamy
+## 6. Ile razy pytamy
 
 Cichy port dostaje zwykle **dwie** próby. `--max-retries` jest sufitem: dalsze
 próby przysługują dopiero wtedy, gdy jakiś inny port tego hosta odpowiedział na
 ponowienie, czyli gdy wiadomo, że pakiety tu giną.
 
-Odpowiedź spóźniona też się liczy. Skany surowe dopasowują ją do sondy jeszcze
+Odpowiedź spóźniona też się liczy. Skany surowe i `-sU` przyjmują ją jeszcze
 długo po timeoucie (dziesięciokrotność timeoutu, najwyżej 10 s). `-sT` nie
 może, bo po timeoucie gniazdo jest już zamknięte.
 

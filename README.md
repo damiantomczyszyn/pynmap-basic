@@ -6,7 +6,7 @@ w C do porównania.
 
 ```
 $ sudo python3 -m pynmap -sS -T4 --reason -n -p 1-1100,3306 10.99.0.2
-Starting pynmap-basic 0.2.0 ( https://github.com/damiantomczyszyn/pynmap-basic ) at 2026-12-24 20:17 UTC
+Starting pynmap-basic 0.3.0 ( https://github.com/damiantomczyszyn/pynmap-basic ) at 2026-12-24 20:17 UTC
 pynmap-basic scan report for 10.99.0.2
 Host is up, received arp-response (0.00017s latency).
 Not shown: 1006 filtered tcp ports (no-response), 4 filtered tcp ports (admin-prohibited), 88 closed tcp ports (reset)
@@ -53,10 +53,10 @@ Można też zainstalować polecenie `pynmap` przez `pip install -e .`
 
 ### Uprawnienia
 
-Bez uprawnień działają `-sT` i wykrywanie hostów przez `connect()`. Skany
-surowymi pakietami i ARP wymagają Linuksa oraz `CAP_NET_RAW`, czyli `sudo`
-albo polecenia poniżej. Bez podanego typu skanu program sam wybiera: `-sS`
-z uprawnieniami, `-sT` bez nich.
+Bez uprawnień działają `-sT`, `-sU` i wykrywanie hostów przez `connect()`.
+Skany surowymi pakietami i ARP wymagają Linuksa oraz `CAP_NET_RAW`, czyli
+`sudo` albo polecenia poniżej. Bez podanego typu skanu program sam wybiera:
+`-sS` z uprawnieniami, `-sT` bez nich.
 
 ```bash
 sudo setcap cap_net_raw+ep "$(readlink -f "$(which python3)")"
@@ -68,11 +68,11 @@ będzie mógł otwierać surowe sockety. Na maszynie współdzielonej lepsze jes
 
 ### Windows i macOS
 
-| | `-sT` | wykrywanie hostów | skany surowe (`-sS`, `-sA`, …) |
+| | `-sT` i `-sU` | wykrywanie hostów | skany surowe (`-sS`, `-sA`, …) |
 |---|---|---|---|
-| Linux | działa | ARP, ICMP i TCP; bez uprawnień `connect()` | z `CAP_NET_RAW` |
-| Windows | działa | ARP w sieci lokalnej, dalej `connect()` | **niedostępne** |
-| macOS | działa | `connect()` | **niedostępne** |
+| Linux | działają | ARP, ICMP i TCP; bez uprawnień `connect()` | z `CAP_NET_RAW` |
+| Windows | działają | ARP w sieci lokalnej, dalej `connect()` | **niedostępne** |
+| macOS | działają | `connect()` | **niedostępne** |
 
 Poza Linuksem skany surowe od razu odmawiają, z podaniem powodu. Uprawnienia
 administratora nic tu nie zmieniają: Windows blokuje wysyłanie segmentów TCP
@@ -91,7 +91,7 @@ tyle nie czeka i zamknięty port wychodziłby jako `filtered`. Wymaga to Windows
 10 1709 lub nowszego; na starszym zamknięte porty mogą wyglądać na filtrowane.
 
 CI sprawdza to na prawdziwym Windowsie i macOS. Jeśli u Ciebie wynik się nie
-zgadza, uruchom diagnostykę. Mierzy, co system zgłasza dla `connect()`,
+zgadza, uruchom diagnostykę. Mierzy, co system zgłasza dla `connect()` i UDP,
 i skanuje na `localhost` porty, których stan sama ustawiła:
 
 ```bash
@@ -119,6 +119,9 @@ python3 -m pynmap -sT -p 1-1000 --open -T4 192.168.1.0/24
 # jeden host, wszystkie porty
 python3 -m pynmap -sT -p- 192.168.1.10
 
+# usługi UDP: DNS, SNMP, mDNS, CoAP, KNX, żarówki i gniazdka Wi-Fi
+python3 -m pynmap -sU -F 192.168.1.10
+
 # delikatnie: urządzenie IoT, które gubi się przy szybkim skanie
 python3 -m pynmap -sT -F --max-rate 20 192.168.1.42
 
@@ -132,10 +135,10 @@ sudo python3 -m pynmap -sS -oA raport 192.168.1.10
 | Grupa | Opcje |
 |---|---|
 | Cele | `10.0.0.1`, `10.0.0.0/24`, `10.0.0-3.1-50`, `nazwa.pl/28`, `-iL`, `--exclude`, `--excludefile`, `-6`, `-n`, `-R`, `--resolve-all` |
-| Wykrywanie hostów | `-sn`, `-sL`, `-Pn`, `-PE`, `-PP`, `-PS`, `-PA`, `--disable-arp-ping` |
-| Typ skanu | `-sS`, `-sT`, `-sA`, `-sW`, `-sF`, `-sN`, `-sX`, `-sM`, `--scanflags` |
-| Porty | `-p`, `-F`, `--top-ports`, `--exclude-ports`, `-r` |
-| Tempo | `-T0`…`-T5`, `--min-rate`, `--max-rate`, `--max-retries`, `--host-timeout`, `--scan-delay`, `--max-scan-delay`, `--{initial,min,max}-rtt-timeout`, `--{min,max}-parallelism`, `--{min,max}-hostgroup` |
+| Wykrywanie hostów | `-sn`, `-sL`, `-Pn`, `-PE`, `-PP`, `-PS`, `-PA`, `-PU`, `--disable-arp-ping` |
+| Typ skanu | `-sS`, `-sT`, `-sU`, `-sA`, `-sW`, `-sF`, `-sN`, `-sX`, `-sM`, `--scanflags`; `-sU` można łączyć z jednym skanem TCP |
+| Porty | `-p 22,80-90`, `-p T:22,U:53`, `-p ssh,http*`, `-F`, `--top-ports`, `--exclude-ports`, `-r` |
+| Tempo | `-T0`…`-T5`, `--min-rate`, `--max-rate`, `--max-retries`, `--host-timeout`, `--scan-delay`, `--max-scan-delay`, `--{initial,min,max}-rtt-timeout`, `--{min,max}-parallelism`, `--{min,max}-hostgroup`, `--defeat-icmp-ratelimit` |
 | Pakiety | `-g`, `-S`, `--ttl` |
 | Wyjście | `--open`, `--reason`, `-v`, `-oN`, `-oG`, `-oX`, `-oJ`, `-oA`, `--append-output` |
 
@@ -144,22 +147,55 @@ Opis każdej: `python3 -m pynmap --help`. Znaczenie stanów i powodów:
 
 **Baza usług.** Nazwy usług i kolejność `--top-ports` pochodzą z pliku
 `nmap-services`, jeśli w systemie jest nmap, a bez niego z wbudowanej listy
-176 portów. Plik nmapa nie jest częścią tego repozytorium, bo ma własną
+176 portów TCP i 102 UDP. Plik nmapa nie jest częścią tego repozytorium, bo ma własną
 licencję. Inny plik można wskazać opcją `--services`. Nazwy producentów kart
 sieciowych też pochodzą z plików systemowych, a bez nich przy adresie MAC jest
 `(Unknown)`.
 
 ---
 
+## Skan UDP
+
+W TCP za zamknięty i otwarty port odpowiada jądro. W UDP jest inaczej, i stąd
+trzy rzeczy, które warto wiedzieć przed pierwszym `-sU`.
+
+**Nie wymaga uprawnień**, także na Windowsie i macOS. nmap wysyła tu surowe
+pakiety, więc potrzebuje roota albo Npcapa. Zwykłe gniazdo UDP dostaje od
+systemu błąd ICMP, który wywołało, i to wystarcza.
+
+**`open|filtered` znaczy „cisza".** Port milczy, bo firewall wyrzucił pytanie
+albo usługa go nie zrozumiała. Żeby tego drugiego było jak najmniej, 49 portów
+dostaje pytanie we własnym protokole (`udp_payloads.py`): od DNS i SNMP, przez
+VPN-y, po KNX, CoAP oraz sprzęt Kasa, Tapo, WiZ, LIFX, Xiaomi i Yeelight.
+
+**Bywa powolny, i tego nie da się obejść.** Linux wysyła jednemu odbiorcy jeden
+błąd ICMP na sekundę, więc 1000 zamkniętych portów to kwadrans. Program mówi
+wtedy, ile zostało. Porty milczące niczego nie kosztują, a otwarte widać od razu.
+
+nmap w takiej sytuacji zgaduje, a `pynmap` czeka, aż cel będzie miał z czego
+odpowiedzieć (`icmp_budget.py`). Host z dwunastoma usługami i domyślnym limitem
+Linuksa, `-sU -F`:
+
+| | nmap 7.94 `-T3` | nmap 7.94 `-T4` | pynmap `-T4` |
+|---|---|---|---|
+| zamknięte porty podane jako `open\|filtered` | 39 z 87 | 30 z 87 | **0 z 87** |
+| znalezione usługi | 11 | 11 | 12 |
+| czas | 45 s | 55 s | 83 s |
+
+Jeśli liczą się tylko otwarte porty, `--defeat-icmp-ratelimit` kończy w dwie
+sekundy, a resztę opisuje uczciwie jako `closed|filtered`.
+
+---
+
 ## Zgodność z nmapem
 
-`ci/nmap_diff.py` stawia odizolowaną sieć z hostem, którego porty zachowują
-się na rozmaite sposoby (usługi, RST, DROP, osiem rodzajów REJECT), uruchamia
-nmapa i pynmap **tymi samymi poleceniami** i porównuje wyniki `-oX`: stan
-i powód każdego portu, wykryte hosty, rozwinięte cele i listy portów oraz czas.
-Sprawdza też nasz XML ze schematem nmapa (`nmap.dtd`).
+`ci/nmap_diff.py` stawia odizolowaną sieć z hostem, którego porty TCP i UDP
+zachowują się na rozmaite sposoby (usługi, odmowy, DROP, osiem rodzajów
+REJECT), uruchamia nmapa i pynmap **tymi samymi poleceniami** i porównuje wyniki
+`-oX`: stan i powód każdego portu, wykryte hosty, rozwinięte cele i listy portów
+oraz czas. Sprawdza też nasz XML ze schematem nmapa (`nmap.dtd`).
 
-**32 z 32 scenariuszy zgodne**, zarówno z nmapem 7.94, jak i 7.98. Test chodzi
+**47 z 47 scenariuszy zgodnych**, zarówno z nmapem 7.94, jak i 7.98. Test chodzi
 w CI, a skan wyraźnie wolniejszy niż w nmapie też go oblewa.
 
 | Skan (czas w sekundach) | nmap | pynmap |
@@ -168,9 +204,15 @@ w CI, a skan wyraźnie wolniejszy niż w nmapie też go oblewa.
 | `-sS -T3`, 100 cichych portów, bez pingu | 21,1 | 21,0 |
 | `-sn` na `/24` (ARP) | 1,9 | 1,2 |
 | `-sS -p 1-1000 --open -T4` na `/24` | 5,4 | 4,6 |
+| `-sU -T4`, 140 portów, cel bez limitu ICMP | 1,4 | 1,8 |
 
 Świadome różnice:
 
+- `-sU` nie zgaduje na celach z limitem ICMP (tabela wyżej) i działa bez roota,
+- na `-PU` każdy błąd ICMP od samego celu dowodzi, że host żyje; nmap uznaje
+  tylko dwa kody,
+- na odpowiedź czekamy co najmniej 10 ms dłużej, niż wynosi RTT; nmap na bardzo
+  równym łączu nie zostawia żadnego zapasu,
 - port, który przyjmuje połączenie i od razu je zrywa, jest w `-sT` otwarty
   (nmap pisze „Strange read error" i ponawia),
 - `--max-rate` nie pozwala nadrabiać dłuższej ciszy jedną serią pakietów,
@@ -213,10 +255,13 @@ pynmap/
   engine.py        kolejki, retransmisje, tempo                <- scan_engine.cc
   timing.py        estymator RTT, okno zatłoczenia             <- timing.cc
   scan_connect.py  -sT przez nieblokujące connect()            <- scan_engine_connect.cc
+  scan_udp.py      -sU przez zwykłe gniazda                    <- scan_engine_raw.cc
+  icmp_budget.py   -sU: kiedy cisza coś znaczy                 (nmap tego nie ma)
+  udp_payloads.py  -sU: o co zapytać który port                <- payload.cc
   scan_raw.py      -sS -sA -sW -sF -sN -sX -sM                 <- scan_engine_raw.cc
   tcpip.py bpf.py  budowanie i czytanie pakietów, filtr jądra  <- tcpip.cc, libnetutil/
   output.py        ekran, -oN, -oG, -oX, -oJ                   <- output.cc
-  ports.py services.py vendors.py constants.py winsock.py
+  scan_socket.py ports.py services.py vendors.py constants.py winsock.py
 
 c_reference/       silnik -sT w C11, do porównania
 ci/                porównanie z nmapem, skan kontenerów, diagnostyka systemu
@@ -268,9 +313,9 @@ usług w kontenerach oraz kompilację wersji C z AddressSanitizerem.
 
 ## Czego tu nie ma
 
-- skanu UDP (`-sU`), SCTP i protokołów IP, idle scanu,
 - wykrywania wersji (`-sV`) i systemu (`-O`), skryptów NSE,
-- IPv6 w skanach surowych (`-sT` obsługuje oba protokoły),
+- skanu SCTP i protokołów IP, idle scanu,
+- IPv6 w skanach surowych (`-sT` i `-sU` obsługują oba protokoły),
 - skanów surowych poza Linuksem,
 - fragmentacji, wabików i innych technik unikania wykrycia.
 
@@ -295,6 +340,6 @@ nmap ma własną licencję (NPSL): [nmap.org/npsl](https://nmap.org/npsl/).
 - `https://github.com/nmap/nmap` — źródła nmapa
 - `https://nmap.org/book/man-port-scanning-techniques.html` — techniki skanowania
 - `https://nmap.org/book/man-performance.html` — timing i wydajność
-- RFC 9293 (TCP), RFC 792 (ICMP), RFC 826 (ARP)
+- RFC 9293 (TCP), RFC 768 (UDP), RFC 792 (ICMP), RFC 826 (ARP)
 - RFC 6298 — algorytm RTO w TCP (Jacobson/Karels)
 - RFC 5681 — slow start i congestion avoidance
