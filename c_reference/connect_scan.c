@@ -45,6 +45,7 @@
 #define MIN_RTT_TIMEOUT_US      100000L     /* 100 ms  */
 #define MAX_RTT_TIMEOUT_US    10000000L     /* 10 s    */
 #define INITIAL_RTT_TIMEOUT_US 1000000L     /* 1 s     */
+#define MIN_RTT_SLACK_US         10000L     /* 10 ms   */
 #define MAX_RETRANSMISSIONS         10     /* sufit, nie cel: patrz tryno_limit() */
 #define RATE_LIMIT_WAIT_US     1000000L     /* pauza przed pierwszą retransmisją */
 #define MAX_WAIT_US            1000000L     /* najdłuższy pojedynczy sen pętli   */
@@ -201,6 +202,19 @@ static void timeout_adjust(struct timeout_info *to, long delta)
     to->timeout = box_l(MIN_RTT_TIMEOUT_US, MAX_RTT_TIMEOUT_US, to->timeout);
 }
 
+/*
+ * Ile czekać na odpowiedź: co najmniej 10 ms ponad RTT. Na równym łączu
+ * wariancja spada prawie do zera i bez zapasu byle drgnienie udaje stratę.
+ */
+static long probe_timeout(const struct timeout_info *to)
+{
+    long with_slack = to->srtt + MIN_RTT_SLACK_US;
+
+    if (with_slack > MAX_RTT_TIMEOUT_US)
+        with_slack = MAX_RTT_TIMEOUT_US;
+    return to->timeout > with_slack ? to->timeout : with_slack;
+}
+
 /* ------------------------------------------------------------------ */
 /* Okno zatłoczenia — odpowiednik ultra_timing_vals                    */
 /* ------------------------------------------------------------------ */
@@ -296,36 +310,18 @@ struct retry {
 };
 
 /*
- * Kolejka FIFO na buforze cyklicznym. Port jest w niej najwyżej raz, z jednym
- * wyjątkiem: ponawiany port zdejmujemy dopiero po wysłaniu sondy, a ta może
- * od razu wrócić do kolejki. Stąd jedno miejsce zapasu. W Pythonie to po
- * prostu OrderedDict.
+ * Stos portów do ponowienia. Najpierw idą te, które zamilkły ostatnio, jak
+ * w nmapie: gdy cel limituje odpowiedzi, lepiej drążyć kilka portów, niż każdemu
+ * po kolei zmarnować próbę. Miejsca wystarcza, bo port jest na nim najwyżej raz.
  */
-struct retry_queue {
+struct retry_stack {
     struct retry *items;
-    int           capacity;
-    int           head;
     int           count;
 };
 
-static void rq_push(struct retry_queue *q, int port, int tryno)
+static void push_retry(struct retry_stack *stack, struct retry item)
 {
-    struct retry *slot = &q->items[(q->head + q->count) % q->capacity];
-
-    slot->port = port;
-    slot->tryno = tryno;
-    q->count++;
-}
-
-static struct retry rq_front(const struct retry_queue *q)
-{
-    return q->items[q->head];
-}
-
-static void rq_pop(struct retry_queue *q)
-{
-    q->head = (q->head + 1) % q->capacity;
-    q->count--;
+    stack->items[stack->count++] = item;
 }
 
 /* ------------------------------------------------------------------ */
@@ -521,8 +517,8 @@ struct scanner {
     int                 probe_capacity;
     int                 in_flight;
 
-    struct retry_queue  waiting;        /* przysługuje im kolejna próba */
-    struct retry_queue  bench;          /* próby wyczerpane, chyba że limit wzrośnie */
+    struct retry_stack  waiting;        /* przysługuje im kolejna próba */
+    struct retry_stack  bench;          /* próby wyczerpane, chyba że limit wzrośnie */
     int                 max_retries;
     int                 max_successful_tryno;
     int                 max_tryno_sent;
@@ -619,23 +615,24 @@ static bool is_self_connected(int fd)
 /* Sonda bez odpowiedzi. Okna nie ruszamy: cisza to zwykle firewall. */
 static void handle_silence(struct scanner *sc, struct probe *p)
 {
-    struct retry_queue *q = p->tryno < tryno_limit(sc) ? &sc->waiting : &sc->bench;
+    struct retry item = { p->port, p->tryno };
 
     sc->timing.replies_expected++;
-    rq_push(q, p->port, p->tryno);
+    push_retry(p->tryno < tryno_limit(sc) ? &sc->waiting : &sc->bench, item);
     close_probe(sc, p);
 }
 
 /* Odpowiedziała dopiero dalsza próba, więc ciche porty dostają kolejną szansę */
 static void raise_tryno_limit(struct scanner *sc, int tryno)
 {
-    sc->max_successful_tryno = tryno;
-    for (int n = sc->bench.count; n > 0; n--) {
-        struct retry item = rq_front(&sc->bench);
+    int benched = sc->bench.count;
 
-        rq_pop(&sc->bench);
-        rq_push(item.tryno < tryno_limit(sc) ? &sc->waiting : &sc->bench,
-                item.port, item.tryno);
+    sc->max_successful_tryno = tryno;
+    sc->bench.count = 0;
+    for (int i = 0; i < benched; i++) {
+        struct retry item = sc->bench.items[i];
+
+        push_retry(item.tryno < tryno_limit(sc) ? &sc->waiting : &sc->bench, item);
     }
 }
 
@@ -742,7 +739,7 @@ static bool send_probes(struct scanner *sc)
             return false;
 
         if (sc->waiting.count > 0) {
-            struct retry item = rq_front(&sc->waiting);
+            struct retry item = sc->waiting.items[sc->waiting.count - 1];
 
             /* Pierwsza sonda o nowym numerze próby czeka sekundę: cel, który
              * limituje odpowiedzi, odzyska w tym czasie prawo do kolejnej. */
@@ -751,9 +748,12 @@ static bool send_probes(struct scanner *sc)
                 sc->hold_until = now_us() + RATE_LIMIT_WAIT_US;
                 return false;
             }
-            if (!launch_probe(sc, item.port, item.tryno + 1))
+            /* Zdejmujemy PRZED wysłaniem, bo sonda może od razu wrócić na stos */
+            sc->waiting.count--;
+            if (!launch_probe(sc, item.port, item.tryno + 1)) {
+                sc->waiting.count++;
                 return false;
-            rq_pop(&sc->waiting);
+            }
         } else if (sc->next_port_idx < sc->port_count) {
             if (!launch_probe(sc, sc->ports[sc->next_port_idx], 0))
                 return false;
@@ -773,8 +773,8 @@ static int64_t next_event_at(const struct scanner *sc, int64_t now)
     if (sc->hold_until > now && sc->hold_until < wake)
         wake = sc->hold_until;
     for (int i = 0; i < sc->probe_capacity; i++)
-        if (sc->probes[i].fd >= 0 && sc->probes[i].sent_at + sc->to.timeout < wake)
-            wake = sc->probes[i].sent_at + sc->to.timeout;
+        if (sc->probes[i].fd >= 0 && sc->probes[i].sent_at + probe_timeout(&sc->to) < wake)
+            wake = sc->probes[i].sent_at + probe_timeout(&sc->to);
     return wake > now ? wake : now;
 }
 
@@ -817,7 +817,7 @@ static void expire_probes(struct scanner *sc)
     int64_t now = now_us();
 
     for (int i = 0; i < sc->probe_capacity; i++)
-        if (sc->probes[i].fd >= 0 && sc->probes[i].sent_at + sc->to.timeout <= now)
+        if (sc->probes[i].fd >= 0 && sc->probes[i].sent_at + probe_timeout(&sc->to) <= now)
             handle_silence(sc, &sc->probes[i]);
 }
 
@@ -844,7 +844,7 @@ static void scanner_free(struct scanner *sc)
 /* Porty są już wczytane. Zwraca false, gdy zabrakło pamięci. */
 static bool scanner_init(struct scanner *sc)
 {
-    const size_t n = (size_t)sc->port_count + 1;    /* +1: patrz retry_queue */
+    const size_t n = (size_t)sc->port_count;
     int max_sockets = max_sockets_allowed();
 
     sc->probe_capacity = max_sockets < sc->port_count ? max_sockets : sc->port_count;
@@ -857,7 +857,6 @@ static bool scanner_init(struct scanner *sc)
         sc->results == NULL || sc->result_index == NULL)
         return false;
 
-    sc->waiting.capacity = sc->bench.capacity = sc->port_count + 1;
     for (int i = 0; i < sc->probe_capacity; i++)
         sc->probes[i].fd = -1;
     for (int i = 0; i < sc->port_count; i++) {
