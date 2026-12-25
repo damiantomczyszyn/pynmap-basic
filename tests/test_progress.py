@@ -9,9 +9,10 @@ import time
 import pytest
 from simnet import SimNet, UdpHost, closed
 
-from pynmap import progress
+from pynmap import engine, progress
 from pynmap.constants import ScanType
 from pynmap.progress import Progress, keyboard
+from pynmap.targets import Target
 from pynmap.timing import TIMING_TEMPLATES
 
 
@@ -99,6 +100,14 @@ def test_long_scan_speaks_up_only_with_verbose(verbose, shown):
     assert [second for second in done if screen.at(second, done[second])] == shown
 
 
+def test_missed_forecast_is_corrected():
+    """Zmiana o 35 s to za mało przy tysiącu, chyba że zapowiedziany koniec już minął."""
+    screen = Screen(verbose=True)
+    assert screen.at(30, 0.03)
+    assert screen.at(990, 990 / 1035) == []
+    assert screen.at(1001, 1001 / 1035)
+
+
 def test_verbose_is_quiet_about_what_ends_soon():
     screen = Screen(verbose=True)
     assert [second for second in range(1, 60) if screen.at(second, second / 59)] == []
@@ -132,7 +141,9 @@ def test_forecast_of_a_steady_scan():
     assert all(total == pytest.approx(10, abs=1.5) for elapsed, total in seen if elapsed > 1)
 
 
-def test_finished_hosts_count_too():
+def test_finished_hosts_count_too(monkeypatch):
+    """A czekające w kolejce, bo naraz skanujemy ograniczoną liczbę, jeszcze nie."""
+    monkeypatch.setattr(engine, "MAX_ACTIVE_HOSTS", 2)
     net = SimNet(lambda probe: closed(0.01))
     seen = _forecasts(net, [f"10.0.0.{n}" for n in range(1, 9)], ports=list(range(1, 101)),
                       max_rate=100, timing=TIMING_TEMPLATES[4], randomize_ports=False)
@@ -148,6 +159,13 @@ def test_forecast_for_a_target_with_an_icmp_limit():
     assert net.elapsed > 80
     late = [total for elapsed, total in seen if elapsed > 20]
     assert all(total == pytest.approx(net.elapsed, rel=0.25) for total in late)
+
+
+def test_repeated_questions_do_not_exceed_the_whole():
+    """Pingi czasowe i ponowienia po limicie ICMP też liczą się jako wysłane sondy."""
+    host = SimNet(lambda probe: None).scanner_for(ports=[1, 2])._make_host(Target(ip="10.0.0.1"))
+    host.probes_sent = 100
+    assert host.completion() == 0.9999
 
 
 def test_scan_without_progress_sleeps_longer():

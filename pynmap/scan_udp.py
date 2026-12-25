@@ -37,6 +37,7 @@ from .scan_socket import SHARED_UDP_SOURCE_PORT, SocketScanner
 from .targets import Target
 from .tcpip import icmp_error_reason, icmpv6_error_reason
 from .timing import ScanPerformanceVars
+from .trace import RECEIVED, SENT
 from .udp_payloads import payloads_for
 
 _OPEN = (PortState.OPEN, Reason.UDPRESPONSE)
@@ -123,6 +124,8 @@ class UdpScanner(SocketScanner):
             code = _send(sock, payload)
             if code:
                 break
+            if self.opts.trace:
+                self.opts.trace.datagram(SENT, sock, len(payload))
         if code in _BUSY:
             sock.close()
             return Launch.DEFERRED
@@ -166,6 +169,10 @@ class UdpScanner(SocketScanner):
             if code and code not in _SOCKET_ERRORS:
                 return                           # fałszywy alarm albo błąd nie o porcie
             state, reason = _SOCKET_ERRORS[code] if code else _OPEN
+        if self.opts.trace and (icmp or code):
+            self.opts.trace.icmp_error(probe.sock, reason, icmp and icmp[1], ttl)
+        elif self.opts.trace:
+            self.opts.trace.datagram(RECEIVED, probe.sock, len(reply), ttl)
         self._answer(host, probe, state, reason, now, reason_ttl=ttl)
         if reply and not probe.ping:
             host.portlist.results[probe.port].reply = reply[:MAX_KEPT_REPLY]

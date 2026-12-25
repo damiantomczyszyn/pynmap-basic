@@ -25,6 +25,27 @@ są te 24, bo ktoś je celowo zablokował.
 - hosta nie ma, a użyto `-Pn`, więc nikt tego nie sprawdził,
 - blokuje coś po naszej stronie: lokalny firewall, VPN, proxy.
 
+### Zobacz to sam
+
+`--packet-trace` pokazuje każdy pakiet. Trzy porty i trzy różne historie: 22 jest
+otwarty, 81 ktoś odrzuca regułą `REJECT`, a 100 regułą `DROP`:
+
+```
+$ sudo python3 -m pynmap -sS -Pn -n -r -p 22,81,100 --packet-trace 198.18.99.2
+SENT (0.0007s) TCP 198.18.99.1:50709 > 198.18.99.2:22 S ttl=64 id=9270 iplen=44  seq=710881630 win=1024 <mss 1460>
+SENT (0.0010s) TCP 198.18.99.1:50709 > 198.18.99.2:81 S ttl=64 id=1254 iplen=44  seq=3123755179 win=1024 <mss 1460>
+SENT (0.0011s) TCP 198.18.99.1:50709 > 198.18.99.2:100 S ttl=64 id=30747 iplen=44  seq=1885043513 win=1024 <mss 1460>
+RCVD (0.0012s) TCP 198.18.99.2:22 > 198.18.99.1:50709 SA ttl=64 id=0 iplen=44  seq=1339606809 win=64240 <mss 1460>
+RCVD (0.0013s) ICMP [198.18.99.2 > 198.18.99.1 Communication administratively prohibited by filtering (type=3/code=13) ] IP [ttl=64 id=49883 iplen=72 ]
+SENT (1.1031s) TCP 198.18.99.1:50710 > 198.18.99.2:100 S ttl=64 id=4415 iplen=44  seq=2412132141 win=1024 <mss 1460>
+```
+
+`S` to SYN, `SA` to SYN/ACK, czyli „tu ktoś słucha". Na port 100 idzie drugie
+pytanie, z nowego portu źródłowego, bo pierwsze mogło po prostu zginąć. Po drugiej
+ciszy port zostaje `filtered`.
+
+Bez uprawnień (`-sT`, `-sU`) pakietów nie widać, tylko próby połączeń i ich wyniki.
+
 ---
 
 ## 2. Connect scan (`-sT`)

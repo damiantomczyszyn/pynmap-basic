@@ -135,6 +135,9 @@ python3 -m pynmap -sT -F --max-rate 20 192.168.1.42
 # co przepuszcza firewall
 sudo python3 -m pynmap -sA -p 1-1024 --reason 192.168.1.1
 
+# każdy wysłany i odebrany pakiet, do nauki
+sudo python3 -m pynmap -sS -p 22,80 --packet-trace 192.168.1.1
+
 # raport dla innych narzędzi, np. ndiff albo python-libnmap
 sudo python3 -m pynmap -sS -oA raport 192.168.1.10
 ```
@@ -148,7 +151,7 @@ sudo python3 -m pynmap -sS -oA raport 192.168.1.10
 | Usługi i wersje | `-sV`, `--version-intensity`, `--version-light`, `--version-all`, `--version-trace`, `--allports`, `--versiondb`, `--versiondb-add` |
 | Tempo | `-T0`…`-T5`, `--min-rate`, `--max-rate`, `--max-retries`, `--host-timeout`, `--scan-delay`, `--max-scan-delay`, `--{initial,min,max}-rtt-timeout`, `--{min,max}-parallelism`, `--{min,max}-hostgroup`, `--defeat-icmp-ratelimit` |
 | Pakiety | `-g`, `-S`, `--ttl` |
-| Postęp | Enter w trakcie skanu, `--stats-every`, `--noninteractive` |
+| Podgląd | Enter w trakcie skanu, `--stats-every`, `--noninteractive`, `--packet-trace` |
 | Wyjście | `--open`, `--reason`, `-v`, `-oN`, `-oG`, `-oX`, `-oJ`, `-oA`, `--append-output` |
 
 Opis każdej: `python3 -m pynmap --help`. Znaczenie stanów i powodów:
@@ -225,9 +228,10 @@ zachowują się na rozmaite sposoby (usługi, odmowy, DROP, osiem rodzajów
 REJECT), uruchamia nmapa i pynmap **tymi samymi poleceniami** i porównuje wyniki
 `-oX`: stan i powód każdego portu, wykryte hosty, rozwinięte cele i listy portów
 oraz czas. Drugi host udaje 250 usług, dla których porównywane jest wszystko, co
-`-sV` o nich mówi. Test sprawdza też nasz XML ze schematem nmapa (`nmap.dtd`).
+`-sV` o nich mówi. Test sprawdza też ślad pakietów i nasz XML ze schematem nmapa
+(`nmap.dtd`).
 
-**51 z 51 scenariuszy zgodnych**, zarówno z nmapem 7.94, jak i 7.98. Test chodzi
+**53 z 53 scenariuszy zgodnych**, zarówno z nmapem 7.94, jak i 7.98. Test chodzi
 w CI, a skan wyraźnie wolniejszy niż w nmapie też go oblewa.
 
 | Skan (czas w sekundach) | nmap | pynmap |
@@ -290,6 +294,7 @@ pynmap/
   engine.py        kolejki, retransmisje, tempo                <- scan_engine.cc
   timing.py        estymator RTT, okno zatłoczenia             <- timing.cc
   progress.py      Enter, --stats-every: postęp i prognoza     <- timing.cc, nmap_tty.cc
+  trace.py         --packet-trace                              <- tcpip.cc, netutil.cc
   scan_connect.py  -sT przez nieblokujące connect()            <- scan_engine_connect.cc
   scan_udp.py      -sU przez zwykłe gniazda                    <- scan_engine_raw.cc
   icmp_budget.py   -sU: kiedy cisza coś znaczy                 (nmap tego nie ma)

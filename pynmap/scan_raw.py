@@ -66,6 +66,7 @@ from .tcpip import (
     random_seq,
 )
 from .timing import ScanPerformanceVars
+from .trace import RECEIVED, SENT
 
 
 @dataclass(frozen=True)
@@ -314,6 +315,8 @@ class RawScanner(UltraScan):
         except OSError as exc:
             return self._send_failed(host, port, exc)
         host.register_sent(probe, probe.sent_at)
+        if self.opts.trace:
+            self.opts.trace.packet(SENT, packet)
         return Launch.SENT
 
     def _send_failed(self, host: HostScanStats, port: int, exc: OSError) -> Launch:
@@ -337,7 +340,10 @@ class RawScanner(UltraScan):
                     data = key.fileobj.recv(RECV_BUFSIZE)
                 except OSError:
                     break   # zwykle BlockingIOError: bufor opróżniony
-                key.data(data, clock())
+                now = clock()
+                if self.opts.trace:
+                    self.opts.trace.packet(RECEIVED, data)
+                key.data(data, now)
 
     def _probes_to(self, host: HostScanStats, port: int) -> list[Probe]:
         """Sondy TCP do danego portu, na które może przyjść odpowiedź."""

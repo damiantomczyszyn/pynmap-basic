@@ -211,6 +211,8 @@ class ConnectScanner(SocketScanner):
 
         probe = Probe(port=port, tryno=tryno, sent_at=clock(), sock=sock, ping=ping)
         code = sock.connect_ex(self._sockaddr(host.target, port))
+        if self.opts.trace:
+            self.opts.trace.connect(host.target.ip, port, code)
 
         if code in _NO_BUFFERS:
             sock.close()
@@ -245,7 +247,10 @@ class ConnectScanner(SocketScanner):
         super()._configure_socket(sock, host)
 
     def _ready(self, host: HostScanStats, probe: Probe, now: float) -> None:
-        self._handle_result(host, probe, read_connect_result(probe.sock), now)
+        code = read_connect_result(probe.sock)
+        if self.opts.trace and code is not None:
+            self.opts.trace.connect(host.target.ip, probe.port, code)
+        self._handle_result(host, probe, code, now)
 
     def _handle_result(
         self, host: HostScanStats, probe: Probe, code: int | None, now: float

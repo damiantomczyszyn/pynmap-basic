@@ -57,6 +57,7 @@ from .timing import (
     TimingTemplate,
     UltraTimingVals,
 )
+from .trace import PacketTrace
 
 # getrlimit istnieje tylko na Uniksach; na Windowsie bierzemy stałą
 try:  # pragma: no cover - zależne od systemu
@@ -134,6 +135,7 @@ class ScanOptions:
     on_slow: Callable[[str, int, float], None] | None = None
     # wołane kilka razy na sekundę z funkcją liczącą ułamek zrobionej pracy
     on_progress: Callable[[Callable[[], float]], None] | None = None
+    trace: PacketTrace | None = None       # --packet-trace
 
     def effective_max_retries(self) -> int:
         return self.timing.max_retries if self.max_retries is None else self.max_retries

@@ -39,6 +39,7 @@ from .services import ServiceDB, ServiceDBError
 from .session import Plan, run
 from .targets import TargetSpecError, iter_targets, read_target_file
 from .timing import TIMING_TEMPLATES, TimingTemplate
+from .trace import PacketTrace
 
 if TYPE_CHECKING:
     from .service_scan import VersionOptions
@@ -375,6 +376,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="pokaż tylko porty otwarte i być może otwarte")
     out.add_argument("--reason", dest="show_reason", action="store_true",
                      help="pokaż, skąd wiadomo, jaki jest stan")
+    out.add_argument("--packet-trace", action="store_true",
+                     help="pokazuj każdy wysłany i odebrany pakiet")
     out.add_argument("--stats-every", type=_positive_time, metavar="CZAS",
                      help="pokazuj postęp co tyle czasu (na żądanie: Enter)")
     out.add_argument("--noninteractive", action="store_true",
@@ -590,7 +593,8 @@ def build_version_options(args: argparse.Namespace) -> VersionOptions | None:
         probes=probes,
         intensity=args.version_intensity,
         all_ports=args.allports,
-        trace=(lambda text: print(text, file=sys.stderr)) if args.version_trace else None,
+        trace=(lambda text: print(text, file=sys.stderr))
+        if args.version_trace or args.packet_trace else None,
     )
 
 
@@ -780,8 +784,10 @@ def _main(argv: list[str]) -> int:
             check_raw_access(scan.scan_type)     # przed wykrywaniem hostów, nie po nim
     plan = build_plan(args, scans)
     plan.progress = build_progress(args)
+    trace = PacketTrace() if args.packet_trace else None
     for scan in (opts, *scans):
         scan.on_progress = plan.progress.tick
+        scan.trace = trace
     targets = collect_targets(args)
 
     outputs = Outputs(args, services)

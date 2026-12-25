@@ -48,6 +48,7 @@ from .scan_raw import RawScanner
 from .scan_udp import UdpScanner
 from .targets import Target, ask_in_background
 from .tcpip import build_icmp_query, get_source_address, random_seq
+from .trace import RECEIVED, SENT
 from .winsock import arp_lookup, best_route
 
 
@@ -265,14 +266,17 @@ class ArpPing(_StopAtFirstAnswer, UltraScan):
 
     def _launch(self, host, port, tryno, ping=False):
         probe = Probe(port=port, tryno=tryno, sent_at=clock(), ping=ping)
+        request = build_arp_request(self._mac, host.source_ip, host.target.ip)
         try:
-            self._sock.send(build_arp_request(self._mac, host.source_ip, host.target.ip))
+            self._sock.send(request)
         except OSError as exc:
             if exc.errno in (errno.ENOBUFS, errno.EAGAIN):
                 return Launch.DEFERRED
             self._skip_host(host, f"ARP na {self.interface}: {exc.strerror or exc}")
             return Launch.HOST_LOST
         host.register_sent(probe, probe.sent_at)
+        if self.opts.trace:
+            self.opts.trace.arp(SENT, request)
         return Launch.SENT
 
     def _ping_score(self, port, state) -> int:
@@ -281,10 +285,13 @@ class ArpPing(_StopAtFirstAnswer, UltraScan):
     def _poll(self, timeout: float) -> None:
         while select.select([self._sock], [], [], timeout)[0]:
             timeout = 0.0
-            reply = parse_arp_reply(self._sock.recv(2048))
+            frame = self._sock.recv(2048)
+            reply = parse_arp_reply(frame)
             host = self._hosts.get(reply[0]) if reply else None
             if host is None:
                 continue
+            if self.opts.trace:
+                self.opts.trace.arp(RECEIVED, frame)
             # Odpowiedź ARP nie mówi, na którą próbę przyszła. Zakładamy
             # najnowszą: zawyżone RTT wydłużyłoby timeouty całego skanu.
             probes = host.find_probes(host.portlist.requested[0])

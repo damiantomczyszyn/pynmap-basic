@@ -20,6 +20,7 @@ import concurrent.futures
 import contextlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -290,6 +291,7 @@ def read_report(path: Path, what: str) -> dict:
           "targets" {adres: "cel"}
           "scanned" {port/protokół: "skanowany"} — z samej listy zamówionych portów
           "services" {port/protokół: wszystko, co wiadomo o usłudze}
+          "trace"    {wiersz z --packet-trace: "tak"}
     """
     root = ET.parse(path).getroot()
     if what == "scanned":
@@ -323,6 +325,19 @@ def read_report(path: Path, what: str) -> dict:
                     state.get("state"), state.get("reason"))
             result[address] = ports
     return result
+
+
+def trace_lines(output: str) -> dict:
+    """--packet-trace bez tego, co losowe: czasu, numerów i naszych portów. TTL losuje nmap."""
+    lines = {}
+    for line in output.splitlines():
+        if line.startswith(("SENT", "RCVD", "CONN")):
+            line = re.sub(r"\(\d+\.\d+s\)", "", line)
+            line = re.sub(r"\b(id|seq|ack)=\d+", r"\1=?", line)
+            line = re.sub(rf"({re.escape(SCANNER)}):\d+", r"\1:?", line)
+            line = re.sub(r"^(SENT.*ttl=)\d+", r"\1?", line)
+            lines[" ".join(line.split())] = "tak"
+    return lines
 
 
 def _service(port: ET.Element) -> dict:
@@ -376,12 +391,13 @@ class Scenario:
             times.append(time.perf_counter() - started)
             if problem:
                 return [f"{program[0]}: {problem}"], *[*times, 0.0][:2]
-            reports.append(path)
-        problems = differences(*(read_report(path, self.what) for path in reports))
+            reports.append(trace_lines(done.stdout + done.stderr) if self.what == "trace"
+                           else read_report(path, self.what))
+        problems = differences(*reports)
         if problems:      # np. "Skipping 198.18.99.2 (...)", czego w XML-u nie widać
             problems += [f"pynmap: {line}" for line in (done.stdout + done.stderr).splitlines()
                          if line.startswith(("Skipping", "Skan przerwany", "Uwaga", "pynmap:"))]
-        problems += invalid_xml(reports[1])
+        problems += invalid_xml(path)
         # Zapas na start interpretera i losową kolejność. Poprzedni silnik
         # potrzebował na skan "syn" ponad dwóch minut.
         if times[1] > 2 * times[0] + 3:
@@ -473,6 +489,8 @@ SCENARIOS = [
         "services"),
     Scenario("usługi udp", f"-sU {VERSIONS} --version-intensity 1 -p {UDP_SERVICES} "
                            f"{SERVICE_HOST}", "services"),
+    Scenario("ślad pakietów", f"-sS -T4 -p 22,81,100,200-206 --packet-trace {TARGET}", "trace"),
+    Scenario("ślad połączeń", f"-sT -T4 -Pn -p 22,81,201 --packet-trace {TARGET}", "trace"),
     Scenario("lista celów", f"-sL {NETWORK}/28 198.18.98-99.7,30-32 --exclude {NETWORK}/30",
              "targets"),
     Scenario("porty domyślne", "-sS 127.0.0.1", "scanned"),
