@@ -193,6 +193,20 @@ jobs:
 
           cat scan-summary.md >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Rozpoznanie usług (-sV) wbudowaną bazą
+        run: |
+          NGINX="${{ steps.targets.outputs.nginx }}"
+          REDIS="${{ steps.targets.outputs.redis }}"
+          python3 -m pynmap -sT -sV -T4 -n -p 80,6379 --versiondb pynmap/service-probes \
+            "$NGINX" "$REDIS" | tee /tmp/sv.txt
+          grep -E '^80/tcp +open +http +nginx [0-9]' /tmp/sv.txt
+          grep -E '^6379/tcp +open +redis +Redis .*[0-9]' /tmp/sv.txt
+
+          echo "### Usługi i ich wersje (\`-sV\`)" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^(PORT|[0-9]+/tcp +open)' /tmp/sv.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
       - name: Porównanie wersji C z wersją Python na tych samych celach
         run: |
           NGINX="${{ steps.targets.outputs.nginx }}"

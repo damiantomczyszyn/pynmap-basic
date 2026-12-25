@@ -15,6 +15,7 @@ mówią tylko, że kod robi to, co autor uznał za zachowanie nmapa.
 
 from __future__ import annotations
 
+import base64
 import concurrent.futures
 import contextlib
 import json
@@ -30,6 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+NMAP_DATA = Path("/usr/share/nmap")
 
 NETNS = "pynmap-lab"
 OUTSIDE, INSIDE = "pynmap-lab0", "pynmap-lab1"
@@ -38,6 +40,10 @@ BROADCAST = "198.18.99.255"
 # Drugi host, z domyślnym w Linuksie limitem: jeden błąd ICMP na sekundę
 LIMITED_NETNS, LIMITED_OUTSIDE, LIMITED_INSIDE = "pynmap-lim", "pynmap-lim0", "pynmap-lim1"
 LIMITED_SCANNER, LIMITED = "198.18.97.1", "198.18.97.2"
+# Trzeci udaje kilkaset usług: na każdym porcie inna odpowiedź z tests/service_samples.py
+SERVICE_NETNS, SERVICE_OUTSIDE, SERVICE_INSIDE = "pynmap-srv", "pynmap-srv0", "pynmap-srv1"
+SERVICE_SCANNER, SERVICE_HOST = "198.18.96.1", "198.18.96.2"
+SILENT_PORT, FIRST_SERVICE_PORT = 30000, 30001
 
 # Najdłuższy scenariusz trwa w obu programach kilkanaście sekund
 TIME_LIMIT_S = 60
@@ -94,6 +100,85 @@ while True:
 """
 
 
+# Usługi do -sV. Każda to [protokół, port, zachowanie, dane w base64]:
+#   banner   przedstawia się od razu      reply    odpowiada na cokolwiek
+#   split    baner w dwóch częściach      late     baner po 3 s
+#   wrapped  rozłącza się od razu         hangup   rozłącza się po pierwszym słowie
+#   silent   słucha i milczy              tls      jak reply, ale wewnątrz TLS
+# Poza milczącą każda rozłącza się po pierwszym pytaniu, żeby nierozpoznane nie
+# kosztowały kilkunastu timeoutów.
+SERVICES = """
+import asyncio, base64, json, ssl, sys
+services = json.load(sys.stdin)
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain(sys.argv[1])
+class Datagrams(asyncio.DatagramProtocol):
+    def __init__(self, data): self.data = data
+    def connection_made(self, transport): self.transport = transport
+    def datagram_received(self, _data, peer): self.transport.sendto(self.data, peer)
+def handler(mode, data):
+    async def handle(reader, writer):
+        try:
+            if mode in ("banner", "split", "late"):
+                await asyncio.sleep(3 if mode == "late" else 0)
+                half = len(data) // 2 if mode == "split" else 0
+                writer.write(data[:half])
+                await asyncio.sleep(0.5 if half else 0)
+                writer.write(data[half:])
+                await reader.read(4096)
+            elif mode == "silent":
+                while await reader.read(4096): pass
+            elif mode != "wrapped" and await reader.read(4096) and mode != "hangup":
+                writer.write(data)
+                await writer.drain()
+        except OSError:
+            pass
+        writer.close()
+    return handle
+async def main():
+    loop = asyncio.get_running_loop()
+    for protocol, port, mode, text in services:
+        data = base64.b64decode(text)
+        if protocol == "udp":
+            await loop.create_datagram_endpoint(
+                lambda data=data: Datagrams(data), local_addr=("0.0.0.0", port))
+        else:
+            await asyncio.start_server(handler(mode, data), "0.0.0.0", port,
+                                       ssl=context if mode == "tls" else None, backlog=50)
+    print("gotowe", flush=True)
+    await asyncio.Event().wait()
+asyncio.run(main())
+"""
+
+
+def fake_services() -> list[tuple[str, int, str, bytes]]:
+    """Po jednej usłudze na każdą próbkę odpowiedzi i kilka o dziwnych zwyczajach."""
+    sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
+    from service_samples import BUILT, LIVE
+
+    from pynmap.service_probes import BUILTIN_PROBES, load_probes
+
+    ssh, web = b"SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5\r\n", b"HTTP/1.1 200 OK\r\n" \
+        b"Server: nginx/1.24.0 (Ubuntu)\r\nContent-Length: 2\r\n\r\nok"
+    tcp = [
+        ("split", ssh), ("late", ssh), ("wrapped", b""), ("hangup", b""), ("tls", web),
+        ("banner", b"witaj, to moj serwer\r\n"), ("reply", b"nie rozumiem\r\n"),
+    ]
+    udp: dict[int, bytes] = {}
+    ports = {(probe.protocol.value, probe.name): sorted(probe.ports)
+             for probe in load_probes(str(BUILTIN_PROBES)).probes}
+    for sample in LIVE + BUILT:
+        if sample.protocol == "udp":
+            udp.setdefault(ports["udp", sample.probe][0], sample.reply)
+        elif sample.name != "ssl":              # sam początek TLS to dla nmapa zerwana rozmowa
+            tcp.append(("banner" if sample.probe == "NULL" else "reply", sample.reply))
+    return [
+        ("tcp", SILENT_PORT, "silent", b""),
+        *(("tcp", FIRST_SERVICE_PORT + n, *service) for n, service in enumerate(tcp)),
+        *(("udp", port, "reply", data) for port, data in udp.items()),
+    ]
+
+
 def sh(*command: str, **kwargs) -> subprocess.CompletedProcess:
     return subprocess.run(command, check=True, capture_output=True, text=True, **kwargs)
 
@@ -120,9 +205,9 @@ def add_host(netns: str, outside: str, inside: str, scanner: str, target: str, l
 
 
 @contextlib.contextmanager
-def lab():
+def lab(directory: Path):
     """Izolowana sieć; sprząta po sobie także po błędzie."""
-    server = None
+    servers = []
     remove_lab()     # pozostałość po przebiegu zabitym przez SIGKILL
     try:
         # Bez limitu błędów ICMP powody są powtarzalne. Z limitem część portów
@@ -132,21 +217,53 @@ def lab():
                  limit=1000)
         sh(*inside, "nft", "-f", "-", input=FIREWALL)
         ports = json.dumps([LISTENING, UDP_ECHO, UDP_EMPTY, UDP_SILENT])
-        server = subprocess.Popen(
+        servers.append(subprocess.Popen(
             [*inside, sys.executable, "-I", "-c", SERVER, ports],
             stdout=subprocess.PIPE, text=True,
-        )
-        server.stdout.readline()
+        ))
+        inside = add_host(SERVICE_NETNS, SERVICE_OUTSIDE, SERVICE_INSIDE, SERVICE_SCANNER,
+                          SERVICE_HOST, limit=0)
+        certificate = directory / "cert.pem"
+        sh("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+           "-subj", "/CN=lab", "-keyout", str(directory / "key.pem"), "-out", str(certificate))
+        with certificate.open("a") as file:
+            file.write((directory / "key.pem").read_text())
+        servers.append(subprocess.Popen(
+            [*inside, sys.executable, "-I", "-c", SERVICES, str(certificate)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        ))
+        json.dump([[*service, base64.b64encode(data).decode()]
+                   for *service, data in FAKE_SERVICES], servers[-1].stdin)
+        servers[-1].stdin.close()
+        for server in servers:
+            server.stdout.readline()
         yield
     finally:
-        if server is not None:
+        for server in servers:
             server.kill()
             server.wait()
         remove_lab()
 
 
+def nmap_without_scripts(directory: Path) -> Path:
+    """
+    Katalog danych nmapa bez skryptów.
+
+    -sV uruchamia też skrypty NSE z kategorii "version". Dopisują do wyniku rzeczy
+    spoza silnika, który porównujemy, np. wersję brokera MQTT.
+    """
+    copy = directory / "nmap"
+    (copy / "scripts").mkdir(parents=True)
+    (copy / "scripts/script.db").touch()
+    for path in NMAP_DATA.iterdir():
+        if path.name != "scripts":
+            (copy / path.name).symlink_to(path)
+    return copy
+
+
 def remove_lab() -> None:
-    for interface, netns in ((OUTSIDE, NETNS), (LIMITED_OUTSIDE, LIMITED_NETNS)):
+    for interface, netns in ((OUTSIDE, NETNS), (LIMITED_OUTSIDE, LIMITED_NETNS),
+                             (SERVICE_OUTSIDE, SERVICE_NETNS)):
         subprocess.run(["ip", "link", "del", interface], capture_output=True)
         subprocess.run(["ip", "netns", "del", netns], capture_output=True)
 
@@ -172,12 +289,18 @@ def read_report(path: Path, what: str) -> dict:
           "hosts"   {adres: (stan, powód)}
           "targets" {adres: "cel"}
           "scanned" {port/protokół: "skanowany"} — z samej listy zamówionych portów
+          "services" {port/protokół: wszystko, co wiadomo o usłudze}
     """
     root = ET.parse(path).getroot()
     if what == "scanned":
         return {
             f"{port}/{info.get('protocol')}": "skanowany"
             for info in root.findall("scaninfo") for port in expand(info.get("services"))
+        }
+    if what == "services":
+        return {
+            f"{port.get('portid')}/{port.get('protocol')}": _service(port)
+            for port in root.iter("port")
         }
     result = {}
     for host in root.findall("host"):
@@ -202,6 +325,16 @@ def read_report(path: Path, what: str) -> dict:
     return result
 
 
+def _service(port: ET.Element) -> dict:
+    service = port.find("service")
+    if service is None:
+        return {"state": port.find("state").get("state")}
+    # "servicefp" to odcisk do wysłania na nmap.org, którego świadomie nie robimy
+    found = {name: value for name, value in service.attrib.items() if name != "servicefp"}
+    return found | {"state": port.find("state").get("state"),
+                    "cpe": " ".join(cpe.text for cpe in service.findall("cpe"))}
+
+
 def differences(nmap: dict, pynmap: dict, prefix: str = "") -> list[str]:
     lines = []
     for key in sorted(nmap.keys() | pynmap.keys(), key=str):
@@ -222,7 +355,11 @@ class Scenario:
 
     def run(self, directory: Path) -> tuple[list[str], float, float]:
         times, reports = [], []
-        for program in (["nmap"], [sys.executable, "-m", "pynmap"]):
+        programs = [["nmap"], [sys.executable, "-m", "pynmap"]]
+        if self.what == "services":            # obaj dostają tę samą bazę wzorców
+            programs[0] += ["--datadir", str(directory / "nmap")]
+            programs[1] += ["--versiondb", str(NMAP_DATA / "nmap-service-probes")]
+        for program in programs:
             time.sleep(self.pause_s if times else 0)
             path = directory / f"{self.name}-{len(times)}.xml".replace(" ", "_")
             started = time.perf_counter()
@@ -238,7 +375,7 @@ class Scenario:
                 problem = f"nie skończył w {TIME_LIMIT_S} s"
             times.append(time.perf_counter() - started)
             if problem:
-                return [f"{program[-1]}: {problem}"], *[*times, 0.0][:2]
+                return [f"{program[0]}: {problem}"], *[*times, 0.0][:2]
             reports.append(path)
         problems = differences(*(read_report(path, self.what) for path in reports))
         if problems:      # np. "Skipping 198.18.99.2 (...)", czego w XML-u nie widać
@@ -272,6 +409,13 @@ SUBNET = f"--exclude {SCANNER} {NETWORK}"
 WIDE = f"-T4 -p 1-1200 {TARGET}"
 NARROW = f"-T4 -p 1-130 {TARGET}"
 UDP_PORTS = "-p 1-130,200-206,300-301,5353"
+
+FAKE_SERVICES = fake_services()
+LAST_SERVICE_PORT = max(port for protocol, port, *_rest in FAKE_SERVICES if protocol == "tcp")
+UDP_SERVICES = ",".join(
+    str(port) for protocol, port, *_rest in FAKE_SERVICES if protocol == "udp")
+# 6 s czekania na baner to większość czasu, więc pytamy o wiele portów naraz
+VERSIONS = "-sV -T5 --min-parallelism 100"
 
 SCENARIOS = [
     Scenario("syn", f"-sS {WIDE}"),
@@ -316,6 +460,19 @@ SCENARIOS = [
     Scenario("connect i udp", f"-sT -sU -T4 -p 22,53,80,201,300 {TARGET}"),
     # Zamknięte porty odpowiadają tu raz na sekundę. Kto nie zwolni, uzna je za otwarte.
     Scenario("udp z limitem icmp", f"-sU -p 400-414 {LIMITED}", pause_s=7),
+    # Kilkaset usług naraz: każda próbka odpowiedzi na osobnym porcie
+    Scenario("usługi", f"-sS {VERSIONS} -p {FIRST_SERVICE_PORT}-{LAST_SERVICE_PORT} "
+                       f"{SERVICE_HOST}", "services"),
+    Scenario("usługi, tylko sondy portu",
+             f"-sS {VERSIONS} --version-intensity 0 -p {SILENT_PORT}-{LAST_SERVICE_PORT} "
+             f"{SERVICE_HOST}", "services"),
+    # Ponad sto pytań na port, więc co czwarty. Bez tego z TLS, bo OpenSSL na
+    # każde pytanie czeka na resztę wiadomości.
+    Scenario("usługi, wszystkie sondy", f"-sT {VERSIONS} --version-all -p " + ",".join(
+        map(str, range(FIRST_SERVICE_PORT + 1, LAST_SERVICE_PORT + 1, 4))) + f" {SERVICE_HOST}",
+        "services"),
+    Scenario("usługi udp", f"-sU {VERSIONS} --version-intensity 1 -p {UDP_SERVICES} "
+                           f"{SERVICE_HOST}", "services"),
     Scenario("lista celów", f"-sL {NETWORK}/28 198.18.98-99.7,30-32 --exclude {NETWORK}/30",
              "targets"),
     Scenario("porty domyślne", "-sS 127.0.0.1", "scanned"),
@@ -333,7 +490,7 @@ def main() -> int:
     if os.geteuid() != 0:
         print("nmap_diff: wymaga roota (przestrzenie nazw i surowe sockety)", file=sys.stderr)
         return 2
-    missing = [tool for tool in ("nmap", "nft", "ip") if not shutil.which(tool)]
+    missing = [tool for tool in ("nmap", "nft", "ip", "openssl") if not shutil.which(tool)]
     if missing:
         print(f"nmap_diff: brakuje: {', '.join(missing)}", file=sys.stderr)
         return 2
@@ -344,8 +501,9 @@ def main() -> int:
     wanted = sys.argv[1] if len(sys.argv) > 1 else ""
     scenarios = [s for s in SCENARIOS if wanted in s.name]
     failed = 0
-    with lab(), tempfile.TemporaryDirectory() as tmp, \
+    with tempfile.TemporaryDirectory() as tmp, lab(Path(tmp)), \
             concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        nmap_without_scripts(Path(tmp))
         jobs = {s: pool.submit(s.run, Path(tmp)) for s in scenarios}
         for scenario, job in jobs.items():
             problems, nmap_s, pynmap_s = job.result()
