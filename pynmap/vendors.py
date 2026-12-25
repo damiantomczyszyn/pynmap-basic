@@ -55,3 +55,8 @@ def mac_vendor(mac: str, prefixes: dict[str, str] | None = None) -> str | None:
         if digits[:length] in table:
             return table[digits[:length]]
     return None
+
+
+def pretty_mac(digits: str) -> str:
+    """"a4cf12fe8b90" -> "A4:CF:12:FE:8B:90". Tak bez dwukropków zapisują go urządzenia."""
+    return ":".join(digits[n:n + 2] for n in range(0, len(digits), 2)).upper()

@@ -9,6 +9,7 @@ sieci pojawiają się na bieżąco, a w pamięci nie rośnie lista martwych adre
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from itertools import islice
@@ -17,13 +18,14 @@ from typing import TYPE_CHECKING
 from .constants import Reason, ScanType
 from .discovery import PingProbe, discover
 from .engine import HostReport, ScanInterrupted, ScanOptions
-from .progress import PING_STAGE, SCAN_STAGES, SERVICE_STAGE, Progress
+from .progress import PING_STAGE, SCAN_STAGES, SCRIPT_STAGE, SERVICE_STAGE, Progress
 from .scan_connect import connect_scan
 from .scan_raw import raw_scan
 from .scan_udp import udp_scan
 from .targets import Target, reverse_lookup
 
 if TYPE_CHECKING:
+    from .script_engine import ScriptOptions
     from .service_scan import VersionOptions
 
 # Tyle adresów naraz pytamy, czy żyją (nmap.h: PING_GROUP_SZ)
@@ -41,6 +43,7 @@ class Plan:
     list_only: bool = False                    # -sL
     scans: tuple[ScanOptions, ...] = ()        # kolejne skany portów; puste = -sn
     version: VersionOptions | None = None      # -sV
+    scripts: ScriptOptions | None = None       # -sC, --script
     ping: bool = True                          # False = -Pn
     ping_probes: tuple[PingProbe, ...] = ()    # puste = zestaw domyślny
     use_arp: bool = True
@@ -137,17 +140,30 @@ def _scan_ports(targets: list[Target], plan: Plan) -> Iterator[HostReport]:
             interrupted = exc
             collect(exc.reports)
             break
-    if plan.version and not interrupted:
-        # Import dopiero tutaj: z asyncio każdy inny skan startowałby o 15 ms dłużej
-        from .service_scan import service_scan
-
-        left = [report for report in reports.values() if not report.timed_out]
-        plan.progress.begin(SERVICE_STAGE, len(left))
+    if not interrupted:
         try:
-            service_scan(left, opts, plan.version)
+            _talk([report for report in reports.values() if not report.timed_out], opts, plan)
         except KeyboardInterrupt as exc:
             interrupted = exc                   # porty już znamy, więc i tak je pokazujemy
     plan.progress.completed += len(reports)
     yield from (reports[id(target)] for target in targets if id(target) in reports)
     if interrupted:
         raise interrupted
+
+
+def _talk(reports: list[HostReport], opts: ScanOptions, plan: Plan) -> None:
+    """Etapy, w których rozmawiamy z usługami na znalezionych portach: -sV i skrypty."""
+    stages = []
+    # Importy dopiero tutaj: z asyncio każdy inny skan startowałby o 15 ms dłużej
+    if plan.version:
+        from .service_scan import service_scan
+        stages.append((SERVICE_STAGE, service_scan, plan.version))
+    if plan.scripts:
+        from .script_engine import script_scan
+        stages.append((SCRIPT_STAGE, script_scan, plan.scripts))
+    for name, stage, options in stages:
+        plan.progress.begin(name, len(reports))
+        started = time.monotonic()
+        stage(reports, opts, options)
+        for report in reports:                  # następny etap mieści się w tym samym limicie
+            report.elapsed_s += time.monotonic() - started

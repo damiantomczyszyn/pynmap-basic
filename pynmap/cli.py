@@ -16,10 +16,12 @@ import re
 import shlex
 import socket
 import sys
+import textwrap
 import time
 from collections.abc import Iterator
 from dataclasses import replace
 from itertools import chain
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .constants import Protocol, ScanType, TcpFlags
@@ -42,6 +44,7 @@ from .timing import TIMING_TEMPLATES, TimingTemplate
 from .trace import PacketTrace
 
 if TYPE_CHECKING:
+    from .script_engine import ScriptOptions
     from .service_scan import VersionOptions
 
 DEFAULT_TOP_PORTS = 1000
@@ -53,14 +56,12 @@ _TIME_RE = re.compile(r"^(\d+(?:\.\d+)?)(ms|s|m|h)?$", re.IGNORECASE)
 # Opcje nmapa, których tu nie ma. Kto przychodzi od nmapa, ma się dowiedzieć,
 # czego brakuje, a nie tylko, że argument jest nieznany.
 _UNSUPPORTED = {
-    "-sC": "skrypty NSE",
     "-sI": "idle scan",
     "-sO": "skan protokołów IP",
     "-sY": "skan SCTP",
     "-sZ": "skan SCTP",
     "-b": "FTP bounce scan",
     "-O": "wykrywanie systemu operacyjnego",
-    "-A": "tryb agresywny; -sV działa osobno, a -O, -sC i --traceroute jeszcze nie",
     "-PY": "ping SCTP",
     "-PO": "ping protokołów IP",
     "-PM": "ping ICMP address mask",
@@ -68,8 +69,8 @@ _UNSUPPORTED = {
     "-f": "fragmentacja",
     "-e": "wybór interfejsu",
     "-iR": "losowe cele z internetu",
-    "--script": "skrypty NSE",
     "--traceroute": "śledzenie trasy",
+    "--script-updatedb": "niepotrzebne: katalog ze skryptami jest czytany za każdym razem",
 }
 
 
@@ -328,6 +329,25 @@ def build_parser() -> argparse.ArgumentParser:
     versions.add_argument("--versiondb", metavar="PLIK",
                           help="użyj tego pliku zamiast domyślnej bazy")
 
+    scripts = parser.add_argument_group("skrypty")
+    scripts.add_argument("-sC", dest="default_scripts", action="store_true",
+                         help="uruchom skrypty domyślne (--script=default)")
+    scripts.add_argument("--script", dest="scripts", metavar="WYBÓR", action="append", default=[],
+                         help="nazwy, http-*, kategorie, wyrażenia (default and not http-*), "
+                              "pliki i katalogi, po przecinku")
+    scripts.add_argument("--script-args", metavar="N=W,...", action="append", default=[],
+                         help="argumenty skryptów, np. http-title.path=/panel")
+    scripts.add_argument("--script-args-file", metavar="PLIK",
+                         help="argumenty skryptów z pliku")
+    scripts.add_argument("--script-timeout", type=parse_time, metavar="CZAS",
+                         help="przerwij skrypt, który trwa dłużej (domyślnie 2m, 0 = nigdy)")
+    scripts.add_argument("--script-trace", action="store_true",
+                         help="pokazuj wszystko, co skrypty wysyłają i odbierają")
+    scripts.add_argument("--script-help", metavar="WYBÓR",
+                         help="opisz wybrane skrypty (all = wszystkie) i zakończ")
+    scripts.add_argument("-A", dest="aggressive", action="store_true",
+                         help="to samo co -sV -sC")
+
     timing = parser.add_argument_group("tempo (czas: 500ms, 30s, 5m, 2h)")
     timing.add_argument("-T", dest="timing_level", type=_timing_level, metavar="0-5", default=3,
                         help="szablon: 0 paranoid ... 3 normal ... 5 insane")
@@ -579,7 +599,7 @@ def build_scans(
 
 
 def build_version_options(args: argparse.Namespace) -> VersionOptions | None:
-    if not args.version_scan:
+    if not (args.version_scan or args.aggressive):
         return None
     # Import dopiero tutaj, żeby zwykły skan nie czekał na asyncio i bazę wzorców
     from .service_probes import ProbeFileError, load_probes
@@ -598,11 +618,64 @@ def build_version_options(args: argparse.Namespace) -> VersionOptions | None:
     )
 
 
-def build_plan(args: argparse.Namespace, scans: tuple[ScanOptions, ...] = ()) -> Plan:
+def script_rules(args: argparse.Namespace) -> str:
+    """Wszystko, co wybrano, w postaci jednej wartości --script."""
+    default = ["default"] if args.default_scripts or args.aggressive else []
+    return ",".join(default + args.scripts)
+
+
+def build_script_options(args: argparse.Namespace, services: ServiceDB) -> ScriptOptions | None:
+    rules = script_rules(args)
+    if not rules:
+        return None
+    from .script_engine import ScriptError, ScriptOptions, choose, parse_arguments
+
+    given = list(args.script_args)
+    if args.script_args_file:
+        try:
+            given.insert(0, Path(args.script_args_file).read_text(encoding="utf-8").strip())
+        except (OSError, UnicodeDecodeError) as exc:
+            raise UsageError(f"--script-args-file {args.script_args_file}: {exc}") from exc
+    try:
+        options = ScriptOptions(
+            scripts=choose(rules),
+            service_name=services.lookup,
+            arguments=parse_arguments(",".join(given)),
+            verbose=args.verbose + args.debug,       # w nmapie -d zawiera w sobie -v
+            debug=args.debug > 0,
+            trace=(lambda text: print(text, file=sys.stderr))
+            if args.script_trace or args.packet_trace else None,
+        )
+    except ScriptError as exc:
+        raise UsageError(str(exc)) from exc
+    if args.script_timeout is not None:
+        options.timeout_s = args.script_timeout
+    return options
+
+
+def describe_scripts(rules: str) -> str:
+    """--script-help: nazwa, kategorie i opis każdego wybranego skryptu."""
+    from .script_engine import ScriptError, choose
+
+    try:
+        chosen = choose(rules)
+    except ScriptError as exc:
+        raise UsageError(str(exc)) from exc
+    return "\n".join(
+        f"{script.id}\nKategorie: {' '.join(sorted(script.categories))}\n"
+        f"{textwrap.indent(script.description, '  ')}\n" for script in chosen
+    )
+
+
+def build_plan(
+    args: argparse.Namespace, scans: tuple[ScanOptions, ...] = (),
+    services: ServiceDB | None = None,
+) -> Plan:
     return Plan(
         list_only=args.list_only,
         scans=scans,
         version=build_version_options(args),
+        scripts=build_script_options(args, services or ServiceDB(prefer_system=False)),
         ping=not (args.skip_ping or args.list_only),
         ping_probes=tuple(chain.from_iterable(args.ping_probes or ())),
         use_arp=args.use_arp,
@@ -625,6 +698,7 @@ def check_no_port_options(args: argparse.Namespace) -> None:
     stage = "-sn" if args.no_port_scan else "-sL"
     for option, given in ((args.scan_type and args.scan_type.option, args.scan_type),
                           (ScanType.UDP.option, args.udp_scan), ("-sV", args.version_scan),
+                          ("-A", args.aggressive), ("--script", script_rules(args)),
                           ("-p", args.port_spec is not None), ("-F", args.fast),
                           ("--top-ports", args.top_ports is not None)):
         if given:
@@ -669,7 +743,7 @@ class Outputs:
     def __init__(self, args: argparse.Namespace, services: ServiceDB):
         settings = {
             "services": services, "only_open": args.only_open,
-            "show_reason": args.show_reason, "versions": args.version_scan,
+            "show_reason": args.show_reason, "versions": args.version_scan or args.aggressive,
             "verbose": args.verbose, "debug": args.debug,
         }
         wanted = [
@@ -772,6 +846,12 @@ def _main(argv: list[str]) -> int:
         build_parser().print_help()
         return 0
     args = parse_args(argv)
+    if args.script_help:
+        print(describe_scripts(args.script_help))
+        return 0
+    if args.aggressive:
+        print("pynmap: -A uruchamia -sV i -sC; wykrywania systemu (-O) i --traceroute jeszcze nie ma",
+              file=sys.stderr)
     services = ServiceDB(services_path=args.services)
     opts = build_options(args)
     if args.no_port_scan or args.list_only:
@@ -782,7 +862,7 @@ def _main(argv: list[str]) -> int:
     for scan in scans:
         if scan.scan_type.is_raw:
             check_raw_access(scan.scan_type)     # przed wykrywaniem hostów, nie po nim
-    plan = build_plan(args, scans)
+    plan = build_plan(args, scans, services)
     plan.progress = build_progress(args)
     trace = PacketTrace() if args.packet_trace else None
     for scan in (opts, *scans):

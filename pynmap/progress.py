@@ -17,6 +17,7 @@ from .constants import ScanType
 
 PING_STAGE = "Ping Scan"
 SERVICE_STAGE = "Service Scan"
+SCRIPT_STAGE = "Script Scan"
 SCAN_STAGES = {
     ScanType.CONNECT: "Connect Scan", ScanType.SYN: "SYN Stealth Scan",
     ScanType.ACK: "ACK Scan", ScanType.WINDOW: "Window Scan", ScanType.FIN: "FIN Scan",

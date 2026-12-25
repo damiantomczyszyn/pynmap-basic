@@ -1,8 +1,10 @@
 """Testy przebiegu skanu: kolejność etapów, grupy hostów, przerwanie."""
 
+import time
+
 import pytest
 
-from pynmap import service_scan, session
+from pynmap import script_engine, service_scan, session
 from pynmap.constants import PortState, Protocol, Reason, ScanType
 from pynmap.engine import HostReport, ScanInterrupted, ScanOptions
 from pynmap.ports import PortList
@@ -283,10 +285,41 @@ def test_interrupted_port_scan_does_not_start_version_detection(two_scans, monke
         list(run(iter_targets(["10.0.0.2"]), OPTS, _plan(SYN, ping=False, version="x")))
 
 
+def test_scripts_run_after_version_detection_and_share_its_time_limit(two_scans, monkeypatch):
+    seen = []
+
+    def stage(name, takes):
+        def run_stage(reports, _opts, options):
+            seen.append((name, options, round(reports[0].elapsed_s, 1)))
+            time.sleep(takes)
+
+        return run_stage
+
+    monkeypatch.setattr(service_scan, "service_scan", stage("wersje", 0.2))
+    monkeypatch.setattr(script_engine, "script_scan", stage("skrypty", 0.1))
+    report, = run(iter_targets(["10.0.0.2"]), OPTS, _plan(SYN, ping=False, version="w", scripts="s"))
+    ports = seen[0][2]                               # tyle trwał skan portów
+    assert seen == [("wersje", "w", ports), ("skrypty", "s", round(ports + 0.2, 1))]
+    assert report.elapsed_s >= ports + 0.3
+
+
+def test_interrupted_scripts_still_show_the_ports(two_scans, monkeypatch):
+    def interrupted(*_args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(script_engine, "script_scan", interrupted)
+    seen = []
+    with pytest.raises(KeyboardInterrupt):
+        for report in run(iter_targets(["10.0.0.2"]), OPTS, _plan(SYN, ping=False, scripts="x")):
+            seen.append([r.port for r in report.results])
+    assert seen == [[80]]
+
+
 def test_progress_follows_the_stages(two_scans, monkeypatch):
     """Enter ma mówić, co się dzieje teraz i ile hostów jest już gotowych."""
     monkeypatch.setattr(service_scan, "service_scan", lambda *_args: None)
-    plan = _plan(SYN, UDP, version="x", max_hostgroup=2)
+    monkeypatch.setattr(script_engine, "script_scan", lambda *_args: None)
+    plan = _plan(SYN, UDP, version="x", scripts="x", max_hostgroup=2)
     stages, begin = [], plan.progress.begin
 
     def note(stage, hosts):
@@ -298,6 +331,8 @@ def test_progress_follows_the_stages(two_scans, monkeypatch):
     assert stages == [
         ("Ping Scan", 6, 0, 0),
         ("SYN Stealth Scan", 2, 3, 2), ("UDP Scan", 2, 3, 2), ("Service Scan", 2, 3, 2),
+        ("Script Scan", 2, 3, 2),
         ("SYN Stealth Scan", 1, 3, 5), ("UDP Scan", 1, 3, 5), ("Service Scan", 1, 3, 5),
+        ("Script Scan", 1, 3, 5),
     ]
     assert plan.progress.completed == 6

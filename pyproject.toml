@@ -39,7 +39,7 @@ Issues = "https://github.com/damiantomczyszyn/pynmap-basic/issues"
 packages = ["pynmap"]
 
 [tool.setuptools.package-data]
-pynmap = ["service-probes"]
+pynmap = ["service-probes", "scripts/*.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

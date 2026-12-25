@@ -10,6 +10,7 @@ import json
 import socket
 import subprocess
 import sys
+import textwrap
 import threading
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -435,7 +436,7 @@ def test_stages(options, stages):
 
 @pytest.mark.parametrize("options", [
     ["-sn", "-p", "80"], ["-sn", "-F"], ["-sL", "--top-ports", "5"], ["-sn", "-sS"],
-    ["-sn", "-sU"], ["-sn", "-sV"],
+    ["-sn", "-sU"], ["-sn", "-sV"], ["-sn", "-sC"], ["-sL", "--script", "http-title"], ["-sn", "-A"],
 ])
 def test_port_options_without_a_port_scan(options):
     with pytest.raises(UsageError, match="nie ma sensu"):
@@ -443,8 +444,8 @@ def test_port_options_without_a_port_scan(options):
 
 
 @pytest.mark.parametrize("option, meaning", [
-    ("-sO", "protokołów"), ("-O", "systemu"), ("-A", "agresywny"),
-    ("--script=vuln", "NSE"), ("-PY53", "ping SCTP"),
+    ("-sO", "protokołów"), ("-O", "systemu"), ("-PY53", "ping SCTP"),
+    ("--script-updatedb", "niepotrzebne"),
 ])
 def test_missing_nmap_options_are_explained(option, meaning, capsys):
     assert main([option, "127.0.0.1"]) == 2
@@ -735,10 +736,129 @@ def test_version_detection_from_end_to_end(tmp_path, capsys):
     assert (found["service"], found["version"]["product"]) == ("ssh", "OpenSSH")
 
 
-def test_ordinary_scan_does_not_wait_for_version_detection():
-    """asyncio i baza wzorców to 18 ms przy każdym uruchomieniu, także bez -sV."""
-    code = ("import sys; from pynmap.cli import main; main(['-sL', '-n', '127.0.0.1']); "
-            "sys.exit(sum(name in sys.modules for name in ('asyncio', 'pynmap.service_probes')))")
+# ---------------------------------------------------------------------------
+# Skrypty
+# ---------------------------------------------------------------------------
+
+
+def _scripts(*argv):
+    return build_plan(_args([*argv, "10.0.0.1"])).scripts
+
+
+@pytest.mark.parametrize("options, names", [
+    (["-sC"], None), (["-A"], None), (["--script", "default"], None),
+    (["--script", "banner"], ["banner"]), (["--script=banner,ftp-anon"], ["banner", "ftp-anon"]),
+    (["--script", "banner", "--script", "ftp-anon"], ["banner", "ftp-anon"]),
+])
+def test_script_selection(options, names):
+    chosen = [script.id for script in _scripts(*options).scripts]
+    assert chosen == names if names else {"http-title", "ssl-cert"} < set(chosen) and "banner" not in chosen
+
+
+def test_default_scripts_together_with_chosen_ones():
+    chosen = {script.id: script.by_name for script in _scripts("-sC", "--script", "+banner").scripts}
+    assert chosen["banner"] is True and chosen["http-title"] is False
+
+
+def test_no_scripts_unless_asked():
+    assert _scripts() is None and _scripts("-sV") is None
+
+
+def test_aggressive_scan_is_version_detection_and_scripts(capsys):
+    plan = build_plan(_args(["-A", "10.0.0.1"]))
+    assert plan.version and plan.scripts
+    assert main(["-A", "-sT", "-Pn", "-n", "-p", "1", "127.0.0.1"]) == 0
+    assert "wykrywania systemu (-O) i --traceroute jeszcze nie ma" in capsys.readouterr().err
+
+
+def test_script_arguments(tmp_path):
+    """Plik i kilka opcji naraz. Wiersz poleceń wygrywa z plikiem."""
+    path = tmp_path / "argumenty"
+    path.write_text('a=1,b=plik,c="ąę"\n', encoding="utf-8")
+    options = _scripts("-sC", "--script-args-file", str(path), "--script-args", "b=2", "--script-args", "d")
+    assert options.arguments == {"a": "1", "b": "2", "c": "ąę", "d": True}
+
+
+@pytest.mark.parametrize("options, seconds", [
+    ([], 120), (["--script-timeout", "30s"], 30), (["--script-timeout", "0"], 0)])
+def test_script_timeout(options, seconds):
+    assert _scripts("-sC", *options).timeout_s == seconds
+
+
+@pytest.mark.parametrize("options, verbose, debug", [([], 0, False), (["-v"], 1, False), (["-d"], 1, True)])
+def test_script_verbosity(options, verbose, debug):
+    found = _scripts("-sC", *options)
+    assert (found.verbose, found.debug) == (verbose, debug)
+
+
+@pytest.mark.parametrize("option", ["--script-trace", "--packet-trace"])
+def test_script_trace_goes_to_stderr(option, capsys):
+    assert _scripts("-sC").trace is None
+    _scripts("-sC", option).trace("http-title 10.0.0.1 80/tcp: > GET /")
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == ("", "http-title 10.0.0.1 80/tcp: > GET /\n")
+
+
+@pytest.mark.parametrize("options, message", [
+    (["--script", "nieznany"], "'nieznany' nie pasuje do żadnego skryptu"),
+    (["--script", "default and"], "niedokończone wyrażenie"),
+    (["-sC", "--script-args", "a={"], "--script-args"),
+    (["-sC", "--script-args-file", "/nie/ma"], "--script-args-file"),
+    (["--script-help", "nieznany"], "nie pasuje do żadnego"),
+])
+def test_script_mistakes_stop_before_the_scan(options, message, capsys):
+    assert main([*options, "-p", "1", "127.0.0.1"]) == 2
+    captured = capsys.readouterr()
+    assert message in captured.err and captured.out == ""
+
+
+def test_script_help(capsys):
+    assert main(["--script-help", "http-title,banner"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("banner\nKategorie: discovery safe\n  Pierwsze słowa")
+    assert "http-title\nKategorie: default discovery safe\n  Tytuł strony WWW.\n\n  Argumenty:" in out
+
+
+def test_scripts_from_end_to_end(tmp_path, servers, capsys):
+    """Cały program z własnym skryptem z pliku: tabela, XML, JSON i ślad rozmowy."""
+    async def weather(say, listen):
+        if await listen() == b"WERSJA\n":
+            await say(b"2.1\n")
+
+    port = servers.tcp(weather)
+    script = tmp_path / "stacja-pogody.py"
+    script.write_text(textwrap.dedent(f'''
+        """Wersja stacji pogodowej."""
+        from pynmap.scripting import port_or_service
+
+        CATEGORIES = ("discovery", "safe")
+        portrule = port_or_service({port})
+
+
+        async def action(host, port, net):
+            answer = await net.ask(b"WERSJA\\n")
+            return {{"version": answer.decode().strip()}}
+    '''), encoding="utf-8")
+    assert main(["-sT", "-n", "-Pn", "-p", str(port), "--script", str(script), "--script-trace",
+                 "-oX", str(tmp_path / "x"), "-oJ", str(tmp_path / "j"), "127.0.0.1"]) == 0
+    captured = capsys.readouterr()
+    lines = captured.out.splitlines()
+    row = next(n for n, line in enumerate(lines) if line.startswith(f"{port}/tcp"))
+    assert lines[row + 1:row + 3] == ["| stacja-pogody: ", "|_  version: 2.1"]
+    assert captured.err == (f"stacja-pogody 127.0.0.1 {port}/tcp: > WERSJA\\n (7 B)\n"
+                            f"stacja-pogody 127.0.0.1 {port}/tcp: < 2.1\\n (4 B)\n")
+    assert '<elem key="version">2.1</elem>' in (tmp_path / "x").read_text(encoding="utf-8")
+    found, = json.loads((tmp_path / "j").read_text(encoding="utf-8"))["hosts"][0]["ports"]
+    assert found["scripts"] == [
+        {"id": "stacja-pogody", "output": "\n  version: 2.1", "data": {"version": "2.1"}}]
+
+
+@pytest.mark.parametrize("options", [["-sL"], ["-sT", "-Pn", "-p", "1"]])
+def test_ordinary_scan_does_not_wait_for_what_it_does_not_use(options):
+    """asyncio i baza wzorców to 18 ms przy każdym uruchomieniu, także bez -sV i skryptów."""
+    code = (f"import sys; from pynmap.cli import main; main([*{options}, '-n', '127.0.0.1']); "
+            "sys.exit(sum(name in sys.modules for name in "
+            "('asyncio', 'ssl', 'pynmap.service_probes', 'pynmap.script_engine')))")
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stderr
 

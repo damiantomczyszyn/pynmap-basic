@@ -21,7 +21,7 @@ from pynmap.constants import PortState, Protocol, Reason
 from pynmap.engine import HostReport, ScanOptions
 from pynmap.ports import PortList
 from pynmap.service_probes import ProbeDB
-from pynmap.service_scan import MAX_REPLY, ServiceScanner, VersionOptions, service_scan
+from pynmap.service_scan import MAX_REPLY, VersionOptions, service_scan
 from pynmap.services import ServiceInfo
 from pynmap.targets import Target
 from pynmap.timing import TIMING_TEMPLATES
@@ -66,66 +66,6 @@ match answer m|^dopiero teraz|
 """
 
 FAST = TIMING_TEMPLATES[4]
-
-
-class Servers:
-    """Serwery asyncio w osobnym wątku. Zapamiętują połączenia i to, co usłyszały."""
-
-    def __init__(self):
-        self.loop = asyncio.new_event_loop()
-        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
-        self.thread.start()
-        self.heard: dict[int, list[bytes]] = {}      # port -> po jednym wpisie na połączenie
-        self.busy = self.most_busy = 0
-
-    def tcp(self, talk):
-        """talk(powiedz, posłuchaj) to przebieg jednej rozmowy; po nim serwer się rozłącza."""
-        async def handle(reader, writer):
-            number = len(self.heard[port])
-            self.heard[port].append(b"")
-            self.busy += 1
-            self.most_busy = max(self.busy, self.most_busy)
-
-            async def listen():
-                data = await reader.read(1000)
-                self.heard[port][number] += data
-                return data
-
-            async def say(data):
-                writer.write(data)
-                await writer.drain()
-
-            try:
-                with contextlib.suppress(OSError):
-                    await talk(say, listen)
-            finally:
-                self.busy -= 1
-                writer.close()
-
-        async def start():
-            return await asyncio.start_server(handle, "127.0.0.1", 0)
-
-        server = asyncio.run_coroutine_threadsafe(start(), self.loop).result(5)
-        port = server.sockets[0].getsockname()[1]
-        self.heard[port] = []
-        return port
-
-    def close(self):
-        async def cancel_all():
-            for task in asyncio.all_tasks():
-                if task is not asyncio.current_task():
-                    task.cancel()
-
-        asyncio.run_coroutine_threadsafe(cancel_all(), self.loop).result(5)
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.thread.join(5)
-
-
-@pytest.fixture
-def servers():
-    running = Servers()
-    yield running
-    running.close()
 
 
 def _report(*ports, protocol=Protocol.TCP, state=PortState.OPEN, hostname=None):
@@ -353,13 +293,13 @@ def test_endless_answer_is_cut(servers):
 
 def test_host_that_disappeared(servers, monkeypatch):
     """Zerwana trasa to nie odmowa rozmowy, a następne pytania i tak nie dojdą."""
-    async def unreachable(_link):
+    async def unreachable(_link, _limit):
         raise OSError(errno.EHOSTUNREACH, "No route to host")
 
     async def talk(say, listen):
         await _until_closed(listen)
 
-    monkeypatch.setattr(service_scan_module._TcpLink, "receive", unreachable)
+    monkeypatch.setattr(service_scan_module.TcpLink, "receive", unreachable)
     lines = []
     assert _identify(_report(servers.tcp(talk)), trace=lines.append) == [ServiceInfo(confidence=3)]
     assert [line.split(": ", 1)[1] for line in lines] == [
@@ -370,7 +310,7 @@ def test_connection_that_never_opens(monkeypatch):
     async def never(*_args):
         await asyncio.sleep(60)
 
-    monkeypatch.setattr(service_scan_module._TcpLink, "open", never)
+    monkeypatch.setattr(service_scan_module.TcpLink, "open", never)
     monkeypatch.setattr(service_scan_module, "CONNECT_TIMEOUT_S", 0.05)
     started = time.perf_counter()
     _identify(_report(9))
@@ -556,7 +496,7 @@ def test_many_ports_at_once(servers, options, most):
 ])
 def test_parallelism(level, options, expected):
     opts = ScanOptions(timing=TIMING_TEMPLATES[level], **options)
-    assert ServiceScanner(opts, VersionOptions(ProbeDB(PROBES, "test"))).parallelism == expected
+    assert opts.conversations_at_once() == expected
 
 
 def test_host_timeout_covers_version_detection(servers):

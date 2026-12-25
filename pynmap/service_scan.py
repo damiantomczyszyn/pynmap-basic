@@ -24,14 +24,14 @@ kilkadziesiąt. nmap ma w tym miejscu własną bibliotekę zdarzeń, nsock.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import errno
 import ssl
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, replace
 
 from .constants import PortState, Protocol, Reason
-from .engine import HostReport, ScanOptions
+from .engine import HostReport, ScanOptions, StageClock
+from .links import Link, TcpLink, UdpLink, tls_context
 from .ports import PortResult
 from .progress import CHECK_EVERY_S
 from .service_probes import Finding, ProbeDB, ServiceProbe
@@ -66,35 +66,19 @@ class ServiceScanner:
     def __init__(self, opts: ScanOptions, version: VersionOptions):
         self.opts = opts
         self.version = version
-        parallel = {3: 20, 4: 30, 5: 40}.get(opts.timing.level, 1)
-        self.parallelism = max(
-            opts.min_parallelism, min(parallel, opts.max_parallelism or parallel), 1
-        )
         self._tls: ssl.SSLContext | None = None
-        # kiedy zaczęliśmy rozpoznawać usługi danego hosta: id(raportu) -> chwila
-        self._started: dict[int, float] = {}
+        self._clock = StageClock(opts)
 
     def scan(self, reports: list[HostReport]) -> None:
         asyncio.run(self._scan(reports))
 
     @property
     def tls(self) -> ssl.SSLContext:
-        """
-        TLS bez sprawdzania czegokolwiek: chcemy porozmawiać z każdym, także ze
-        starą kamerą, która zna tylko TLS 1.0 i ma certyfikat sprzed dekady.
-        """
-        if self._tls is None:
-            self._tls = context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            context.check_hostname = False
-            context.verify_mode = ssl.CERT_NONE
-            context.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED
-            context.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
-            with contextlib.suppress(ssl.SSLError):         # LibreSSL nie zna SECLEVEL
-                context.set_ciphers("ALL:@SECLEVEL=0")
+        self._tls = self._tls or tls_context()
         return self._tls
 
     async def _scan(self, reports: list[HostReport]) -> None:
-        turn = asyncio.Semaphore(self.parallelism)
+        turn = asyncio.Semaphore(self.opts.conversations_at_once())
         # najpierw porty na pewno otwarte, potem open|filtered
         tasks = [
             asyncio.ensure_future(self._identify(turn, report, result))
@@ -120,14 +104,9 @@ class ServiceScanner:
             result.service = ServiceInfo(product="Excluded from version scan", confidence=3)
             return
         async with turn:
-            now = asyncio.get_running_loop().time()
-            used = report.elapsed_s + now - self._started.setdefault(id(report), now)
-            # --host-timeout obejmuje wszystko, co robimy z hostem
-            limit = self.opts.effective_host_timeout_s()
-            left = max(0.0, limit - used) if limit > 0 else None
             try:
                 result.service = await asyncio.wait_for(
-                    _Interview(self, report.target, result).run(), left
+                    _Interview(self, report.target, result).run(), self._clock.left(report)
                 )
             except asyncio.TimeoutError:
                 note = "--host-timeout przerwał rozpoznawanie usług"
@@ -219,7 +198,7 @@ class _Interview:
 
     async def _ask_all(self) -> ServiceInfo | None:
         """Zadaje pytania aż do dokładnego dopasowania. None = nikt nie rozpoznał."""
-        link: _Link | None = None
+        link: Link | None = None
         data = b""
         try:
             for probe in self._probes():
@@ -258,7 +237,7 @@ class _Interview:
         return None
 
     async def _listen(
-        self, link: _Link, probe: ServiceProbe, data: bytes
+        self, link: Link, probe: ServiceProbe, data: bytes
     ) -> tuple[ServiceInfo | None, bytes]:
         """
         Czyta odpowiedź i po każdej porcji sprawdza wzorce.
@@ -270,7 +249,8 @@ class _Interview:
         deadline = loop.time() + probe.wait_s
         while True:
             try:
-                chunk = await asyncio.wait_for(link.receive(), max(0.0, deadline - loop.time()))
+                chunk = await asyncio.wait_for(
+                    link.receive(MAX_REPLY), max(0.0, deadline - loop.time()))
             except asyncio.TimeoutError:
                 self.wrapped = False
                 break
@@ -325,13 +305,13 @@ class _Interview:
         if self.scanner.opts.on_open:
             self.scanner.opts.on_open(self.target.ip, result.port, result.protocol)
 
-    async def _connect(self) -> _Link | None:
+    async def _connect(self) -> Link | None:
         """Nowe połączenie albo None, gdy port nas nie wpuszcza."""
-        opening: Awaitable[_Link]
+        opening: Awaitable[Link]
         if self.result.protocol is Protocol.UDP:
-            opening = _UdpLink.open(self.target, self.result.port, self.scanner.opts)
+            opening = UdpLink.open(self.target, self.result.port, self.scanner.opts)
         else:
-            opening = _TcpLink.open(self.target, self.result.port, self.scanner.opts,
+            opening = TcpLink.open(self.target, self.result.port, self.scanner.opts,
                                     self.scanner.tls if self.tls else None)
         try:
             link = await asyncio.wait_for(
@@ -355,86 +335,6 @@ class _Interview:
             self.scanner.version.trace(
                 f"{self.target.ip} {self.result.port}/{self.result.protocol}{tunnel}: {text}"
             )
-
-
-# ---------------------------------------------------------------------------
-# Połączenia
-# ---------------------------------------------------------------------------
-
-
-class _Link:
-    """Wspólny kształt połączeń TCP, TLS i UDP."""
-
-    async def send(self, payload: bytes) -> None:
-        raise NotImplementedError
-
-    async def receive(self) -> bytes | None:
-        """Następna porcja danych; None = druga strona zamknęła połączenie."""
-        raise NotImplementedError
-
-    def close(self) -> None:
-        raise NotImplementedError
-
-
-class _TcpLink(_Link):
-    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
-        self._reader, self._writer = reader, writer
-
-    @classmethod
-    async def open(
-        cls, target: Target, port: int, opts: ScanOptions, tls: ssl.SSLContext | None
-    ) -> _TcpLink:
-        # Serwer z wieloma stronami wybiera certyfikat po nazwie, o którą pytamy
-        name = (target.hostname or target.ip.partition("%")[0]) if tls else None
-        return cls(*await asyncio.open_connection(
-            target.ip, port, family=target.family, ssl=tls, server_hostname=name,
-            local_addr=(opts.source_ip, 0) if opts.source_ip else None,
-        ))
-
-    async def send(self, payload: bytes) -> None:
-        if payload:
-            self._writer.write(payload)
-
-    async def receive(self) -> bytes | None:
-        return await self._reader.read(MAX_REPLY) or None
-
-    def close(self) -> None:
-        self._writer.transport.abort()
-
-
-class _UdpLink(_Link, asyncio.DatagramProtocol):
-    def __init__(self) -> None:
-        self._transport: asyncio.DatagramTransport | None = None
-        self._replies: asyncio.Queue[bytes | Exception] = asyncio.Queue()
-
-    @classmethod
-    async def open(cls, target: Target, port: int, opts: ScanOptions) -> _UdpLink:
-        _transport, link = await asyncio.get_running_loop().create_datagram_endpoint(
-            cls, remote_addr=(target.ip, port), family=target.family,
-            local_addr=(opts.source_ip, 0) if opts.source_ip else None,
-        )
-        return link
-
-    def connection_made(self, transport: asyncio.DatagramTransport) -> None:
-        self._transport = transport
-
-    def datagram_received(self, data: bytes, _address: object) -> None:
-        self._replies.put_nowait(data)
-
-    def error_received(self, exc: Exception) -> None:       # odmowa ICMP
-        self._replies.put_nowait(exc)
-
-    async def send(self, payload: bytes) -> None:
-        self._transport.sendto(payload)
-
-    async def receive(self) -> bytes:
-        reply = await self._replies.get()
-        if isinstance(reply, Exception):
-            raise reply
-        return reply
-
-    def close(self) -> None:
-        self._transport.abort()
 
 
 def service_scan(reports: list[HostReport], opts: ScanOptions, version: VersionOptions) -> None:

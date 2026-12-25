@@ -18,11 +18,10 @@ import time
 from collections import Counter, defaultdict
 from itertools import compress
 from typing import NamedTuple
-from xml.sax.saxutils import escape, quoteattr
 
 from .constants import PortState, Protocol, Reason
 from .engine import HostReport, ScanReport
-from .ports import PortResult, format_port_ranges
+from .ports import PortResult, ScriptResult, as_text, format_port_ranges
 from .services import ServiceDB, ServiceInfo
 from .vendors import mac_vendor
 
@@ -231,6 +230,8 @@ class NormalFormat(_Format):
             vendor = mac_vendor(host.target.mac) or "Unknown"
             lines.append(f"MAC Address: {host.target.mac} ({vendor})")
         lines.extend(self._service_info(host))
+        if host.scripts:
+            lines += ["", "Host script results:", *_script_lines(host.scripts)]
         if host.portlists:
             if self.verbose:
                 lines.append(
@@ -274,7 +275,10 @@ class NormalFormat(_Format):
                     result.service.full_version() if result.service else "",
                 ])
             wanted = [True, True, True, self.show_reason, self.versions]
-            lines.extend(_table([list(compress(row, wanted)) for row in rows]))
+            header, *table = _table([list(compress(row, wanted)) for row in rows])
+            lines.append(header)
+            for line, result in zip(table, shown, strict=True):
+                lines += [line, *_script_lines(result.scripts)]
         return lines
 
     def _unknown_replies(self, host: HostReport) -> list[str]:
@@ -341,6 +345,27 @@ def _as_pattern(reply: bytes) -> str:
             else f"\\{byte:c}" if chr(byte) in r"\.+*?()[]{}|^$" else chr(byte)
         ) for byte in reply
     )
+
+
+def _script_lines(scripts: tuple[ScriptResult, ...]) -> list[str]:
+    """Wynik skryptu poprzedza "| ", a jego ostatni wiersz "|_"."""
+    lines = []
+    for result in scripts:
+        *first, last = _visible(f"{result.id}: {result.output}".removesuffix("\n")).split("\n")
+        lines += [*(f"| {line}" for line in first), f"|_{last}"]
+    return lines
+
+
+def _visible(text: str) -> str:
+    """Skrypt cytuje obcy serwer, więc znaki sterujące pokazujemy, zamiast wykonywać."""
+    def shown(ch: str) -> str:
+        if ch in "\t\n" or ch.isprintable():
+            return ch
+        if ch.isspace() and ch > "\x9f":              # np. twarda spacja z tytułu strony
+            return " "
+        return f"\\x{ord(ch):02X}" if ord(ch) < 256 else f"\\u{ord(ch):04X}"
+
+    return "".join(map(shown, text))
 
 
 def _table(rows: list[list[str]]) -> list[str]:
@@ -422,18 +447,47 @@ class GrepableFormat(_Format):
 # ---------------------------------------------------------------------------
 
 
+# Własne, bo xml.sax.saxutils wczytuje przy okazji urllib, ssl i email: 20 ms na każdy start
+_IN_TEXT = str.maketrans({"&": "&amp;", "<": "&lt;", ">": "&gt;"})
+_IN_ATTRIBUTE = _IN_TEXT | str.maketrans({'"': "&quot;", "\n": "&#xa;", "\r": "&#xd;", "\t": "&#x9;"})
+
+
 def _element(tag: str, content: str | None = None, /, **attributes) -> str:
     """Element XML. Atrybuty o wartości None pomija."""
     attrs = "".join(
-        f" {key}={quoteattr(_xml_safe(str(value)))}"
+        f' {key}="{_xml_safe(str(value)).translate(_IN_ATTRIBUTE)}"'
         for key, value in attributes.items() if value is not None
     )
     return f"<{tag}{attrs}/>" if content is None else f"<{tag}{attrs}>{content}</{tag}>"
 
 
+def _escape(text: str) -> str:
+    """Tekst między znacznikami."""
+    return _xml_safe(text).translate(_IN_TEXT)
+
+
 def _xml_safe(text: str) -> str:
-    """XML 1.0 nie dopuszcza znaków sterujących, nawet w postaci encji."""
-    return "".join(ch if ch in "\t\n\r" or ch >= " " else "?" for ch in text)
+    """XML 1.0 nie dopuszcza znaków sterujących ani U+FFFE i U+FFFF, nawet w postaci encji."""
+    return "".join(ch if ch in "\t\n\r" or ch >= " " and ch not in "\ufffe\uffff" else "?"
+                   for ch in text)
+
+
+def _script_element(result: ScriptResult) -> str:
+    return _element("script", _data_elements(result.data) or None, id=result.id,
+                    output=result.output)
+
+
+def _data_elements(value: object) -> str:
+    """Dane ze skryptu jako <table> i <elem>, jak w XML-u nmapa."""
+    if not isinstance(value, (dict, list)):
+        return ""
+    items = value.items() if isinstance(value, dict) else ((None, item) for item in value)
+    return "".join(
+        _element("table", "\n" + _data_elements(item), key=name) + "\n"
+        if isinstance(item, (dict, list))
+        else _element("elem", _escape(as_text(item)), key=name) + "\n"
+        for name, item in items
+    )
 
 
 class XmlFormat(_Format):
@@ -484,6 +538,8 @@ class XmlFormat(_Format):
         parts.append(_element("hostnames", "".join(f"\n{name}" for name in names) + "\n"))
         if host.portlists:
             parts.append(self._ports(host))
+        if host.scripts:
+            parts.append(_element("hostscript", "".join(map(_script_element, host.scripts))))
         if host.rtt is not None and host.rtt.srtt >= 0:
             parts.append(_element("times", srtt=host.rtt.srtt, rttvar=host.rtt.rttvar,
                                   to=host.rtt.timeout))
@@ -512,7 +568,8 @@ class XmlFormat(_Format):
             lines.append(_element(
                 "port",
                 _element("state", state=result.state, reason=result.reason,
-                         reason_ttl=result.reason_ttl or 0) + self._service(result),
+                         reason_ttl=result.reason_ttl or 0) + self._service(result)
+                + "".join(map(_script_element, result.scripts)),
                 protocol=result.protocol, portid=result.port,
             ))
         return _element("ports", "\n".join(lines) + "\n")
@@ -523,7 +580,7 @@ class XmlFormat(_Format):
         if not name and not info.tls and not info.unknown_reply:
             return ""
         return _element(
-            "service", "".join(_element("cpe", escape(_xml_safe(cpe))) for cpe in info.cpe) or None,
+            "service", "".join(_element("cpe", _escape(cpe)) for cpe in info.cpe) or None,
             name=name or "unknown", product=info.product, version=info.version,
             extrainfo=info.extrainfo, hostname=info.hostname, ostype=info.ostype,
             devicetype=info.devicetype, tunnel="ssl" if info.tls else None,
@@ -583,6 +640,7 @@ class JsonFormat(_Format):
                 if not self.only_open or result.state in POSSIBLY_OPEN
             ],
             "summary": dict(Counter(str(result.state) for result in host.results)),
+            **_scripts_json(host.scripts),
         })
         return ""
 
@@ -608,7 +666,7 @@ class JsonFormat(_Format):
             if info.unknown_reply:
                 probe, reply = info.unknown_reply
                 port["version"]["unknown_reply"] = {"probe": probe, "pattern": _as_pattern(reply)}
-        return port
+        return port | _scripts_json(result.scripts)
 
     def end(self, report: ScanReport) -> str:
         return json.dumps({
@@ -624,6 +682,12 @@ class JsonFormat(_Format):
             "hosts_up": report.hosts_up,
             "hosts": self._hosts,
         }, indent=2, ensure_ascii=False) + "\n"
+
+
+def _scripts_json(scripts: tuple[ScriptResult, ...]) -> dict:
+    """Klucz "scripts", ale tylko wtedy, gdy jest co pokazać."""
+    found = [{"id": result.id, "output": result.output, "data": result.data} for result in scripts]
+    return {"scripts": found} if found else {}
 
 
 def render(fmt: _Format, report: ScanReport) -> str:

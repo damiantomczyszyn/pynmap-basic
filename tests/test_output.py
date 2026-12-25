@@ -16,7 +16,7 @@ from pynmap.output import (
     render,
     split_results,
 )
-from pynmap.ports import PortList
+from pynmap.ports import PortList, ScriptResult
 from pynmap.services import ServiceDB, ServiceInfo
 from pynmap.targets import Target
 from pynmap.timing import TimeoutInfo
@@ -584,3 +584,105 @@ def test_json_output_with_versions(versions):
     assert ports[8123]["version"]["unknown_reply"] == {
         "probe": "GetRequest", "pattern": r"moje \(v1\.0\)\r\n\x01<a&b>"}
     assert "version" not in ports[80]                 # filtrowanego nikt nie pytał
+
+
+# ---------------------------------------------------------------------------
+# Skrypty. Wzorzec: nmap 7.94, --script
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def scripts():
+    host = _host({21: (OPEN, Reason.SYNACK), 5901: (OPEN, Reason.SYNACK), 80: (OPEN, Reason.SYNACK),
+                  443: (CLOSED, Reason.RESETPEER)}, mac="AA:BB:CC:00:11:22")
+    found = host.portlist.results
+    found[21].scripts = (ScriptResult.of("ftp-anon", "Anonymous FTP login allowed (FTP code 230)"),)
+    found[5901].scripts = (
+        ScriptResult.of("banner", "RFB 003.008"),
+        ScriptResult.of("vnc-info", (
+            {"Protocol version": "3.8", "Security types": [{"type": 1, "name": "None"}],
+             "WARNING": "Server does not require authentication"},
+            "\n  Protocol version: 3.8\n  Security types: \n    None (1)"
+            "\n  WARNING: Server does not require authentication")))
+    host.scripts = (ScriptResult.of("smb2-security-mode", {
+        "3:1:1": ["Message signing enabled but not required"]}),)
+    return _report(host)
+
+
+def test_normal_output_with_scripts(scripts):
+    lines = _text(NormalFormat, report=scripts).splitlines()
+    start = next(n for n, line in enumerate(lines) if line.startswith("PORT"))
+    assert lines[start:start + 19] == [
+        "PORT     STATE  SERVICE",
+        "21/tcp   open   ftp",
+        "|_ftp-anon: Anonymous FTP login allowed (FTP code 230)",
+        "80/tcp   open   http",
+        "443/tcp  closed https",
+        "5901/tcp open   unknown",
+        "|_banner: RFB 003.008",
+        "| vnc-info: ",
+        "|   Protocol version: 3.8",
+        "|   Security types: ",
+        "|     None (1)",
+        "|_  WARNING: Server does not require authentication",
+        "MAC Address: AA:BB:CC:00:11:22 (Unknown)",
+        "",
+        "Host script results:",
+        "| smb2-security-mode: ",
+        "|   3:1:1: ",
+        "|_    Message signing enabled but not required",
+        "",
+    ]
+
+
+@pytest.mark.parametrize("output, lines", [
+    ("a\n", ["|_x: a"]),                                 # znak końca wiersza na końcu to nie wiersz
+    ("a\n\nb", ["| x: a", "| ", "|_b"]),
+    ("\x1b[2Jzłośliwy\r\x00\x9b\u202e tekst", ["|_x: \\x1B[2Jzłośliwy\\x0D\\x00\\x9B\\u202E tekst"]),
+    ("Panel\xa0sterowania\u2028\t!", ["|_x: Panel sterowania \t!"]),
+])
+def test_what_a_script_quotes_cannot_control_the_terminal(output, lines):
+    host = _host({80: (OPEN, Reason.SYNACK)})
+    host.portlist.results[80].scripts = (ScriptResult("x", output),)
+    text = _text(NormalFormat, host).split("\n")
+    start = next(n for n, line in enumerate(text) if line.startswith("80/tcp"))
+    assert text[start + 1:start + 1 + len(lines)] == lines
+
+
+def test_xml_output_with_scripts(scripts):
+    """Znak w znak tak, jak zapisał to nmap."""
+    text = _text(XmlFormat, report=scripts)
+    assert ('<script id="ftp-anon" output="Anonymous FTP login allowed (FTP code 230)"/>') in text
+    assert ('<script id="vnc-info" output="&#xa;  Protocol version: 3.8&#xa;  Security types: &#xa;    None (1)'
+            '&#xa;  WARNING: Server does not require authentication"><elem key="Protocol version">3.8</elem>\n'
+            '<table key="Security types">\n<table>\n<elem key="type">1</elem>\n<elem key="name">None</elem>\n'
+            '</table>\n</table>\n<elem key="WARNING">Server does not require authentication</elem>\n</script>'
+            ) in text
+    host = ET.fromstring(text).find("host")
+    assert [element.tag for element in host if element.tag in ("ports", "hostscript", "times")] == [
+        "ports", "hostscript", "times"]
+    assert host.find("hostscript/script/table").get("key") == "3:1:1"
+
+
+def test_xml_survives_what_scripts_quote():
+    nasty = "\x00<b>\ufffe & \"\u202e"
+    host = _host({80: (OPEN, Reason.SYNACK)})
+    host.portlist.results[80].scripts = (ScriptResult.of("x", ({nasty: [nasty]}, nasty)),)
+    script = ET.fromstring(_text(XmlFormat, host)).find(".//script")
+    clean = "?<b>? & \"\u202e"
+    assert (script.get("output"), script[0].get("key"), script[0][0].text) == (clean,) * 3
+
+
+def test_json_output_with_scripts(scripts):
+    host, = json.loads(_text(JsonFormat, report=scripts))["hosts"]
+    ports = {port["port"]: port for port in host["ports"]}
+    assert ports[21]["scripts"] == [{
+        "id": "ftp-anon", "output": "Anonymous FTP login allowed (FTP code 230)", "data": None}]
+    assert ports[5901]["scripts"][1]["data"]["Security types"] == [{"type": 1, "name": "None"}]
+    assert host["scripts"][0]["data"] == {"3:1:1": ["Message signing enabled but not required"]}
+    assert "scripts" not in ports[80]
+
+
+def test_grepable_output_has_no_scripts(scripts):
+    """Tak samo jest w nmapie: ten format opisuje każdy port jednym polem."""
+    assert "ftp-anon" not in _text(GrepableFormat, report=scripts)

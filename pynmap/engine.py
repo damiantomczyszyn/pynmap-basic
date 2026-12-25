@@ -49,7 +49,7 @@ from .constants import (
     ScanType,
 )
 from .icmp_budget import IcmpBudget
-from .ports import PortList, PortResult, order_ports
+from .ports import PortList, PortResult, ScriptResult, order_ports
 from .targets import Target
 from .timing import (
     ScanPerformanceVars,
@@ -155,6 +155,11 @@ class ScanOptions:
 
     def effective_host_timeout_s(self) -> float:
         return self.host_timeout_s or (self.timing.host_timeout_ms / 1000.0)
+
+    def conversations_at_once(self) -> int:
+        """Z iloma usługami naraz rozmawiają -sV i skrypty."""
+        usual = {3: 20, 4: 30, 5: 40}.get(self.timing.level, 1)
+        return max(self.min_parallelism, min(usual, self.max_parallelism or usual), 1)
 
     def build_perf(self) -> ScanPerformanceVars:
         perf = ScanPerformanceVars.from_template(
@@ -875,6 +880,7 @@ class HostReport:
     rtt: TimeoutInfo | None = None
     # ostrzeżenia, które osłabiają wiarygodność wyniku
     notes: list[str] = field(default_factory=list)
+    scripts: tuple[ScriptResult, ...] = ()     # skrypty z hostrule
     started_at: float | None = None      # czas zegarowy (time.time())
     listed: bool = False                 # -sL: tylko wypisany, o nic nie pytany
 
@@ -918,6 +924,27 @@ class HostReport:
             target=target, host_up=bool(target.up), skip_reason=target.problem,
             rtt=target.rtt, listed=listed,
         )
+
+
+class StageClock:
+    """
+    Ile z --host-timeout zostało hostowi w etapie po skanie portów (-sV, skrypty).
+
+    Limit obejmuje wszystko, co robimy z hostem, a etap zaczyna się dla niego, gdy
+    przyjdzie jego kolej.
+    """
+
+    def __init__(self, opts: ScanOptions):
+        self._limit = opts.effective_host_timeout_s()
+        self._started: dict[int, float] = {}         # id(raportu) -> chwila
+
+    def left(self, report: HostReport) -> float | None:
+        """Sekundy, 0 po przekroczeniu; None = bez limitu."""
+        if self._limit <= 0:
+            return None
+        now = time.monotonic()
+        used = report.elapsed_s + now - self._started.setdefault(id(report), now)
+        return max(0.0, self._limit - used)
 
 
 @dataclass

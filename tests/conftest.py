@@ -20,6 +20,8 @@ for path in (ROOT, ROOT / "web"):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
+from servers import Network, Servers  # noqa: E402
+
 from pynmap.winsock import disable_syn_retransmissions  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -141,6 +143,20 @@ def udp_server():
     yield start
     for server in servers:
         server.close()
+
+
+@pytest.fixture
+def servers():
+    """Serwery TCP: servers.tcp(rozmowa) zwraca numer portu."""
+    running = Servers()
+    yield running
+    running.close()
+
+
+@pytest.fixture
+def network(monkeypatch):
+    """Host w pamięci, z którym rozmawiają skrypty: network.tcp[80] = rozmowa."""
+    return Network(monkeypatch)
 
 
 @pytest.fixture

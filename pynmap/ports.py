@@ -172,6 +172,52 @@ def order_ports(
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class ScriptResult:
+    """Co powiedział skrypt."""
+
+    id: str
+    output: str
+    data: object = None                      # słownik albo lista; None = był tylko tekst
+
+    @classmethod
+    def of(cls, script_id: str, value: object) -> ScriptResult | None:
+        """Z tego, co zwrócił skrypt: tekstu, danych, pary (dane, tekst) albo niczego."""
+        data, text = value if isinstance(value, tuple) and len(value) == 2 else (value, None)
+        data = _plain(data)
+        if isinstance(data, str) and text is None:
+            data, text = None, data
+        output = "" if data is text is None else as_text(data) if text is None else _plain(str(text))
+        return cls(script_id, output, data) if output.strip() else None
+
+
+def as_text(value: object, indent: str = "  ") -> str:
+    """Słowniki i listy jako wcięte wiersze, tak jak układa je nmap."""
+    if isinstance(value, dict):
+        return "".join(f"\n{indent}{name}: {as_text(item, indent + '  ')}"
+                       for name, item in value.items())
+    if isinstance(value, list):
+        return "".join(f"\n{indent}{as_text(item, indent + '  ')}" for item in value)
+    return str(value).lower() if isinstance(value, bool) else str(value)
+
+
+def _plain(value: object) -> object:
+    """
+    Tylko to, co da się zapisać i w XML-u, i w JSON-ie: słowniki, listy, liczby i napisy.
+
+    Pustych miejsc (None) nie ma. Połówki znaków, które obcy serwer może przemycić
+    w JSON-ie ("\\ud800"), stają się zwykłym tekstem, bo nie dałoby się ich zapisać do pliku.
+    """
+    if isinstance(value, dict):
+        return {str(_plain(name)): _plain(item) for name, item in value.items() if item is not None}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_plain(item) for item in value if item is not None]
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    text = value.decode("utf-8", "backslashreplace") if isinstance(value, bytes) else str(value)
+    return text.encode("utf-8", "backslashreplace").decode()
+
+
 @dataclass
 class PortResult:
     """Jeden wynik: stan + powód + ile prób zużyliśmy."""
@@ -185,6 +231,7 @@ class PortResult:
     protocol: Protocol = Protocol.TCP
     reply: bytes | None = None               # co odpisał port UDP; -sV zaczyna od tego
     service: ServiceInfo | None = None       # tylko po -sV
+    scripts: tuple[ScriptResult, ...] = ()   # tylko po --script
 
 
 # Co zostaje, gdy na jeden port przyszły dwie różne odpowiedzi — odpowiednik
