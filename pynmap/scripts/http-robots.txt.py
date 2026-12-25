@@ -26,14 +26,17 @@ async def action(host, port, net):
     summary = f"{len(paths)} disallowed {'entry' if len(paths) == 1 else 'entries'} "
     if len(shown) < len(paths):
         summary += f"({len(shown)} shown)"
-    return "\n".join([summary, *rows(shown)])
+    return f"{summary}\n{layout(shown)}"
 
 
-def rows(paths, width=50):
-    """Po kilka ścieżek w wierszu."""
-    lines = [""]
+def layout(paths, width=50):
+    """Po kilka ścieżek w wierszu, łamanych w tych samych miejscach co w nmapie."""
+    words, used = [], 0
     for path in paths:
-        if lines[-1] and len(lines[-1]) + len(path) > width:
-            lines.append("")
-        lines[-1] += (" " if lines[-1] else "") + path
-    return lines
+        if used and used + len(path) > width:
+            words.append("\n" + path)
+            used = 0
+        else:
+            words.append(path)
+            used += len(path)
+    return " ".join(words)

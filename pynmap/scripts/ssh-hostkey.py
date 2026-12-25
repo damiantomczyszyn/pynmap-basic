@@ -83,7 +83,7 @@ async def action(host, port, net):
         {"type": key_name(key), "bits": bits(key),
          "fingerprint": hashlib.md5(key, usedforsecurity=False).hexdigest(),
          "sha256": fingerprint(key, "sha256"),
-         "key": f"{key_name(key)} {base64.b64encode(key).decode()}"}
+         "key": base64.b64encode(key).decode()}
         for _kind, key in keys
     ]
     return data, "\n" + "\n".join(lines)

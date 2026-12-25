@@ -42,11 +42,12 @@ async def listen(connection, seconds, messages):
     found, loop = {}, asyncio.get_running_loop()
     end = loop.time() + seconds
     try:
-        for _ in range(messages):
+        while messages > 0:
             connection.timeout_s = max(0.01, end - loop.time())
             kind, flags, body = await packet(connection)
-            if kind != PUBLISH:
+            if kind != PUBLISH:                              # np. potwierdzenie subskrypcji
                 continue
+            messages -= 1
             size = 2 + int.from_bytes(body[:2], "big")
             skip = 2 if flags & 6 else 0                     # numer wiadomości, tylko gdy QoS > 0
             topic = body[2:size].decode("utf-8", "replace")

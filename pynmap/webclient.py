@@ -43,6 +43,7 @@ class Response:
     body: bytes = b""
     # adresy z nagłówków Location, także ten, za którym już nie poszliśmy
     redirects: list[str] = field(default_factory=list)
+    path: str = "/"                        # skąd ostatecznie jest ta strona
 
     def header(self, name: str) -> str | None:
         """Wartość nagłówka bez względu na wielkość liter; powtórzony jest sklejony przecinkami."""
@@ -116,10 +117,11 @@ class Website:
             if target is None:
                 break
             visited.append(target)
-            path = self._inside(path, target)
-            if path is None or len(visited) > redirects:
+            following = self._inside(path, target)
+            if following is None or len(visited) > redirects:
                 break
-        return Response(page.status, page.status_line, page.headers, page.body, visited)
+            path = following
+        return Response(page.status, page.status_line, page.headers, page.body, visited, path)
 
     def _inside(self, path: str, target: str) -> str | None:
         """Ścieżka, do której prowadzi przekierowanie, albo None, gdy to inny serwer."""

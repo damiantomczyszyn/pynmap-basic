@@ -45,6 +45,9 @@ LIMITED_SCANNER, LIMITED = "198.18.97.1", "198.18.97.2"
 SERVICE_NETNS, SERVICE_OUTSIDE, SERVICE_INSIDE = "pynmap-srv", "pynmap-srv0", "pynmap-srv1"
 SERVICE_SCANNER, SERVICE_HOST = "198.18.96.1", "198.18.96.2"
 SILENT_PORT, FIRST_SERVICE_PORT = 30000, 30001
+# Czwarty rozmawia ze skryptami: ci/script_host.py
+SCRIPT_NETNS, SCRIPT_OUTSIDE, SCRIPT_INSIDE = "pynmap-skr", "pynmap-skr0", "pynmap-skr1"
+SCRIPT_SCANNER, SCRIPT_HOST = "198.18.95.1", "198.18.95.2"
 
 # Najdłuższy scenariusz trwa w obu programach kilkanaście sekund
 TIME_LIMIT_S = 60
@@ -226,7 +229,9 @@ def lab(directory: Path):
                           SERVICE_HOST, limit=0)
         certificate = directory / "cert.pem"
         sh("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
-           "-subj", "/CN=lab", "-keyout", str(directory / "key.pem"), "-out", str(certificate))
+           "-subj", "/C=PL/ST=Mazowieckie/O=Laboratorium/CN=lab.example",
+           "-addext", "subjectAltName=DNS:lab.example,DNS:*.lab.example,IP:198.18.95.2",
+           "-keyout", str(directory / "key.pem"), "-out", str(certificate))
         with certificate.open("a") as file:
             file.write((directory / "key.pem").read_text())
         servers.append(subprocess.Popen(
@@ -236,6 +241,12 @@ def lab(directory: Path):
         json.dump([[*service, base64.b64encode(data).decode()]
                    for *service, data in FAKE_SERVICES], servers[-1].stdin)
         servers[-1].stdin.close()
+        inside = add_host(SCRIPT_NETNS, SCRIPT_OUTSIDE, SCRIPT_INSIDE, SCRIPT_SCANNER, SCRIPT_HOST,
+                          limit=0)
+        servers.append(subprocess.Popen(
+            [*inside, sys.executable, str(ROOT / "ci/script_host.py"), str(certificate), SCRIPT_HOST],
+            stdout=subprocess.PIPE, text=True,
+        ))
         for server in servers:
             server.stdout.readline()
         yield
@@ -264,7 +275,7 @@ def nmap_without_scripts(directory: Path) -> Path:
 
 def remove_lab() -> None:
     for interface, netns in ((OUTSIDE, NETNS), (LIMITED_OUTSIDE, LIMITED_NETNS),
-                             (SERVICE_OUTSIDE, SERVICE_NETNS)):
+                             (SERVICE_OUTSIDE, SERVICE_NETNS), (SCRIPT_OUTSIDE, SCRIPT_NETNS)):
         subprocess.run(["ip", "link", "del", interface], capture_output=True)
         subprocess.run(["ip", "netns", "del", netns], capture_output=True)
 
@@ -291,6 +302,7 @@ def read_report(path: Path, what: str) -> dict:
           "targets" {adres: "cel"}
           "scanned" {port/protokół: "skanowany"} — z samej listy zamówionych portów
           "services" {port/protokół: wszystko, co wiadomo o usłudze}
+          "scripts"  {port/protokół albo "host": {skrypt: {"tekst": ..., "dane": ...}}}
           "trace"    {wiersz z --packet-trace: "tak"}
     """
     root = ET.parse(path).getroot()
@@ -304,6 +316,11 @@ def read_report(path: Path, what: str) -> dict:
             f"{port.get('portid')}/{port.get('protocol')}": _service(port)
             for port in root.iter("port")
         }
+    if what == "scripts":
+        owners = [(f"{port.get('portid')}/{port.get('protocol')}", port) for port in root.iter("port")]
+        owners += [("host", found) for found in root.iter("hostscript")]
+        return {name: {script.get("id"): _script(script) for script in owner.findall("script")}
+                for name, owner in owners}
     result = {}
     for host in root.findall("host"):
         address = next(a.get("addr") for a in host.findall("address") if "ip" in a.get("addrtype"))
@@ -357,6 +374,30 @@ def _service(port: ET.Element) -> dict:
                     "cpe": " ".join(cpe.text for cpe in service.findall("cpe"))}
 
 
+def _script(script: ET.Element) -> dict:
+    """Tekst i dane skryptu, bez tego, co świadomie robimy inaczej."""
+    def data(element: ET.Element) -> list:
+        found = [(child.get("key"), child.text if child.tag == "elem" else data(child))
+                 for child in element if not known_difference(child)]
+        # kolejność ma znaczenie tylko w listach, a klucze nmap układa alfabetycznie
+        return found if element.find("*[@key]") is None else sorted(found, key=lambda item: item[0])
+
+    def known_difference(element: ET.Element) -> bool:
+        # z rozszerzeń certyfikatu pokazujemy tylko nazwy, dla których go wydano
+        name = element.findtext("elem[@key='name']", "")
+        return name.startswith("X509v3") and "Alternative" not in name or element.get("key") == "sha256"
+
+    return {"tekst": script.get("output").replace("\r", "").rstrip(), "dane": data(script)}
+
+
+def forget_extra_data(nmap: dict, pynmap: dict) -> None:
+    """Część skryptów nmapa zwraca sam tekst, a nasze także dane. To nie jest niezgodność."""
+    for port, scripts in nmap.items():
+        for name, found in scripts.items():
+            if not found["dane"] and name in pynmap.get(port, {}):
+                pynmap[port][name]["dane"] = []
+
+
 def differences(nmap: dict, pynmap: dict, prefix: str = "") -> list[str]:
     lines = []
     for key in sorted(nmap.keys() | pynmap.keys(), key=str):
@@ -400,6 +441,8 @@ class Scenario:
                 return [f"{program[0]}: {problem}"], *[*times, 0.0][:2]
             reports.append(trace_lines(done.stdout + done.stderr) if self.what == "trace"
                            else read_report(path, self.what))
+        if self.what == "scripts":
+            forget_extra_data(*reports)
         problems = differences(*reports)
         if problems:      # np. "Skipping 198.18.99.2 (...)", czego w XML-u nie widać
             problems += [f"pynmap: {line}" for line in (done.stdout + done.stderr).splitlines()
@@ -439,6 +482,15 @@ UDP_SERVICES = ",".join(
     str(port) for protocol, port, *_rest in FAKE_SERVICES if protocol == "udp")
 # 6 s czekania na baner to większość czasu, więc pytamy o wiele portów naraz
 VERSIONS = "-sV -T5 --min-parallelism 100"
+
+# Tylko skrypty, które mają i nmap, i my. Bez upnp-info: ten z nmapa 7.94 nie pobiera opisu
+# urządzenia, bo szuka w adresie znaku końca wiersza, który sam wcześniej usunął.
+SCRIPTS = ("http-title,http-methods,http-robots.txt,http-auth,http-cookie-flags,http-generator,"
+           "http-headers,ssl-cert,tls-alpn,ssh-hostkey,ftp-anon,smtp-commands,redis-info,vnc-info,"
+           "mqtt-subscribe,smb2-security-mode,smb2-time")
+UDP_SCRIPTS = "snmp-sysdescr,dns-recursion,nbstat,dns-service-discovery"
+SCRIPT_PORTS = "21,22,25,80,143,443,445,1883,5900,6379,8000,8008,8080"
+SCRIPT_ARGS = "mqtt-subscribe.listen-msgs=1"
 
 SCENARIOS = [
     Scenario("syn", f"-sS {WIDE}"),
@@ -496,6 +548,10 @@ SCENARIOS = [
         "services"),
     Scenario("usługi udp", f"-sU {VERSIONS} --version-intensity 1 -p {UDP_SERVICES} "
                            f"{SERVICE_HOST}", "services"),
+    Scenario("skrypty", f"-sS -T4 -p {SCRIPT_PORTS} --script {SCRIPTS} --script-args {SCRIPT_ARGS} "
+                        f"{SCRIPT_HOST}", "scripts"),
+    Scenario("skrypty udp", f"-sU -sS -T4 -p U:53,137,161,1900,5353,T:445 --script {UDP_SCRIPTS} "
+                            f"{SCRIPT_HOST}", "scripts"),
     Scenario("ślad pakietów", f"-sS -T4 -p 22,81,100,200-206 --packet-trace {TARGET}", "trace"),
     Scenario("ślad połączeń", f"-sT -T4 -Pn -p 22,81,201 --packet-trace {TARGET}", "trace"),
     Scenario("lista celów", f"-sL {NETWORK}/28 198.18.98-99.7,30-32 --exclude {NETWORK}/30",

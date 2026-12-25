@@ -1,5 +1,5 @@
 """
-Wszystkie nagłówki odpowiedzi serwera WWW.
+Wszystkie nagłówki odpowiedzi serwera WWW, a po przekierowaniu strony, do której prowadzi.
 
 Argument: http-headers.path (domyślnie /).
 """
@@ -12,9 +12,9 @@ portrule = http
 
 
 async def action(host, port, net):
-    path, method = net.arg("path", "/"), "HEAD"
-    page = await net.http_request("HEAD", path)
+    whole = await net.http_get(net.arg("path", "/"))
+    page, method = await net.http_request("HEAD", whole.path), "HEAD"
     if page.status != 200:                               # nie każdy umie HEAD
-        page, method = await net.http_request("GET", path), "GET"
+        page, method = whole, "GET"
     lines = [f"  {name}: {value}" for name, value in page.headers]
     return dict(page.headers), "\n" + "\n".join([*lines, "  ", f"  (Request type: {method})\n"])

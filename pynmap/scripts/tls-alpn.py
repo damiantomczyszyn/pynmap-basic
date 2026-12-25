@@ -5,11 +5,12 @@ Podczas uzgadniania szyfrowania klient podaje listę, a serwer wybiera jeden (AL
 Pytamy ponownie, już bez wybranego, aż nic nie zostanie.
 """
 
-from pynmap.scripting import NoAnswer, tls
+from pynmap.scripting import NoAnswer
+from pynmap.starttls import can_encrypt, encrypted_connection
 
 CATEGORIES = ("default", "discovery", "safe")
 
-portrule = tls
+portrule = can_encrypt
 
 PROTOCOLS = [
     "h2", "http/1.1", "http/1.0", "http/0.9", "spdy/3", "spdy/2", "spdy/1", "mqtt", "imap", "pop3",
@@ -22,7 +23,7 @@ async def action(host, port, net):
     left, chosen = list(PROTOCOLS), []
     while left:
         try:
-            async with net.connect(encrypted=True, alpn=left) as connection:
+            async with encrypted_connection(net, left) as connection:
                 protocol = connection.alpn
         except (NoAnswer, OSError):                      # „żaden mi nie pasuje” to też odpowiedź
             break

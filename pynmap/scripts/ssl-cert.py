@@ -7,68 +7,17 @@ z nazwy pokazuje więcej: wystawcę, klucz i skróty.
 """
 
 from pynmap.certificates import parse_certificate
-from pynmap.scripting import port_or_service, tls
+from pynmap.starttls import can_encrypt, encrypted_connection
 
 CATEGORIES = ("default", "discovery", "safe")
 
-# usługa: (przywitanie, prośba o szyfrowanie, początek zgody)
-STARTTLS = {
-    "smtp": (b"EHLO pynmap\r\n", b"STARTTLS\r\n", b"220"),
-    "imap": (b"", b"a1 STARTTLS\r\n", b"a1 OK"),
-    "pop3": (b"", b"STLS\r\n", b"+OK"),
-    "ftp": (b"", b"AUTH TLS\r\n", b"234"),
-}
-# To samo w protokołach binarnych: (prośba, długość odpowiedzi, który bajt i co oznacza zgodę)
-BINARY = {
-    "postgresql": ("0000000804d2162f", 1, 0, ord("S")),
-    "ms-wbt-server": ("030000130ee000000000000100080003000000", 19, 11, 2),
-}
-PORTS = {21: "ftp", 25: "smtp", 110: "pop3", 143: "imap", 587: "smtp", 3389: "ms-wbt-server",
-         5432: "postgresql"}
-
-starttls = port_or_service(PORTS, [*STARTTLS, *BINARY, "submission"])
-
-
-def portrule(host, port):
-    return tls(host, port) or starttls(host, port)
+portrule = can_encrypt
 
 
 async def action(host, port, net):
-    encrypted = tls(host, port)
-    async with net.connect(encrypted=encrypted) as connection:
-        if not encrypted:
-            known = port.service in STARTTLS or port.service in BINARY
-            service = port.service if known else PORTS.get(port.number, "smtp")
-            ask = ask_in_text if service in STARTTLS else ask_in_binary
-            if not await ask(connection, service):
-                return None
-            await connection.start_tls()
+    async with encrypted_connection(net) as connection:
         certificate = parse_certificate(connection.certificate)
     return data(certificate), text(certificate, net.verbose)
-
-
-async def ask_in_binary(connection, service):
-    question, size, position, consent = BINARY[service]
-    await connection.send(bytes.fromhex(question))
-    return (await connection.read_exactly(size))[position] == consent
-
-
-async def ask_in_text(connection, service):
-    hello, question, consent = STARTTLS[service]
-    await reply(connection)                              # powitanie serwera
-    if hello:
-        await connection.send(hello)
-        await reply(connection)
-    await connection.send(question)
-    return (await reply(connection)).startswith(consent)
-
-
-async def reply(connection):
-    """Ostatni wiersz odpowiedzi. Wcześniejsze poznaje się po kresce ("250-") albo gwiazdce."""
-    line = await connection.read_line()
-    while line[3:4] == b"-" or line.startswith(b"* CAPABILITY"):
-        line = await connection.read_line()
-    return line
 
 
 SHORT = ("commonName", "organizationName", "stateOrProvinceName", "countryName")

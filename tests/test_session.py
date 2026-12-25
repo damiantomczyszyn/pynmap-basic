@@ -300,7 +300,7 @@ def test_scripts_run_after_version_detection_and_share_its_time_limit(two_scans,
     report, = run(iter_targets(["10.0.0.2"]), OPTS, _plan(SYN, ping=False, version="w", scripts="s"))
     ports = seen[0][2]                               # tyle trwał skan portów
     assert seen == [("wersje", "w", ports), ("skrypty", "s", round(ports + 0.2, 1))]
-    assert report.elapsed_s >= ports + 0.3
+    assert report.elapsed_s > ports + 0.25           # zegar Windowsa skacze co 16 ms
 
 
 def test_interrupted_scripts_still_show_the_ports(two_scans, monkeypatch):

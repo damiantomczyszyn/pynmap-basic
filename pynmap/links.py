@@ -210,9 +210,9 @@ class Connection:
         """Protokół, który serwer wybrał z zaproponowanych przy nawiązywaniu TLS."""
         return self._link.tls.selected_alpn_protocol() if self._link.tls else None
 
-    async def start_tls(self) -> None:
+    async def start_tls(self, alpn: Sequence[str] = ()) -> None:
         """Od tej chwili rozmowa jest szyfrowana (STARTTLS)."""
-        await self._in_time(self._link.start_tls(tls_context(), self._name))
+        await self._in_time(self._link.start_tls(tls_context(alpn), self._name))
 
     async def send(self, data: bytes | str) -> None:
         data = data.encode() if isinstance(data, str) else data

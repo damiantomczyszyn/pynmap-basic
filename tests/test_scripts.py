@@ -121,7 +121,9 @@ def test_http_robots_shows_more_when_asked(network, verbose, shown):
     summary, *rows = result.output.split("\n")
     assert summary == "50 disallowed entries " + (f"({shown} shown)" if shown < 50 else "")
     assert " ".join(rows).split() == [f"/katalog/{n}" for n in range(shown)]
-    assert 40 < len(rows[0]) <= 51 and len(rows) > 3
+    # nmap łamie wiersz po 50 znakach, nie licząc spacji
+    assert rows[:2] == ["/katalog/0 /katalog/1 /katalog/2 /katalog/3 /katalog/4 ",
+                        "/katalog/5 /katalog/6 /katalog/7 /katalog/8 /katalog/9 "]
 
 
 def test_http_auth(network):
@@ -177,6 +179,13 @@ def test_http_headers(network):
     assert result.data == {"Content-Length": "0", "Server": "kamera/1.0"}
     result = _web(network, "http-headers", {"/": page("x", Server="stary")})        # HEAD: 404
     assert "Server: stary" in result.output and "(Request type: GET)" in result.output
+    assert network.asked == ["GET /", "HEAD /"]
+
+
+def test_http_headers_after_a_redirect(network):
+    result = _web(network, "http-headers", {
+        "/": page(status="302 Found", Location="/a"), "/a": "x", "HEAD /a": page(Server="b")})
+    assert "Server: b" in result.output and network.asked == ["GET /", "GET /a", "HEAD /a"]
 
 
 @pytest.mark.parametrize("script", [
@@ -375,6 +384,12 @@ def test_tls_alpn(network, known, output):
     assert (result and result.output) == output
 
 
+def test_tls_alpn_after_a_plain_beginning(network):
+    network.tcp[21] = _dialog(b"220 ftp\r\n", (b"AUTH TLS\r\n",), b"234 zaczynaj\r\n")
+    network.starttls[21] = MemoryTls(alpn=["ftp"])
+    assert network.run("tls-alpn").output == "\n  ftp"
+
+
 # ---------------------------------------------------------------------------
 # SSH
 # ---------------------------------------------------------------------------
@@ -451,7 +466,7 @@ def test_ssh_hostkey(network):
     assert result.data[2] == {
         "type": "ssh-ed25519", "bits": 256, "fingerprint": md5[2].replace(":", ""),
         "sha256": "SHA256:xwthHLx8mWUpy5ZHPVpJonBCBoUyD8mbXQehb8gMwuE",
-        "key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHi+vP4oupLNItHo2SVnXBke6Fm1TGsMqFCaqBAOW6lF"}
+        "key": "AAAAC3NzaC1lZDI1NTE5AAAAIHi+vP4oupLNItHo2SVnXBke6Fm1TGsMqFCaqBAOW6lF"}
 
 
 @pytest.mark.parametrize("style, text", [
@@ -513,7 +528,7 @@ def test_ftp_anon(network):
     _ftp(network)
     assert network.run("ftp-anon").output == (
         "Anonymous FTP login allowed (FTP code 230)\ndrwxr-xr-x    2 ftp ftp 4096 Jan 01 12:00 pub\n"
-        "drwxrwxrwx    2 ftp ftp 4096 Jan 01 12:00 upload [writeable]")
+        "drwxrwxrwx    2 ftp ftp 4096 Jan 01 12:00 upload [NSE: writeable]")
 
 
 @pytest.mark.parametrize("args, verbose, lines, more", [

@@ -62,7 +62,7 @@ async def listing(control, net, limit):
             pass
     lines = received.decode("utf-8", "replace").splitlines()
     shown = lines[:limit] if limit > 0 else lines
-    shown = [f"{line} [writeable]" if WRITEABLE.match(line) else line for line in shown]
+    shown = [f"{line} [NSE: writeable]" if WRITEABLE.match(line) else line for line in shown]
     if len(shown) < len(lines):
         shown.append(f"Only {len(shown)} shown. Use --script-args ftp-anon.maxlist=-1 to see all.")
     return shown

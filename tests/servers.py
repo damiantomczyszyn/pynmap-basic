@@ -10,7 +10,7 @@ import ssl
 import threading
 from pathlib import Path
 
-from pynmap import script_engine
+from pynmap import links, script_engine
 from pynmap.constants import PortState, Protocol, Reason
 from pynmap.engine import HostReport, ScanOptions
 from pynmap.links import Link
@@ -96,9 +96,9 @@ class Servers:
 class MemoryLink(Link):
     """Połączenie z talk(powiedz, posłuchaj) bez żadnych gniazd."""
 
-    def __init__(self, talk, tls=None):
+    def __init__(self, talk, tls=None, later=None):
         self._heard, self._said = asyncio.Queue(), asyncio.Queue()
-        self.tls = tls
+        self.tls, self._later = tls, later or MemoryTls()
         self._server = asyncio.ensure_future(self._serve(talk))
 
     async def _serve(self, talk):
@@ -110,8 +110,8 @@ class MemoryLink(Link):
         finally:
             self._said.put_nowait(None)              # rozłączenie
 
-    async def start_tls(self, _context, _name):
-        self.tls = MemoryTls()
+    async def start_tls(self, context, _name):
+        self.tls = self._later.agree(context)
 
     async def send(self, payload):
         self._heard.put_nowait(payload)
@@ -183,14 +183,17 @@ class Web:
 class Network:
     """
     Host w pamięci. `tcp` i `udp` to rozmowy na poszczególnych portach, a reszta
-    portów jest zamknięta. Porty z `encrypted` mówią tylko przez TLS.
+    portów jest zamknięta. Porty z `encrypted` mówią tylko przez TLS, a `starttls`
+    mówi, jakiego TLS używają te, które szyfrują dopiero na prośbę.
     """
 
     def __init__(self, monkeypatch):
         self.tcp, self.udp = {}, {}
         self.encrypted: dict[int, MemoryTls] = {}
+        self.starttls: dict[int, MemoryTls] = {}
         self.opened: list[tuple[int, bool]] = []       # (port, czy z TLS)
-        monkeypatch.setattr(script_engine, "tls_context", lambda alpn=(): list(alpn) or True)
+        for module in (script_engine, links):
+            monkeypatch.setattr(module, "tls_context", lambda alpn=(): list(alpn) or True)
         monkeypatch.setattr(script_engine.TcpLink, "open", self._open_tcp)
         monkeypatch.setattr(script_engine.UdpLink, "open", self._open_udp)
 
@@ -201,7 +204,7 @@ class Network:
         ready = self.encrypted.get(port)
         if (tls is None) != (ready is None):
             raise ConnectionResetError("jedna strona szyfruje, a druga nie")
-        return MemoryLink(self.tcp[port], ready and ready.agree(tls))
+        return MemoryLink(self.tcp[port], ready and ready.agree(tls), self.starttls.get(port))
 
     async def _open_udp(self, _target, port, _opts):
         if port not in self.udp:
