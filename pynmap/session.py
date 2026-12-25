@@ -10,13 +10,14 @@ sieci pojawiają się na bieżąco, a w pamięci nie rośnie lista martwych adre
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import islice
 from typing import TYPE_CHECKING
 
 from .constants import Reason, ScanType
 from .discovery import PingProbe, discover
 from .engine import HostReport, ScanInterrupted, ScanOptions
+from .progress import PING_STAGE, SCAN_STAGES, SERVICE_STAGE, Progress
 from .scan_connect import connect_scan
 from .scan_raw import raw_scan
 from .scan_udp import udp_scan
@@ -47,6 +48,7 @@ class Plan:
     resolve_dead: bool = False                 # -R
     min_hostgroup: int = 1
     max_hostgroup: int = 100_000
+    progress: Progress = field(default_factory=Progress)
 
 
 def host_group_size(plan: Plan, opts: ScanOptions, first: bool) -> int:
@@ -86,7 +88,9 @@ def run(targets: Iterable[Target], opts: ScanOptions, plan: Plan) -> Iterator[Ho
         # Przed skanem innym niż -sT ARP działa mimo -Pn, jak w nmapie
         arp_despite_pn = any(scan.scan_type is not ScanType.CONNECT for scan in plan.scans)
         use_arp = plan.use_arp and (plan.ping or arp_despite_pn)
+        plan.progress.begin(PING_STAGE, len(block))
         discover(block, opts, plan.ping_probes, use_arp, plan.ping)
+        plan.progress.up += sum(bool(target.up) for target in block)
         if plan.resolve:
             reverse_lookup(t for t in block if t.up or plan.resolve_dead)
 
@@ -95,6 +99,7 @@ def run(targets: Iterable[Target], opts: ScanOptions, plan: Plan) -> Iterator[Ho
             if target.up and plan.scans:
                 waiting.append(target)
             else:
+                plan.progress.completed += 1
                 yield HostReport.without_ports(target)
             if len(waiting) >= host_group_size(plan, opts, first_group):
                 yield from _scan_ports(waiting, plan)
@@ -124,6 +129,7 @@ def _scan_ports(targets: list[Target], plan: Plan) -> Iterator[HostReport]:
             opts.scan_type, raw_scan
         )
         left = [t for t in targets if id(t) not in reports or not reports[id(t)].timed_out]
+        plan.progress.begin(SCAN_STAGES[opts.scan_type], len(left))
         try:
             collect(scan(left, opts))
         except ScanInterrupted as exc:
@@ -135,10 +141,13 @@ def _scan_ports(targets: list[Target], plan: Plan) -> Iterator[HostReport]:
         # Import dopiero tutaj: z asyncio każdy inny skan startowałby o 15 ms dłużej
         from .service_scan import service_scan
 
+        left = [report for report in reports.values() if not report.timed_out]
+        plan.progress.begin(SERVICE_STAGE, len(left))
         try:
-            service_scan([r for r in reports.values() if not r.timed_out], opts, plan.version)
+            service_scan(left, opts, plan.version)
         except KeyboardInterrupt as exc:
             interrupted = exc                   # porty już znamy, więc i tak je pokazujemy
+    plan.progress.completed += len(reports)
     yield from (reports[id(target)] for target in targets if id(target) in reports)
     if interrupted:
         raise interrupted

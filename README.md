@@ -148,10 +148,13 @@ sudo python3 -m pynmap -sS -oA raport 192.168.1.10
 | Usługi i wersje | `-sV`, `--version-intensity`, `--version-light`, `--version-all`, `--version-trace`, `--allports`, `--versiondb`, `--versiondb-add` |
 | Tempo | `-T0`…`-T5`, `--min-rate`, `--max-rate`, `--max-retries`, `--host-timeout`, `--scan-delay`, `--max-scan-delay`, `--{initial,min,max}-rtt-timeout`, `--{min,max}-parallelism`, `--{min,max}-hostgroup`, `--defeat-icmp-ratelimit` |
 | Pakiety | `-g`, `-S`, `--ttl` |
+| Postęp | Enter w trakcie skanu, `--stats-every`, `--noninteractive` |
 | Wyjście | `--open`, `--reason`, `-v`, `-oN`, `-oG`, `-oX`, `-oJ`, `-oA`, `--append-output` |
 
 Opis każdej: `python3 -m pynmap --help`. Znaczenie stanów i powodów:
 [`docs/port-states.md`](docs/port-states.md).
+
+**Długi skan?** Naciśnij Enter, a program powie, co robi i kiedy skończy.
 
 **Baza usług.** Nazwy usług i kolejność `--top-ports` pochodzą z pliku
 `nmap-services`, jeśli w systemie jest nmap, a bez niego z wbudowanej listy
@@ -286,6 +289,7 @@ pynmap/
   discovery.py     wykrywanie hostów: ARP, ICMP, TCP           <- targets.cc
   engine.py        kolejki, retransmisje, tempo                <- scan_engine.cc
   timing.py        estymator RTT, okno zatłoczenia             <- timing.cc
+  progress.py      Enter, --stats-every: postęp i prognoza     <- timing.cc, nmap_tty.cc
   scan_connect.py  -sT przez nieblokujące connect()            <- scan_engine_connect.cc
   scan_udp.py      -sU przez zwykłe gniazda                    <- scan_engine_raw.cc
   icmp_budget.py   -sU: kiedy cisza coś znaczy                 (nmap tego nie ma)

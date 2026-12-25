@@ -87,7 +87,6 @@ jeśli jest nmap. Tani krok pośredni **[S]**: zgadywanie z samego TTL i okna
 | Element | Koszt | Uwagi |
 |---|---|---|
 | `--packet-trace` | S | log pakietów; najbardziej pomaga przy nauce |
-| `--stats-every`, stan po klawiszu | S | liczniki już są |
 | `servicefp` w `-oX` | S | odcisk nieznanej usługi w formacie nmapa |
 | `-sO` (protokoły IP) | S | tablica ICMP jest gotowa |
 | `-PO` | S | ping dowolnym protokołem IP |

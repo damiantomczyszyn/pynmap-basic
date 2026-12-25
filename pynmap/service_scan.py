@@ -33,6 +33,7 @@ from dataclasses import dataclass, replace
 from .constants import PortState, Protocol, Reason
 from .engine import HostReport, ScanOptions
 from .ports import PortResult
+from .progress import CHECK_EVERY_S
 from .service_probes import Finding, ProbeDB, ServiceProbe
 from .services import ServiceInfo
 from .targets import Target
@@ -95,11 +96,16 @@ class ServiceScanner:
     async def _scan(self, reports: list[HostReport]) -> None:
         turn = asyncio.Semaphore(self.parallelism)
         # najpierw porty na pewno otwarte, potem open|filtered
-        await asyncio.gather(*(
-            self._identify(turn, report, result)
+        tasks = [
+            asyncio.ensure_future(self._identify(turn, report, result))
             for state in (PortState.OPEN, PortState.OPEN_FILTERED)
             for report in reports for result in report.results if result.state is state
-        ))
+        ]
+        everything = asyncio.gather(*tasks)
+        while self.opts.on_progress and not everything.done():
+            await asyncio.wait([everything], timeout=CHECK_EVERY_S)
+            self.opts.on_progress(lambda: sum(task.done() for task in tasks) / len(tasks))
+        await everything
 
     async def _identify(
         self, turn: asyncio.Semaphore, report: HostReport, result: PortResult

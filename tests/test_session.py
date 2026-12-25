@@ -281,3 +281,23 @@ def test_interrupted_port_scan_does_not_start_version_detection(two_scans, monke
     monkeypatch.setattr(service_scan, "service_scan", lambda *_args: pytest.fail("nie teraz"))
     with pytest.raises(KeyboardInterrupt):
         list(run(iter_targets(["10.0.0.2"]), OPTS, _plan(SYN, ping=False, version="x")))
+
+
+def test_progress_follows_the_stages(two_scans, monkeypatch):
+    """Enter ma mówić, co się dzieje teraz i ile hostów jest już gotowych."""
+    monkeypatch.setattr(service_scan, "service_scan", lambda *_args: None)
+    plan = _plan(SYN, UDP, version="x", max_hostgroup=2)
+    stages, begin = [], plan.progress.begin
+
+    def note(stage, hosts):
+        begin(stage, hosts)
+        stages.append((stage, hosts, plan.progress.up, plan.progress.completed))
+
+    plan.progress.begin = note
+    list(run(iter_targets(["10.0.0.1-6"]), OPTS, plan))       # żyją 2, 4 i 6
+    assert stages == [
+        ("Ping Scan", 6, 0, 0),
+        ("SYN Stealth Scan", 2, 3, 2), ("UDP Scan", 2, 3, 2), ("Service Scan", 2, 3, 2),
+        ("SYN Stealth Scan", 1, 3, 5), ("UDP Scan", 1, 3, 5), ("Service Scan", 1, 3, 5),
+    ]
+    assert plan.progress.completed == 6

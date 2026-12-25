@@ -33,6 +33,7 @@ from .output import (
     XmlFormat,
 )
 from .ports import PortSpecError, parse_port_spec
+from .progress import Progress, keyboard
 from .scan_raw import RawSocketError, check_raw_access
 from .services import ServiceDB, ServiceDBError
 from .session import Plan, run
@@ -374,6 +375,10 @@ def build_parser() -> argparse.ArgumentParser:
                      help="pokaż tylko porty otwarte i być może otwarte")
     out.add_argument("--reason", dest="show_reason", action="store_true",
                      help="pokaż, skąd wiadomo, jaki jest stan")
+    out.add_argument("--stats-every", type=_positive_time, metavar="CZAS",
+                     help="pokazuj postęp co tyle czasu (na żądanie: Enter)")
+    out.add_argument("--noninteractive", action="store_true",
+                     help="nie reaguj na klawiaturę")
     out.add_argument("-v", dest="verbose", action="count", default=0,
                      help="więcej szczegółów (-vv, -v3: jeszcze więcej)")
     out.add_argument("-d", dest="debug", action="count", default=0,
@@ -604,6 +609,13 @@ def build_plan(args: argparse.Namespace, scans: tuple[ScanOptions, ...] = ()) ->
     )
 
 
+def build_progress(args: argparse.Namespace) -> Progress:
+    """Postęp na żądanie. Przy `-iL -` klawiatura jest zajęta, bo podaje cele."""
+    listening = not args.noninteractive and args.target_file != "-"
+    return Progress(every_s=args.stats_every or 0.0, verbose=args.verbose > 0,
+                    key_pressed=keyboard() if listening else None)
+
+
 def check_no_port_options(args: argparse.Namespace) -> None:
     """-sn i -sL nie skanują portów, więc opcje portów to sprzeczne polecenie."""
     stage = "-sn" if args.no_port_scan else "-sL"
@@ -767,6 +779,9 @@ def _main(argv: list[str]) -> int:
         if scan.scan_type.is_raw:
             check_raw_access(scan.scan_type)     # przed wykrywaniem hostów, nie po nim
     plan = build_plan(args, scans)
+    plan.progress = build_progress(args)
+    for scan in (opts, *scans):
+        scan.on_progress = plan.progress.tick
     targets = collect_targets(args)
 
     outputs = Outputs(args, services)

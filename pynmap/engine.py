@@ -86,6 +86,8 @@ MAX_ACTIVE_HOSTS = 512
 
 # Najdłuższy pojedynczy sen pętli, gdy nic konkretnego się nie szykuje.
 MAX_WAIT_S = 1.0
+# Gdy ktoś może zapytać o postęp, sen jest krótszy
+MAX_WAIT_WITH_PROGRESS_S = 0.25
 
 # Jak długo po timeoucie przyjmujemy jeszcze spóźnioną odpowiedź.
 MAX_LATE_REPLY_S = 10.0
@@ -130,6 +132,8 @@ class ScanOptions:
     # wołane co jakiś czas, gdy cel odpowiada na sondy UDP ok. raz na sekundę:
     # (adres, ile portów zostało, ile sekund to jeszcze potrwa)
     on_slow: Callable[[str, int, float], None] | None = None
+    # wołane kilka razy na sekundę z funkcją liczącą ułamek zrobionej pracy
+    on_progress: Callable[[Callable[[], float]], None] | None = None
 
     def effective_max_retries(self) -> int:
         return self.timing.max_retries if self.max_retries is None else self.max_retries
@@ -425,6 +429,19 @@ class HostScanStats:
     def completed(self) -> bool:
         """Odpowiednik HostScanStats::completed()."""
         return not self.work_left()
+
+    def completion(self) -> float:
+        """Ułamek zrobionej pracy: porty z wynikiem i wysłane próby pozostałych."""
+        ports, tries = len(self.portlist.requested), self.tryno_limit + 1
+        if self.icmp is not None and self.icmp.slow:
+            # O czasie decyduje tu cel, a nie liczba sond (jedna na sekundę)
+            now, left = clock(), ports - len(self.portlist.results)
+            elapsed = now - self.started_at
+            return min(elapsed / (elapsed + self.icmp.time_left(now, left)), 0.9999)
+        unfinished = sum(map(len, (self.ports_todo, self.active, self.waiting, self.parked,
+                                   self.bench, self.retry_stack)))
+        done = (ports - unfinished) * (tries - 1) + self.probes_sent
+        return min(done / (tries * ports), 0.9999)
 
     def find_probes(self, port: int) -> list[Probe]:
         """Sondy do danego portu, na które wciąż można dopasować odpowiedź."""
@@ -987,6 +1004,7 @@ class UltraScan:
         self._ping_host: HostScanStats | None = None
         self._last_group_ping_at = float("-inf")
         self._probes_at_last_group_ping = 0
+        self._hosts_total = 0
 
     # -- do zaimplementowania w podklasach ----------------------------------
 
@@ -1022,6 +1040,7 @@ class UltraScan:
     def _run(self, hosts: list[HostScanStats]) -> list[HostReport]:
         """Skanuje podane hosty i zwraca raporty w tej samej kolejności."""
         reports: dict[int, HostReport] = {}
+        self._hosts_total = len(hosts)
         self._queue.extend(hosts)
         self._reap(reports)
         try:
@@ -1032,6 +1051,8 @@ class UltraScan:
                 self._wait_for_replies()
                 self._process_timeouts()
                 self._reap(reports)
+                if self.opts.on_progress:
+                    self.opts.on_progress(self._completion)
         except KeyboardInterrupt:
             for host in hosts:
                 if id(host) not in reports:
@@ -1039,6 +1060,11 @@ class UltraScan:
                     self._finish(host, reports)
             raise ScanInterrupted([reports[id(host)] for host in hosts]) from None
         return [reports[id(host)] for host in hosts]
+
+    def _completion(self) -> float:
+        """Ułamek zrobionej pracy — odpowiednik getCompletionFraction()."""
+        done = self._hosts_total - len(self.incomplete) - len(self._queue)
+        return (done + sum(host.completion() for host in self.incomplete)) / self._hosts_total
 
     # -- wysyłanie ----------------------------------------------------------
 
@@ -1184,7 +1210,7 @@ class UltraScan:
         """Najbliższa chwila, w której pętla będzie miała co robić."""
         can_send = self._can_send(now)
         has_deadline = self.opts.effective_host_timeout_s() > 0
-        wake = now + MAX_WAIT_S
+        wake = now + (MAX_WAIT_WITH_PROGRESS_S if self.opts.on_progress else MAX_WAIT_S)
         for blocked_until in (self._deferred_until, self.group.send_no_earlier_than):
             if blocked_until > now:
                 wake = min(wake, blocked_until)

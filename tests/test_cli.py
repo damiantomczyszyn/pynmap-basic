@@ -22,6 +22,7 @@ from pynmap.cli import (
     build_options,
     build_parser,
     build_plan,
+    build_progress,
     build_scans,
     build_timing,
     check_no_port_options,
@@ -740,3 +741,23 @@ def test_ordinary_scan_does_not_wait_for_version_detection():
             "sys.exit(sum(name in sys.modules for name in ('asyncio', 'pynmap.service_probes')))")
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stderr
+
+
+def test_stats_every(capsys):
+    assert main(["-sT", "-Pn", "-n", "--stats-every", "300ms", "--max-rate", "100",
+                 "-p", "1-100", "127.0.0.1"]) == 0
+    captured = capsys.readouterr()
+    assert "undergoing Connect Scan" in captured.err and "Timing: About" in captured.err
+    assert "Stats" not in captured.out
+
+
+@pytest.mark.parametrize("options, listens", [
+    ([], True), (["--noninteractive"], False), (["-iL", "-"], False),
+])
+def test_who_listens_to_the_keyboard(options, listens, monkeypatch):
+    """Przy `-iL -` z klawiatury przychodzą cele, więc nie wolno ich podjadać."""
+    asked = []
+    monkeypatch.setattr("pynmap.cli.keyboard", lambda: asked.append(1))
+    progress = build_progress(_args([*options, "10.0.0.1"]))
+    assert bool(asked) is listens
+    assert (progress.every_s, progress.verbose) == (0.0, False)

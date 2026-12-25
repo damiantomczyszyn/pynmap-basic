@@ -696,3 +696,17 @@ def test_silent_port_is_not_asked_the_same_question_again(udp_server, monkeypatc
     server.received.clear()
     _identify(_udp_report(server.port))                  # otwarty, więc warto spróbować
     assert [data for data, _port in server.received] == [b"?", b"??"]
+
+
+def test_progress_is_the_share_of_finished_ports(servers):
+    async def quick(say, listen):
+        await say(b"SSH-2.0-Test\r\n")
+
+    async def slow(say, listen):
+        await asyncio.sleep(1)
+
+    seen = []
+    ports = [servers.tcp(quick) for _ in range(3)] + [servers.tcp(slow)]
+    _identify(_report(*ports), opts=ScanOptions(
+        timing=FAST, on_progress=lambda completion: seen.append(completion())))
+    assert seen[0] == 0.75 and seen[-1] == 1 and sorted(seen) == seen
