@@ -97,10 +97,34 @@ def accept_and_reset(conn) -> None:
         conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, LINGER_RST)
 
 
-def closed_port() -> int:
-    with socket.socket() as tmp:
+def closed_port(kind: int = socket.SOCK_STREAM) -> int:
+    with socket.socket(type=kind) as tmp:
         tmp.bind((LOCAL, 0))
         return tmp.getsockname()[1]
+
+
+@contextlib.contextmanager
+def udp_server(answers: bool):
+    """Usługa UDP, która odsyła to, co dostała, albo milczy; zwraca numer portu."""
+    srv = socket.socket(type=socket.SOCK_DGRAM)
+    srv.bind((LOCAL, 0))
+
+    def loop():
+        while True:
+            try:
+                data, peer = srv.recvfrom(2048)
+                srv.sendto(b"echo " + data, peer)
+            except ConnectionResetError:
+                pass                     # Windows: ICMP po wcześniejszej odpowiedzi
+            except OSError:
+                return
+
+    if answers:
+        threading.Thread(target=loop, daemon=True).start()
+    try:
+        yield srv.getsockname()[1]
+    finally:
+        srv.close()
 
 
 # ---------------------------------------------------------------------------
@@ -138,6 +162,70 @@ def report_connect(label: str, port: int, repeats: int, prepare=None) -> None:
         times = sorted(t for seen, t in outcomes if seen == text)
         line(label if count else "", f"{count}x {text}  [{times[0] * 1000:.1f}"
                                      f"–{times[-1] * 1000:.1f} ms]")
+
+
+def watch_udp(port: int, sends: int = 1, patience_s: float = 1.0) -> tuple[str, float]:
+    """Połączone gniazdo UDP krok po kroku. Odmowa ICMP wraca jako błąd gniazda."""
+    with socket.socket(type=socket.SOCK_DGRAM) as sock, selectors.DefaultSelector() as selector:
+        sock.setblocking(False)
+        sock.connect((LOCAL, port))
+        selector.register(sock, selectors.EVENT_READ)
+        started = time.perf_counter()
+        steps = []
+        for _ in range(sends):
+            try:
+                sock.send(b"")
+            except OSError as exc:
+                steps.append(f"send={errno.errorcode.get(exc.errno, exc.errno)}")
+        if not selector.select(patience_s):
+            return ", ".join([*steps, "cisza"]), time.perf_counter() - started
+        elapsed = time.perf_counter() - started
+        try:
+            steps.append(f"recv={sock.recv(2048)!r}")
+        except OSError as exc:
+            steps.append(f"recv={errno.errorcode.get(exc.errno, exc.errno)}")
+        return ", ".join(steps), elapsed
+
+
+def shared_source_port() -> str:
+    """Czy gniazda z tym samym portem źródłowym (-g) dostają każde swoją odpowiedź."""
+    with udp_server(True) as first, udp_server(True) as second:
+        clients = []
+        try:
+            port = closed_port(socket.SOCK_DGRAM)
+            for target in (first, second):
+                sock = socket.socket(type=socket.SOCK_DGRAM)
+                clients.append(sock)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind((LOCAL, port))
+                sock.connect((LOCAL, target))
+                sock.settimeout(0.5)
+            for number, sock in enumerate(clients):
+                sock.send(b"%d" % number)
+            return ", ".join(repr(sock.recv(64)) for sock in clients)
+        except OSError as exc:
+            return f"{type(exc).__name__}: {exc}"
+        finally:
+            for sock in clients:
+                sock.close()
+
+
+def show_udp_behaviour() -> None:
+    section("co system zgłasza dla UDP")
+    with udp_server(True) as answering, udp_server(False) as silent:
+        for label, port, sends, repeats in (
+            ("port otwarty, odpowiada", answering, 1, 3),
+            ("port otwarty, milczy", silent, 1, 1),
+            ("port zamknięty", closed_port(socket.SOCK_DGRAM), 1, 5),
+            ("zamknięty, dwa datagramy", closed_port(socket.SOCK_DGRAM), 2, 5),
+        ):
+            outcomes = [watch_udp(port, sends) for _ in range(repeats)]
+            for text, count in Counter(text for text, _ in outcomes).most_common():
+                slowest = max(t for seen, t in outcomes if seen == text)
+                line(label, f"{count}x {text}  [do {slowest * 1000:.1f} ms]")
+    line("wspólny port źródłowy", shared_source_port())
+    line("recvmsg / IP_RECVERR", f"{hasattr(socket.socket, 'recvmsg')} / "
+                                 f"{sys.platform.startswith('linux')}")
 
 
 def show_system() -> None:
@@ -217,6 +305,7 @@ def main() -> int:
     sys.stdout.reconfigure(errors="replace")   # konsola może nie znać polskich liter
     show_system()
     show_connect_behaviour()
+    show_udp_behaviour()
     show_raw_sockets()
     if sys.platform == "win32":
         show_system_arp()
