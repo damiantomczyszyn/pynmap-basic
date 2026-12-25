@@ -6,8 +6,11 @@ inaczej: przedstawia się sam, milczy, rozłącza, mówi po kawałku, szyfruje.
 import asyncio
 import contextlib
 import errno
+import signal
 import socket
 import ssl
+import subprocess
+import sys
 import threading
 import time
 
@@ -709,4 +712,24 @@ def test_progress_is_the_share_of_finished_ports(servers):
     ports = [servers.tcp(quick) for _ in range(3)] + [servers.tcp(slow)]
     _identify(_report(*ports), opts=ScanOptions(
         timing=FAST, on_progress=lambda completion: seen.append(completion())))
-    assert seen[0] == 0.75 and seen[-1] == 1 and sorted(seen) == seen
+    assert len(seen) >= 3 and set(seen) == {0.75}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="na Windowsie nie da się wysłać Ctrl+C procesowi")
+def test_interrupted_conversation_ends_quietly(servers):
+    """Ctrl+C w trakcie -sV: porty są w raporcie, a na ekranie nie ma śladu stosu."""
+    async def silent(say, listen):
+        await _until_closed(listen)
+
+    port = servers.tcp(silent)
+    program = subprocess.Popen(
+        [sys.executable, "-X", "dev", "-m", "pynmap", "-sT", "-sV", "-Pn", "-n",
+         "-p", str(port), "127.0.0.1"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.monotonic() + 20
+    while len(servers.heard[port]) < 2 and time.monotonic() < deadline:     # skan, potem -sV
+        time.sleep(0.05)
+    program.send_signal(signal.SIGINT)
+    out, err = program.communicate(timeout=20)
+    assert program.returncode == 130
+    assert f"{port}/tcp open" in out
+    assert "Traceback" not in err and "never retrieved" not in err

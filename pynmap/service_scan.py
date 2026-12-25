@@ -101,11 +101,16 @@ class ServiceScanner:
             for state in (PortState.OPEN, PortState.OPEN_FILTERED)
             for report in reports for result in report.results if result.state is state
         ]
-        everything = asyncio.gather(*tasks)
-        while self.opts.on_progress and not everything.done():
-            await asyncio.wait([everything], timeout=CHECK_EVERY_S)
+        watcher = asyncio.ensure_future(self._report_progress(tasks))
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            watcher.cancel()
+
+    async def _report_progress(self, tasks: list[asyncio.Future]) -> None:
+        while self.opts.on_progress:
+            await asyncio.sleep(CHECK_EVERY_S)
             self.opts.on_progress(lambda: sum(task.done() for task in tasks) / len(tasks))
-        await everything
 
     async def _identify(
         self, turn: asyncio.Semaphore, report: HostReport, result: PortResult

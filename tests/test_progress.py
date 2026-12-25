@@ -5,6 +5,7 @@ import os
 import select
 import sys
 import time
+import types
 
 import pytest
 from simnet import SimNet, UdpHost, closed
@@ -194,6 +195,22 @@ def test_no_keyboard_without_a_terminal(monkeypatch):
         assert keyboard() is None
     monkeypatch.setattr(sys, "stdin", None)          # np. pythonw na Windowsie
     assert keyboard() is None
+
+
+def test_windows_console(monkeypatch):
+    """
+    CI nie ma konsoli, więc udajemy ją. Strzałki to na Windowsie dwa kody, a jedno
+    naciśnięcie ma dać jeden raport, dlatego opróżniamy cały bufor.
+    """
+    keys = []
+    console = types.SimpleNamespace(kbhit=lambda: bool(keys), getwch=lambda: keys.pop(0))
+    monkeypatch.setitem(sys.modules, "msvcrt", console)
+    monkeypatch.setattr(progress.sys, "platform", "win32")
+    monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(isatty=lambda: True))
+    pressed = keyboard()
+    assert not pressed()
+    keys += ["\xe0", "H"]
+    assert pressed() and not pressed()
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="pseudoterminal jest tylko na Uniksach")
