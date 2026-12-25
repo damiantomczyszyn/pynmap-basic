@@ -44,6 +44,14 @@ def test_unknown_port_and_name():
     assert db.ports_for_name("nie-ma-takiej-uslugi") == []
 
 
+def test_unknown_in_the_file_is_not_a_name(tmp_path):
+    """nmap-services ma tysiące takich wierszy: port bez nazwy, ale ze statystyką."""
+    db = ServiceDB(_write(tmp_path, "unknown\t30005/tcp\t0.9\nssh\t22/tcp\t0.1\n"))
+    assert db.lookup(30005) is None
+    assert db.ports_for_name("unknown") == db.ports_for_name("unk*") == []
+    assert db.top_ports(1) == [30005]
+
+
 # ---------------------------------------------------------------------------
 # Plik zewnętrzny: to jest wejście użytkownika
 # ---------------------------------------------------------------------------

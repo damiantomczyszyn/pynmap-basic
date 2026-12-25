@@ -240,7 +240,7 @@ def test_socket_errors(udp_server, monkeypatch, reported_by, code, expected):
     if reported_by == "_send":
         monkeypatch.setattr(scan_udp, "_send", lambda _sock, _payload: code)
     else:
-        monkeypatch.setattr(scan_udp, "_read_datagram", lambda _sock: (code, None))
+        monkeypatch.setattr(scan_udp, "_read_datagram", lambda _sock: (code, None, b""))
     assert _verdicts(_scan(port)) == {port: expected}
 
 
@@ -248,7 +248,7 @@ def test_unknown_error_is_not_an_answer(udp_server, monkeypatch):
     """Kiedyś każdy nieznany błąd odbioru dawał "open"."""
     def failing(sock):
         sock.recv(100)
-        return 12345, None
+        return 12345, None, b""
 
     monkeypatch.setattr(scan_udp, "_read_datagram", failing)
     port = udp_server().port
@@ -400,3 +400,20 @@ def test_udp_ping_asks_only_hosts_that_ignored_tcp(monkeypatch):
     asked.clear()
     discover([Target(ip="192.0.2.1")], _opts(), [udp], use_arp=False)
     assert asked == ["192.0.2.1"]
+
+
+# ---------------------------------------------------------------------------
+# Odpowiedź dla -sV
+# ---------------------------------------------------------------------------
+
+
+def test_reply_is_kept_for_version_detection(udp_server, closed_udp_port):
+    """OpenVPN na powtórzone pytanie już nie odpisze, więc pierwsza odpowiedź jest cenna."""
+    talking, empty = udp_server(lambda _data: b"OpenVPN").port, udp_server(lambda _d: b"").port
+    huge = udp_server(lambda _data: bytes(range(256)) * 20).port
+    results = _scan(talking, empty, huge, closed_udp_port).portlist.results
+    kept = results.pop(huge).reply
+    assert 1000 < len(kept) < 5120 and kept == (bytes(range(256)) * 20)[:len(kept)]
+    assert {port: result.reply for port, result in results.items()} == {
+        talking: b"OpenVPN", empty: None, closed_udp_port: None,
+    }

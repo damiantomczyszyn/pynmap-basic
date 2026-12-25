@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 from collections import defaultdict
+from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from functools import lru_cache
 
@@ -39,7 +40,8 @@ _BUILTIN_TOP_TCP: tuple[tuple[int, str], ...] = (
     (2375, "docker"), (2376, "docker-s"), (6443, "kubernetes-api"),
     (10250, "kubelet"), (2379, "etcd-client"), (2380, "etcd-server"),
     (5601, "kibana"), (15672, "rabbitmq-mgmt"), (5672, "amqp"),
-    (9092, "kafka"), (11211, "memcached"), (1883, "mqtt"), (8883, "mqtts"),
+    (9092, "kafka"), (11211, "memcached"), (1883, "mqtt"), (8123, "home-assistant"), (6053, "esphome"),
+    (1880, "node-red"), (8883, "mqtts"),
     (502, "modbus"), (102, "iso-tsap"), (20000, "dnp3"), (44818, "EtherNetIP-2"),
     (47808, "bacnet"), (548, "afp"), (631, "ipp"), (9100, "jetdirect"),
     (515, "printer"), (69, "tftp"), (123, "ntp"), (137, "netbios-ns"),
@@ -76,6 +78,12 @@ _BUILTIN_TOP_TCP: tuple[tuple[int, str], ...] = (
     (1099, "rmiregistry"), (4369, "epmd"), (5984, "couchdb"),
     (7474, "neo4j"), (8086, "influxdb"), (9042, "cassandra"),
     (9160, "cassandra-thrift"), (11214, "memcached-ssl"), (26257, "cockroachdb"),
+    # inteligentny dom, dźwięk i automatyka
+    (6052, "esphome-dashboard"), (8581, "homebridge"), (51826, "homekit"), (1984, "go2rtc"),
+    (8971, "frigate"), (10200, "wyoming"), (10300, "wyoming"), (10400, "wyoming"),
+    (1400, "sonos"), (1705, "snapcast"), (6600, "mpd"), (55443, "yeelight"), (6668, "tuya"),
+    (5540, "matter"), (3493, "nut"), (10050, "zabbix-agent"), (4840, "opcua"),
+    (5038, "asterisk"), (2947, "gpsd"),
 )
 
 
@@ -129,6 +137,8 @@ class _Table:
         self.ranked: list[int] = []         # od najczęściej otwartych
 
     def add(self, port: int, name: str) -> None:
+        if name == "unknown":            # port znany tylko ze statystyk popularności
+            return
         self.names.setdefault(port, name)
         self.ports[name.lower()].append(port)
 
@@ -144,15 +154,24 @@ def _builtin_tables() -> dict[Protocol, _Table]:
     return tables
 
 
-# Typowe lokalizacje nmap-services na Linuksie/macOS/Windows.
-_NMAP_SERVICES_PATHS = (
-    "/usr/share/nmap/nmap-services",
-    "/usr/local/share/nmap/nmap-services",
-    "/opt/homebrew/share/nmap/nmap-services",
-    "/opt/local/share/nmap/nmap-services",
-    r"C:\Program Files (x86)\Nmap\nmap-services",
-    r"C:\Program Files\Nmap\nmap-services",
+# Gdzie nmap trzyma swoje pliki danych na Linuksie, macOS i Windowsie
+_NMAP_DATA_DIRS = (
+    "/usr/share/nmap",
+    "/usr/local/share/nmap",
+    "/opt/homebrew/share/nmap",
+    "/opt/local/share/nmap",
+    r"C:\Program Files (x86)\Nmap",
+    r"C:\Program Files\Nmap",
 )
+
+
+def find_nmap_file(name: str) -> str | None:
+    """Ścieżka do pliku danych nmapa zainstalowanego w systemie albo None."""
+    for directory in _NMAP_DATA_DIRS:
+        path = os.path.join(directory, name)
+        if os.path.isfile(path):
+            return path
+    return None
 
 
 def find_nmap_services() -> str | None:
@@ -160,10 +179,7 @@ def find_nmap_services() -> str | None:
     env = os.environ.get("PYNMAP_SERVICES")
     if env and os.path.isfile(env):
         return env
-    for path in _NMAP_SERVICES_PATHS:
-        if os.path.isfile(path):
-            return path
-    return None
+    return find_nmap_file("nmap-services")
 
 
 @lru_cache(maxsize=4)
@@ -201,6 +217,51 @@ def _load_nmap_services(path: str) -> dict[Protocol, _Table]:
     for protocol, entries in frequencies.items():
         tables[protocol].ranked = [port for _frequency, port in sorted(entries)]
     return tables
+
+
+@dataclass(frozen=True)
+class ServiceInfo:
+    """Co wiadomo o usłudze na porcie — odpowiednik serviceDeductions."""
+
+    name: str | None = None              # None = nie rozpoznana
+    product: str | None = None
+    version: str | None = None
+    extrainfo: str | None = None
+    hostname: str | None = None
+    ostype: str | None = None
+    devicetype: str | None = None
+    cpe: tuple[str, ...] = ()
+    tls: bool = False                    # usługa rozmawia wewnątrz TLS
+    confidence: int = 10                 # 10 = rozpoznana, 8 = tcpwrapped, 3 = tylko numer portu
+    # odpowiedź, której żaden wzorzec nie rozpoznał: (nazwa sondy, treść)
+    unknown_reply: tuple[str, bytes] | None = None
+
+    @property
+    def details(self) -> int:
+        """Ile wiadomo poza samą nazwą usługi."""
+        return sum(bool(value) for value in (
+            self.product, self.version, self.extrainfo, self.hostname, self.ostype,
+            self.devicetype,
+        ))
+
+    @property
+    def recognised(self) -> bool:
+        """Czy usługa się przedstawiła, a nie tylko siedzi na znanym porcie."""
+        return self.confidence > 5
+
+    def full_version(self, limit: int = 159) -> str:
+        """Kolumna VERSION: "produkt wersja (informacje)", skrócona jak w nmapie."""
+        text = ""
+        for value, before, after in (
+            (self.product, "", ""), (self.version, "", ""), (self.extrainfo, "(", ")")
+        ):
+            left = limit - len(text)
+            if not value or left < 8:
+                continue
+            text += (" " if text else "") + before
+            room = limit - len(text) - len(after)
+            text += (value if len(value) <= room else value[:room - 3] + "...") + after
+        return text
 
 
 class ServiceDBError(ValueError):

@@ -17,7 +17,7 @@ from pynmap.output import (
     split_results,
 )
 from pynmap.ports import PortList
-from pynmap.services import ServiceDB
+from pynmap.services import ServiceDB, ServiceInfo
 from pynmap.targets import Target
 from pynmap.timing import TimeoutInfo
 
@@ -477,3 +477,110 @@ def test_open_keeps_ports_that_may_be_open(both):
 def test_grepable_leaves_unknown_service_empty():
     text = _text(GrepableFormat, _host({64999: (OPEN, Reason.SYNACK)}))
     assert "Ports: 64999/open/tcp/////" in text
+
+
+# ---------------------------------------------------------------------------
+# Wersje usług. Wzorzec: nmap 7.94, `-sV --reason`
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def versions():
+    host = _host(dict.fromkeys((22, 443, 7001, 8123, 9100, 49999), (OPEN, Reason.SYNACK, 64))
+                 | {80: (FILTERED, Reason.NORESPONSE)}, hostname="Kamera.lan")
+    for port, info in {
+        22: ServiceInfo("ssh", "OpenSSH", "9.6p1 Ubuntu 3", "Ubuntu Linux; protocol 2.0",
+                        ostype="Linux", cpe=("cpe:/a:openbsd:openssh:9.6p1", "cpe:/o:linux:kernel")),
+        443: ServiceInfo("http", "nginx", "1/28", hostname="brama.lan", devicetype="router",
+                         ostype="Linux", tls=True),
+        7001: ServiceInfo("tcpwrapped", confidence=8, hostname="kamera.LAN"),
+        8123: ServiceInfo(confidence=3, unknown_reply=("GetRequest", b"moje (v1.0)\r\n\x01<a&b>")),
+        9100: ServiceInfo(product="Excluded from version scan", confidence=3),
+        49999: ServiceInfo(tls=True, confidence=3),
+    }.items():
+        host.portlist.results[port].service = info
+    return _report(host)
+
+
+def test_normal_output_with_versions(versions):
+    lines = _text(NormalFormat, report=versions, show_reason=True, versions=True).splitlines()
+    start = next(n for n, line in enumerate(lines) if line.startswith("PORT"))
+    assert lines[start:start + 12] == [
+        "PORT      STATE    SERVICE         REASON         VERSION",
+        "22/tcp    open     ssh             syn-ack ttl 64 "
+        "OpenSSH 9.6p1 Ubuntu 3 (Ubuntu Linux; protocol 2.0)",
+        "80/tcp    filtered http            no-response",
+        "443/tcp   open     ssl/http        syn-ack ttl 64 nginx 1/28",
+        "7001/tcp  open     tcpwrapped      syn-ack ttl 64",
+        # znak zapytania: nazwa tylko z numeru portu
+        "8123/tcp  open     home-assistant? syn-ack ttl 64",
+        "9100/tcp  open     jetdirect?      syn-ack ttl 64 Excluded from version scan",
+        "49999/tcp open     ssl/unknown     syn-ack ttl 64",
+        "Odpowiedzi, których baza wzorców nie zna:",
+        r"  8123/tcp na GetRequest: moje \(v1\.0\)\r\n\x01<a&b>",
+        # własna nazwa hosta się nie powtarza, a CPE programów należą do portów
+        "Service Info: Host: brama.lan; OS: Linux; Device: router; CPE: cpe:/o:linux:kernel",
+        "",
+    ]
+
+
+def test_many_unknown_replies_are_shortened(versions):
+    reply = ServiceInfo(confidence=3, unknown_reply=("NULL", b"x" * 500))
+    host = _host(dict.fromkeys(range(1, 13), (OPEN, Reason.SYNACK)))
+    for result in host.results:
+        result.service = reply
+    text = _text(NormalFormat, host, versions=True)
+    assert text.count("na NULL: " + "x" * 100 + "...\n") == 8
+    assert "  ... i 4 dalszych" in text
+    assert "x" * 400 + "..." in _text(NormalFormat, host, versions=True, verbose=1)
+
+
+def test_grepable_output_with_versions(versions):
+    """Ukośnik rozdziela pola, więc w nazwie i wersji zastępuje go kreska, jak w nmapie."""
+    line = _text(GrepableFormat, report=versions, versions=True).splitlines()[2]
+    ports = line.split("Ports: ")[1].split(", ")
+    assert ports[0] == "22/open/tcp//ssh//OpenSSH 9.6p1 Ubuntu 3 (Ubuntu Linux; protocol 2.0)/"
+    assert ports[2:4] == ["443/open/tcp//ssl|http//nginx 1|28/", "7001/open/tcp//tcpwrapped///"]
+    assert ports[-1] == "49999/open/tcp//ssl|unknown///"
+
+
+def test_xml_output_with_versions(versions):
+    root = ET.fromstring(_text(XmlFormat, report=versions, versions=True))
+    found = {port.get("portid"): port.find("service") for port in root.iter("port")}
+    ssh = found["22"]
+    assert ssh.attrib == {
+        "name": "ssh", "product": "OpenSSH", "version": "9.6p1 Ubuntu 3", "ostype": "Linux",
+        "extrainfo": "Ubuntu Linux; protocol 2.0", "method": "probed", "conf": "10",
+    }
+    assert [cpe.text for cpe in ssh] == ["cpe:/a:openbsd:openssh:9.6p1", "cpe:/o:linux:kernel"]
+    assert (found["443"].get("tunnel"), found["443"].get("hostname")) == ("ssl", "brama.lan")
+    assert (found["7001"].get("method"), found["7001"].get("conf")) == ("probed", "8")
+    assert (found["80"].get("method"), found["80"].get("conf")) == ("table", "3")
+    assert found["49999"].attrib == {
+        "name": "unknown", "tunnel": "ssl", "method": "table", "conf": "3"}
+
+
+def test_xml_lists_a_nameless_service_only_if_it_answered():
+    host = _host(dict.fromkeys((64001, 64002), (OPEN, Reason.SYNACK)))
+    host.portlist.results[64001].service = ServiceInfo(confidence=3)
+    host.portlist.results[64002].service = ServiceInfo(
+        confidence=3, unknown_reply=("NULL", b"witaj"))
+    root = ET.fromstring(_text(XmlFormat, host, versions=True))
+    assert [port.find("service") is None for port in root.iter("port")] == [True, False]
+    assert root.find(".//service").attrib == {"name": "unknown", "method": "table", "conf": "3"}
+
+
+def test_json_output_with_versions(versions):
+    host, = json.loads(_text(JsonFormat, report=versions, versions=True))["hosts"]
+    ports = {port["port"]: port for port in host["ports"]}
+    assert ports[22]["service"] == "ssh"
+    assert ports[22]["version"] == {
+        "recognised": True, "tls": False, "product": "OpenSSH", "version": "9.6p1 Ubuntu 3",
+        "extrainfo": "Ubuntu Linux; protocol 2.0", "hostname": None, "ostype": "Linux",
+        "devicetype": None, "cpe": ["cpe:/a:openbsd:openssh:9.6p1", "cpe:/o:linux:kernel"],
+    }
+    assert "unknown_reply" not in ports[22]["version"]
+    assert ports[8123]["version"]["recognised"] is False
+    assert ports[8123]["version"]["unknown_reply"] == {
+        "probe": "GetRequest", "pattern": r"moje \(v1\.0\)\r\n\x01<a&b>"}
+    assert "version" not in ports[80]                 # filtrowanego nikt nie pytał

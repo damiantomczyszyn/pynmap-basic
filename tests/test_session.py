@@ -2,7 +2,7 @@
 
 import pytest
 
-from pynmap import session
+from pynmap import service_scan, session
 from pynmap.constants import PortState, Protocol, Reason, ScanType
 from pynmap.engine import HostReport, ScanInterrupted, ScanOptions
 from pynmap.ports import PortList
@@ -240,3 +240,44 @@ def test_interruption_in_the_second_scan_keeps_the_first(two_scans, monkeypatch)
         for report in run(iter_targets(["10.0.0.2"]), OPTS, _plan(SYN, UDP, ping=False)):
             seen.append((report.host_up, report.skip_reason, [r.port for r in report.results]))
     assert seen == [(True, "przerwano", [80])]
+
+
+# ---------------------------------------------------------------------------
+# Wykrywanie usług po skanach portów
+# ---------------------------------------------------------------------------
+
+
+def test_services_are_identified_after_all_scans(two_scans, monkeypatch):
+    calls, outcome = two_scans
+    outcome["syn", "10.0.0.2"] = {"timed_out": True}
+    asked = []
+    monkeypatch.setattr(service_scan, "service_scan", lambda reports, opts, version: asked.append(
+        ([(r.target.ip, len(r.results)) for r in reports], opts.scan_type, version, len(calls))
+    ))
+    plan = _plan(SYN, UDP, ping=False, use_arp=False, version="opcje")
+    reports = list(run(iter_targets(["10.0.0.2,4"]), OPTS, plan))
+    # host po --host-timeout jest pominięty, a drugi ma już wyniki obu skanów
+    assert asked == [([("10.0.0.4", 2)], ScanType.UDP, "opcje", 3)]
+    assert len(reports) == 2
+
+
+def test_interrupted_version_detection_still_shows_the_ports(two_scans, monkeypatch):
+    def interrupted(*_args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(service_scan, "service_scan", interrupted)
+    seen = []
+    with pytest.raises(KeyboardInterrupt):
+        for report in run(iter_targets(["10.0.0.2"]), OPTS, _plan(SYN, ping=False, version="x")):
+            seen.append([r.port for r in report.results])
+    assert seen == [[80]]
+
+
+def test_interrupted_port_scan_does_not_start_version_detection(two_scans, monkeypatch):
+    def interrupted(targets, _opts):
+        raise ScanInterrupted([HostReport(target=t) for t in targets])
+
+    monkeypatch.setattr(session, "raw_scan", interrupted)
+    monkeypatch.setattr(service_scan, "service_scan", lambda *_args: pytest.fail("nie teraz"))
+    with pytest.raises(KeyboardInterrupt):
+        list(run(iter_targets(["10.0.0.2"]), OPTS, _plan(SYN, ping=False, version="x")))

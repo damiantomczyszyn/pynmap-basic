@@ -20,6 +20,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import replace
 from itertools import chain
+from typing import TYPE_CHECKING
 
 from .constants import Protocol, ScanType, TcpFlags
 from .discovery import PingKind, PingProbe
@@ -38,7 +39,11 @@ from .session import Plan, run
 from .targets import TargetSpecError, iter_targets, read_target_file
 from .timing import TIMING_TEMPLATES, TimingTemplate
 
+if TYPE_CHECKING:
+    from .service_scan import VersionOptions
+
 DEFAULT_TOP_PORTS = 1000
+DEFAULT_INTENSITY = 7            # -sV; --version-light to 2, --version-all to 9
 FAST_TOP_PORTS = 100        # -F
 
 _TIME_RE = re.compile(r"^(\d+(?:\.\d+)?)(ms|s|m|h)?$", re.IGNORECASE)
@@ -46,7 +51,6 @@ _TIME_RE = re.compile(r"^(\d+(?:\.\d+)?)(ms|s|m|h)?$", re.IGNORECASE)
 # Opcje nmapa, których tu nie ma. Kto przychodzi od nmapa, ma się dowiedzieć,
 # czego brakuje, a nie tylko, że argument jest nieznany.
 _UNSUPPORTED = {
-    "-sV": "wykrywanie wersji usług",
     "-sC": "skrypty NSE",
     "-sI": "idle scan",
     "-sO": "skan protokołów IP",
@@ -54,7 +58,7 @@ _UNSUPPORTED = {
     "-sZ": "skan SCTP",
     "-b": "FTP bounce scan",
     "-O": "wykrywanie systemu operacyjnego",
-    "-A": "tryb agresywny (-O, -sV, -sC i --traceroute)",
+    "-A": "tryb agresywny; -sV działa osobno, a -O, -sC i --traceroute jeszcze nie",
     "-PY": "ping SCTP",
     "-PO": "ping protokołów IP",
     "-PM": "ping ICMP address mask",
@@ -303,6 +307,25 @@ def build_parser() -> argparse.ArgumentParser:
     ports.add_argument("--services", metavar="PLIK",
                        help="ścieżka do nmap-services (domyślnie szukane w systemie)")
 
+    versions = parser.add_argument_group("usługi i ich wersje")
+    versions.add_argument("-sV", dest="version_scan", action="store_true",
+                          help="zapytaj otwarte porty, co na nich działa")
+    versions.add_argument("--version-intensity", metavar="0-9", default=DEFAULT_INTENSITY,
+                          type=_bounded_int("--version-intensity", 0, 9),
+                          help=f"ile różnych pytań zadawać (domyślnie {DEFAULT_INTENSITY})")
+    versions.add_argument("--version-light", dest="version_intensity", action="store_const",
+                          const=2, help="tylko najczęściej skuteczne (--version-intensity 2)")
+    versions.add_argument("--version-all", dest="version_intensity", action="store_const",
+                          const=9, help="wszystkie (--version-intensity 9)")
+    versions.add_argument("--version-trace", action="store_true",
+                          help="pokazuj każde pytanie i to, co z niego wynikło")
+    versions.add_argument("--allports", action="store_true",
+                          help="pytaj też porty drukarek (wydrukują pytania)")
+    versions.add_argument("--versiondb-add", metavar="PLIK", action="append", default=[],
+                          help="dołóż do bazy własne pytania i wzorce odpowiedzi")
+    versions.add_argument("--versiondb", metavar="PLIK",
+                          help="użyj tego pliku zamiast domyślnej bazy")
+
     timing = parser.add_argument_group("tempo (czas: 500ms, 30s, 5m, 2h)")
     timing.add_argument("-T", dest="timing_level", type=_timing_level, metavar="0-5", default=3,
                         help="szablon: 0 paranoid ... 3 normal ... 5 insane")
@@ -547,10 +570,30 @@ def build_scans(
     return tuple(scans)
 
 
+def build_version_options(args: argparse.Namespace) -> VersionOptions | None:
+    if not args.version_scan:
+        return None
+    # Import dopiero tutaj, żeby zwykły skan nie czekał na asyncio i bazę wzorców
+    from .service_probes import ProbeFileError, load_probes
+    from .service_scan import VersionOptions
+
+    try:
+        probes = load_probes(args.versiondb, args.versiondb_add)
+    except ProbeFileError as exc:
+        raise UsageError(str(exc)) from exc
+    return VersionOptions(
+        probes=probes,
+        intensity=args.version_intensity,
+        all_ports=args.allports,
+        trace=(lambda text: print(text, file=sys.stderr)) if args.version_trace else None,
+    )
+
+
 def build_plan(args: argparse.Namespace, scans: tuple[ScanOptions, ...] = ()) -> Plan:
     return Plan(
         list_only=args.list_only,
         scans=scans,
+        version=build_version_options(args),
         ping=not (args.skip_ping or args.list_only),
         ping_probes=tuple(chain.from_iterable(args.ping_probes or ())),
         use_arp=args.use_arp,
@@ -565,7 +608,7 @@ def check_no_port_options(args: argparse.Namespace) -> None:
     """-sn i -sL nie skanują portów, więc opcje portów to sprzeczne polecenie."""
     stage = "-sn" if args.no_port_scan else "-sL"
     for option, given in ((args.scan_type and args.scan_type.option, args.scan_type),
-                          (ScanType.UDP.option, args.udp_scan),
+                          (ScanType.UDP.option, args.udp_scan), ("-sV", args.version_scan),
                           ("-p", args.port_spec is not None), ("-F", args.fast),
                           ("--top-ports", args.top_ports is not None)):
         if given:
@@ -610,7 +653,8 @@ class Outputs:
     def __init__(self, args: argparse.Namespace, services: ServiceDB):
         settings = {
             "services": services, "only_open": args.only_open,
-            "show_reason": args.show_reason, "verbose": args.verbose, "debug": args.debug,
+            "show_reason": args.show_reason, "versions": args.version_scan,
+            "verbose": args.verbose, "debug": args.debug,
         }
         wanted = [
             ("-oN", args.out_normal, NormalFormat), ("-oG", args.out_grepable, GrepableFormat),

@@ -16,22 +16,27 @@ import json
 import math
 import time
 from collections import Counter, defaultdict
+from itertools import compress
 from typing import NamedTuple
-from xml.sax.saxutils import quoteattr
+from xml.sax.saxutils import escape, quoteattr
 
 from .constants import PortState, Protocol, Reason
 from .engine import HostReport, ScanReport
 from .ports import PortResult, format_port_ranges
-from .services import ServiceDB
+from .services import ServiceDB, ServiceInfo
 from .vendors import mac_vendor
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 TOOL = "pynmap-basic"
 PROJECT_URL = "https://github.com/damiantomczyszyn/pynmap-basic"
 
 # Ile portów w jednym stanie wystarcza, by nmap zwinął je do "Not shown: ...".
 # Każde -v podnosi próg o tyle samo, a -d o dwadzieścia razy tyle.
 IGNORE_STATE_THRESHOLD = 25
+
+# -sV: ile nierozpoznanych odpowiedzi pokazać i ile znaków każdej (-v: więcej)
+MAX_UNKNOWN_REPLIES = 8
+UNKNOWN_REPLY_CHARS = 100
 
 # Stany, które --open zostawia: port jest otwarty albo może być otwarty
 POSSIBLY_OPEN = frozenset(
@@ -138,12 +143,14 @@ class _Format:
         services: ServiceDB,
         only_open: bool = False,
         show_reason: bool = False,
+        versions: bool = False,
         verbose: int = 0,
         debug: int = 0,
     ):
         self.services = services
         self.only_open = only_open
         self.show_reason = show_reason
+        self.versions = versions            # czy było -sV
         self.verbose = verbose
         self.debug = debug
         self.threshold = IGNORE_STATE_THRESHOLD * (1 + verbose + 20 * debug)
@@ -159,6 +166,22 @@ class _Format:
 
     def _split(self, host: HostReport) -> tuple[list[PortResult], list[Hidden]]:
         return split_results(host.results, self.only_open, self.threshold)
+
+    def _service_name(self, result: PortResult) -> str | None:
+        """Nazwa od samej usługi, a gdy się nie przedstawiła, to z numeru portu."""
+        known = result.service.name if result.service else None
+        return known or self.services.lookup(result.port, result.protocol)
+
+    def _service_label(self, result: PortResult) -> str:
+        """Jak w nmapie: "ssh", "ssl/http", a "http?" znaczy, że zgadujemy z numeru portu."""
+        name = self._service_name(result) or "unknown"
+        info = result.service
+        if (
+            self.versions and result.state is PortState.OPEN and name != "unknown"
+            and not (info and info.recognised)
+        ):
+            name += "?"
+        return f"ssl/{name}" if info and info.tls else name
 
     def _omit(self, host: HostReport) -> bool:
         """Czy nmap w ogóle nie wspomniałby o tym hoście."""
@@ -203,9 +226,11 @@ class NormalFormat(_Format):
         lines.extend(f"Uwaga: {note}." for note in host.notes)
         if host.portlists:
             lines.extend(self._ports(host))
+            lines.extend(self._unknown_replies(host))
         if host.target.mac:
             vendor = mac_vendor(host.target.mac) or "Unknown"
             lines.append(f"MAC Address: {host.target.mac} ({vendor})")
+        lines.extend(self._service_info(host))
         if host.portlists:
             if self.verbose:
                 lines.append(
@@ -240,16 +265,62 @@ class NormalFormat(_Format):
                 for group in hidden
             ))
         if shown:
-            rows = [("PORT", "STATE", "SERVICE", "REASON")]
+            rows = [["PORT", "STATE", "SERVICE", "REASON", "VERSION"]]
             for result in shown:
                 ttl = f" ttl {result.reason_ttl}" if result.reason_ttl else ""
-                rows.append((
+                rows.append([
                     f"{result.port}/{result.protocol}", str(result.state),
-                    self.services.service_name(result.port, result.protocol),
-                    f"{result.reason}{ttl}",
-                ))
-            lines.extend(_table([row if self.show_reason else row[:3] for row in rows]))
+                    self._service_label(result), f"{result.reason}{ttl}",
+                    result.service.full_version() if result.service else "",
+                ])
+            wanted = [True, True, True, self.show_reason, self.versions]
+            lines.extend(_table([list(compress(row, wanted)) for row in rows]))
         return lines
+
+    def _unknown_replies(self, host: HostReport) -> list[str]:
+        """
+        Co powiedziały usługi, których nikt nie rozpoznał.
+
+        nmap prosi w tym miejscu o przysłanie "odcisku". Tu odpowiedź jest zapisana
+        tak, żeby dało się z niej zrobić własny wzorzec dla --versiondb-add.
+        """
+        found = [
+            (result, *result.service.unknown_reply) for result in host.results
+            if result.service and result.service.unknown_reply
+        ]
+        if not found:
+            return []
+        lines = ["Odpowiedzi, których baza wzorców nie zna:"]
+        for result, probe, reply in found[:MAX_UNKNOWN_REPLIES]:
+            limit = UNKNOWN_REPLY_CHARS * (1 + 3 * self.verbose)
+            lines.append(f"  {result.port}/{result.protocol} na {probe}: "
+                         f"{_as_pattern(reply[:limit])}{'...' if len(reply) > limit else ''}")
+        if len(found) > MAX_UNKNOWN_REPLIES:
+            lines.append(f"  ... i {len(found) - MAX_UNKNOWN_REPLIES} dalszych")
+        return lines
+
+    @staticmethod
+    def _service_info(host: HostReport) -> list[str]:
+        """Co usługi zdradziły o całej maszynie."""
+        found: dict[str, dict[str, None]] = {"Host": {}, "OS": {}, "Device": {}, "CPE": {}}
+        for result in host.results:
+            info = result.service
+            if info is None or result.state is not PortState.OPEN:
+                continue
+            if info.hostname and info.hostname.lower() != (host.target.name or "").lower():
+                found["Host"].setdefault(info.hostname)
+            if info.ostype:
+                found["OS"].setdefault(info.ostype)
+            if info.devicetype:
+                found["Device"].setdefault(info.devicetype)
+            for cpe in info.cpe:
+                if not cpe.startswith("cpe:/a"):      # aplikacja dotyczy portu, nie maszyny
+                    found["CPE"].setdefault(cpe)
+        parts = [
+            f"{name}{'s' if len(values) > 1 and name != 'CPE' else ''}: {', '.join(values)}"
+            for name, values in found.items() if values
+        ]
+        return [f"Service Info: {'; '.join(parts)}"] if parts else []
 
     def end(self, report: ScanReport) -> str:
         text = ""
@@ -261,7 +332,18 @@ class NormalFormat(_Format):
         return f"{text}{TOOL} done: {_summary(report)}\n"
 
 
-def _table(rows: list[tuple[str, ...]]) -> list[str]:
+def _as_pattern(reply: bytes) -> str:
+    r"""Bajty zapisane jak we wzorcu z pliku sond: HTTP/1\.0 200 OK\r\n."""
+    names = {0: r"\0", 9: r"\t", 10: r"\n", 13: r"\r"}
+    return "".join(
+        names.get(byte) or (
+            f"\\x{byte:02x}" if not 0x20 <= byte < 0x7F
+            else f"\\{byte:c}" if chr(byte) in r"\.+*?()[]{}|^$" else chr(byte)
+        ) for byte in reply
+    )
+
+
+def _table(rows: list[list[str]]) -> list[str]:
     widths = [max(map(len, column)) for column in zip(*rows, strict=True)]
     return [
         " ".join(cell.ljust(width) for cell, width in zip(row, widths, strict=True)).rstrip()
@@ -304,11 +386,7 @@ class GrepableFormat(_Format):
         lines = [f"{prefix}Status: {self._status(host)}"]
         if host.portlists and host.host_up:
             shown, hidden = self._split(host)
-            ports = ", ".join(
-                f"{r.port}/{r.state}/{r.protocol}//"
-                f"{self.services.lookup(r.port, r.protocol) or ''}///"
-                for r in shown
-            )
+            ports = ", ".join(map(self._port, shown))
             line = f"{prefix}Ports: {ports}"
             states = {group.state for group in hidden}
             if len(states) == 1:   # format mieści tylko jeden zwinięty stan
@@ -316,6 +394,13 @@ class GrepableFormat(_Format):
                 line += f"\tIgnored State: {states.pop()} ({count})"
             lines.append(line)
         return "\n".join(lines) + "\n"
+
+    def _port(self, result: PortResult) -> str:
+        """Ukośnik rozdziela pola, więc w nazwie i wersji zastępuje go kreska."""
+        known = self._service_name(result) or (result.service and result.service.tls)
+        name = self._service_label(result).replace("/", "|") if known else ""
+        version = result.service.full_version().replace("/", "|") if result.service else ""
+        return f"{result.port}/{result.state}/{result.protocol}//{name}//{version}/"
 
     @staticmethod
     def _status(host: HostReport) -> str:
@@ -424,15 +509,26 @@ class XmlFormat(_Format):
             lines.append(_element("extraports", reasons + "\n", state=state,
                                   count=sum(len(group.ports) for group in groups)))
         for result in shown:
-            service = self.services.lookup(result.port, result.protocol)
             lines.append(_element(
                 "port",
                 _element("state", state=result.state, reason=result.reason,
-                         reason_ttl=result.reason_ttl or 0)
-                + (_element("service", name=service, method="table", conf=3) if service else ""),
+                         reason_ttl=result.reason_ttl or 0) + self._service(result),
                 protocol=result.protocol, portid=result.port,
             ))
         return _element("ports", "\n".join(lines) + "\n")
+
+    def _service(self, result: PortResult) -> str:
+        name = self._service_name(result)
+        info = result.service or ServiceInfo(confidence=3)
+        if not name and not info.tls and not info.unknown_reply:
+            return ""
+        return _element(
+            "service", "".join(_element("cpe", escape(_xml_safe(cpe))) for cpe in info.cpe) or None,
+            name=name or "unknown", product=info.product, version=info.version,
+            extrainfo=info.extrainfo, hostname=info.hostname, ostype=info.ostype,
+            devicetype=info.devicetype, tunnel="ssl" if info.tls else None,
+            method="probed" if info.recognised else "table", conf=info.confidence,
+        )
 
     def end(self, report: ScanReport) -> str:
         now = time.time()
@@ -483,22 +579,36 @@ class JsonFormat(_Format):
             "ports_scanned": _measured(host),
             "ports_requested": host.ports_requested,
             "ports": [
-                {
-                    "port": result.port,
-                    "protocol": result.protocol.value,
-                    "state": result.state.value,
-                    "reason": result.reason.value,
-                    "reason_ttl": result.reason_ttl,
-                    "service": self.services.service_name(result.port, result.protocol),
-                    "rtt_us": result.rtt_us,
-                    "tryno": result.tryno,
-                }
-                for result in host.results
+                self._port(result) for result in host.results
                 if not self.only_open or result.state in POSSIBLY_OPEN
             ],
             "summary": dict(Counter(str(result.state) for result in host.results)),
         })
         return ""
+
+    def _port(self, result: PortResult) -> dict:
+        port = {
+            "port": result.port,
+            "protocol": result.protocol.value,
+            "state": result.state.value,
+            "reason": result.reason.value,
+            "reason_ttl": result.reason_ttl,
+            "service": self._service_name(result) or "unknown",
+            "rtt_us": result.rtt_us,
+            "tryno": result.tryno,
+        }
+        if result.service:                   # tylko po -sV
+            info = result.service
+            port["version"] = {
+                "recognised": info.recognised, "tls": info.tls,
+                "product": info.product, "version": info.version, "extrainfo": info.extrainfo,
+                "hostname": info.hostname, "ostype": info.ostype, "devicetype": info.devicetype,
+                "cpe": list(info.cpe),
+            }
+            if info.unknown_reply:
+                probe, reply = info.unknown_reply
+                port["version"]["unknown_reply"] = {"probe": probe, "pattern": _as_pattern(reply)}
+        return port
 
     def end(self, report: ScanReport) -> str:
         return json.dumps({

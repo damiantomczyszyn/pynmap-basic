@@ -5,6 +5,12 @@ Najgorszy błąd w tej warstwie to cichy: skan czegoś innego, niż poproszono,
 z kodem wyjścia 0.
 """
 
+import contextlib
+import json
+import socket
+import subprocess
+import sys
+import threading
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -428,7 +434,7 @@ def test_stages(options, stages):
 
 @pytest.mark.parametrize("options", [
     ["-sn", "-p", "80"], ["-sn", "-F"], ["-sL", "--top-ports", "5"], ["-sn", "-sS"],
-    ["-sn", "-sU"],
+    ["-sn", "-sU"], ["-sn", "-sV"],
 ])
 def test_port_options_without_a_port_scan(options):
     with pytest.raises(UsageError, match="nie ma sensu"):
@@ -436,7 +442,7 @@ def test_port_options_without_a_port_scan(options):
 
 
 @pytest.mark.parametrize("option, meaning", [
-    ("-sV", "wersji"), ("-sO", "protokołów"), ("-O", "systemu"), ("-A", "agresywny"),
+    ("-sO", "protokołów"), ("-O", "systemu"), ("-A", "agresywny"),
     ("--script=vuln", "NSE"), ("-PY53", "ping SCTP"),
 ])
 def test_missing_nmap_options_are_explained(option, meaning, capsys):
@@ -666,3 +672,71 @@ def test_slow_udp_target_is_explained_once(capsys):
     notice = scans("-sU", "-p", "1-1000")[0].on_slow
     notice("192.0.2.1", 44, 45.2)
     assert "ok. 45 s" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Wykrywanie usług
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("options, intensity", [
+    ([], 7), (["--version-intensity", "4"], 4), (["--version-light"], 2), (["--version-all"], 9),
+])
+def test_version_options(options, intensity):
+    version = build_plan(_args(["-sV", *options, "10.0.0.1"])).version
+    assert (version.intensity, version.all_ports, version.trace) == (intensity, False, None)
+    assert build_plan(_args(["10.0.0.1"])).version is None
+
+
+def test_version_trace_goes_to_stderr(capsys):
+    version = build_plan(_args(["-sV", "--allports", "--version-trace", "10.0.0.1"])).version
+    assert version.all_ports
+    version.trace("wysyłam NULL")
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == ("", "wysyłam NULL\n")
+
+
+@pytest.mark.parametrize("option", ["--versiondb", "--versiondb-add"])
+def test_broken_probe_file_stops_before_the_scan(option, tmp_path, capsys):
+    path = tmp_path / "sondy"
+    path.write_text("Probe TCP Get q|GET|\nmatch http m|(|\n", encoding="utf-8")
+    assert main(["-sV", option, str(path), "-p", "80", "127.0.0.1"]) == 2
+    captured = capsys.readouterr()
+    assert "wiersz 2: niepoprawny wzorzec" in captured.err and captured.out == ""
+
+
+def test_version_detection_from_end_to_end(tmp_path, capsys):
+    """Cały program: skan portu, rozmowa z usługą, tabela, XML i JSON."""
+    server = socket.create_server(("127.0.0.1", 0))
+    port = server.getsockname()[1]
+
+    def serve():
+        while True:
+            try:
+                client, _address = server.accept()
+            except OSError:
+                return
+            # samo sprawdzenie portu (-sT) kończy się zerwaniem połączenia
+            with client, contextlib.suppress(OSError):
+                client.sendall(b"SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5\r\n")
+                client.recv(100)
+
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        assert main(["-sT", "-sV", "-n", "-T4", "-p", str(port), "-oX", str(tmp_path / "x"),
+                     "-oJ", str(tmp_path / "j"), "127.0.0.1"]) == 0
+    finally:
+        server.close()
+    row = next(line for line in capsys.readouterr().out.splitlines() if f"{port}/tcp" in line)
+    assert row.split(None, 3)[3].startswith("OpenSSH 9.6p1 Ubuntu 3ubuntu13.5 (Ubuntu Linux; ")
+    assert 'product="OpenSSH"' in (tmp_path / "x").read_text(encoding="utf-8")
+    found, = json.loads((tmp_path / "j").read_text(encoding="utf-8"))["hosts"][0]["ports"]
+    assert (found["service"], found["version"]["product"]) == ("ssh", "OpenSSH")
+
+
+def test_ordinary_scan_does_not_wait_for_version_detection():
+    """asyncio i baza wzorców to 18 ms przy każdym uruchomieniu, także bez -sV."""
+    code = ("import sys; from pynmap.cli import main; main(['-sL', '-n', '127.0.0.1']); "
+            "sys.exit(sum(name in sys.modules for name in ('asyncio', 'pynmap.service_probes')))")
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr

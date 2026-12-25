@@ -52,6 +52,7 @@ class Reason(str, Enum):
     SYN = "split-handshake-syn"         # ER_SYN        - SYN w odpowiedzi na SYN
     RESETPEER = "reset"                 # ER_RESETPEER
     UDPRESPONSE = "udp-response"        # ER_UDPRESPONSE - przyszedł datagram
+    TCPRESPONSE = "tcp-response"        # ER_TCPRESPONSE - -sV połączyło się z open|filtered
     ADMINPROHIBITED = "admin-prohibited"
     HOSTPROHIBITED = "host-prohibited"
     NETPROHIBITED = "net-prohibited"

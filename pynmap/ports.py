@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
 from .constants import PortState, Protocol, Reason
-from .services import POPULAR_PORTS
+from .services import POPULAR_PORTS, ServiceInfo
 
 
 class PortSpecError(ValueError):
@@ -183,6 +183,8 @@ class PortResult:
     tryno: int = 0
     rtt_us: int | None = None
     protocol: Protocol = Protocol.TCP
+    reply: bytes | None = None               # co odpisał port UDP; -sV zaczyna od tego
+    service: ServiceInfo | None = None       # tylko po -sV
 
 
 # Co zostaje, gdy na jeden port przyszły dwie różne odpowiedzi — odpowiednik

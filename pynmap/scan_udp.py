@@ -68,6 +68,9 @@ _DETAILED_ERRORS = sys.platform.startswith("linux")
 
 _MAX_DATAGRAM = 65535
 
+# Tyle odpowiedzi zapamiętujemy dla -sV (cały datagram w sieci Ethernet)
+MAX_KEPT_REPLY = 1500
+
 
 class UdpScanner(SocketScanner):
     """Sonda to jedno połączone gniazdo UDP i datagramy z udp_payloads.py."""
@@ -152,18 +155,20 @@ class UdpScanner(SocketScanner):
 
     def _ready(self, host: HostScanStats, probe: Probe, now: float, code: int = 0) -> None:
         """Gniazdo ma odpowiedź. `code` to błąd, który już odebrało send()."""
-        ttl = None
+        ttl = reply = None
         icmp = _read_icmp_error(probe.sock)
         if icmp is not None:
             reason, sender, ttl = icmp
             state = self._icmp_verdict(reason, sender == host.target.ip)
         else:
             if not code:
-                code, ttl = _read_datagram(probe.sock)
+                code, ttl, reply = _read_datagram(probe.sock)
             if code and code not in _SOCKET_ERRORS:
                 return                           # fałszywy alarm albo błąd nie o porcie
             state, reason = _SOCKET_ERRORS[code] if code else _OPEN
         self._answer(host, probe, state, reason, now, reason_ttl=ttl)
+        if reply and not probe.ping:
+            host.portlist.results[probe.port].reply = reply[:MAX_KEPT_REPLY]
 
     def _icmp_verdict(self, reason: Reason, from_target: bool) -> PortState:
         """
@@ -190,16 +195,15 @@ def _send(sock: socket.socket, payload: bytes) -> int:
     return 0
 
 
-def _read_datagram(sock: socket.socket) -> tuple[int, int | None]:
-    """Odbiera odpowiedź usługi: (0, TTL) albo (błąd gniazda, None)."""
+def _read_datagram(sock: socket.socket) -> tuple[int, int | None, bytes]:
+    """Odbiera odpowiedź usługi: (0, TTL, treść) albo (błąd gniazda, None, nic)."""
     try:
         if not _DETAILED_ERRORS:
-            sock.recv(_MAX_DATAGRAM)
-            return 0, None
-        _data, ancillary, _flags, _address = sock.recvmsg(_MAX_DATAGRAM, 256)
-        return 0, _ttl(ancillary)
+            return 0, None, sock.recv(_MAX_DATAGRAM)
+        data, ancillary, _flags, _address = sock.recvmsg(_MAX_DATAGRAM, 256)
+        return 0, _ttl(ancillary), data
     except OSError as exc:
-        return exc.errno or errno.EAGAIN, None
+        return exc.errno or errno.EAGAIN, None, b""
 
 
 def _read_icmp_error(sock: socket.socket) -> tuple[Reason, str, int | None] | None:

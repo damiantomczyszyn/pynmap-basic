@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pynmap-basic"
-version = "0.3.0"
-description = "Skaner portów nmapa napisany od nowa w Pythonie: skany TCP, wykrywanie hostów, wyjście XML — projekt edukacyjny"
+version = "0.4.0"
+description = "Skaner portów nmapa napisany od nowa w Pythonie: skany TCP i UDP, wykrywanie hostów, usług i ich wersji, wyjście XML — projekt edukacyjny"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -37,6 +37,9 @@ Issues = "https://github.com/damiantomczyszyn/pynmap-basic/issues"
 
 [tool.setuptools]
 packages = ["pynmap"]
+
+[tool.setuptools.package-data]
+pynmap = ["service-probes"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

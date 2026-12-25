@@ -1,7 +1,7 @@
 """
 Przebieg całego skanu — odpowiednik pętli z nmap_main().
 
-    cele ─> bloki ─> wykrywanie hostów ─> odwrotny DNS ─> skan portów ─> raporty
+    cele ─> bloki ─> wykrywanie hostów ─> odwrotny DNS ─> skan portów ─> usługi ─> raporty
 
 Raporty wychodzą po jednym hoście, gdy tylko są gotowe, więc wyniki dużej
 sieci pojawiają się na bieżąco, a w pamięci nie rośnie lista martwych adresów.
@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from itertools import islice
+from typing import TYPE_CHECKING
 
 from .constants import Reason, ScanType
 from .discovery import PingProbe, discover
@@ -20,6 +21,9 @@ from .scan_connect import connect_scan
 from .scan_raw import raw_scan
 from .scan_udp import udp_scan
 from .targets import Target, reverse_lookup
+
+if TYPE_CHECKING:
+    from .service_scan import VersionOptions
 
 # Tyle adresów naraz pytamy, czy żyją (nmap.h: PING_GROUP_SZ)
 PING_BLOCK = 4096
@@ -35,6 +39,7 @@ class Plan:
 
     list_only: bool = False                    # -sL
     scans: tuple[ScanOptions, ...] = ()        # kolejne skany portów; puste = -sn
+    version: VersionOptions | None = None      # -sV
     ping: bool = True                          # False = -Pn
     ping_probes: tuple[PingProbe, ...] = ()    # puste = zestaw domyślny
     use_arp: bool = True
@@ -92,14 +97,14 @@ def run(targets: Iterable[Target], opts: ScanOptions, plan: Plan) -> Iterator[Ho
             else:
                 yield HostReport.without_ports(target)
             if len(waiting) >= host_group_size(plan, opts, first_group):
-                yield from _scan_ports(waiting, plan.scans)
+                yield from _scan_ports(waiting, plan)
                 waiting, first_group = [], False
         if waiting:
-            yield from _scan_ports(waiting, plan.scans)
+            yield from _scan_ports(waiting, plan)
             first_group = False
 
 
-def _scan_ports(targets: list[Target], scans: tuple[ScanOptions, ...]) -> Iterator[HostReport]:
+def _scan_ports(targets: list[Target], plan: Plan) -> Iterator[HostReport]:
     """Wszystkie zamówione skany jednej grupy hostów, wynik po jednym raporcie na host."""
     reports: dict[int, HostReport] = {}
 
@@ -113,8 +118,8 @@ def _scan_ports(targets: list[Target], scans: tuple[ScanOptions, ...]) -> Iterat
             if report.srtt_us is not None:
                 report.target.rtt = report.rtt
 
-    interrupted = None
-    for opts in scans:
+    interrupted: BaseException | None = None
+    for opts in plan.scans:
         scan = {ScanType.CONNECT: connect_scan, ScanType.UDP: udp_scan}.get(
             opts.scan_type, raw_scan
         )
@@ -126,6 +131,14 @@ def _scan_ports(targets: list[Target], scans: tuple[ScanOptions, ...]) -> Iterat
             interrupted = exc
             collect(exc.reports)
             break
+    if plan.version and not interrupted:
+        # Import dopiero tutaj: z asyncio każdy inny skan startowałby o 15 ms dłużej
+        from .service_scan import service_scan
+
+        try:
+            service_scan([r for r in reports.values() if not r.timed_out], opts, plan.version)
+        except KeyboardInterrupt as exc:
+            interrupted = exc                   # porty już znamy, więc i tak je pokazujemy
     yield from (reports[id(target)] for target in targets if id(target) in reports)
     if interrupted:
         raise interrupted
