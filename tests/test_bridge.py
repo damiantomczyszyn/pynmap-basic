@@ -179,9 +179,9 @@ def test_cwnd_reports_template_params():
 
 
 def test_parse_ports_resolves_service_names():
-    res = bridge.parse_ports("http,redis")
+    res = bridge.parse_ports("https,redis")
     assert res["ok"] is True
-    assert [p["port"] for p in res["ports"]] == [80, 6379]
+    assert [p["port"] for p in res["ports"]] == [443, 6379]
 
 
 def test_parse_ports_reports_error_text():

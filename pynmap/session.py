@@ -18,6 +18,7 @@ from .discovery import PingProbe, discover
 from .engine import HostReport, ScanInterrupted, ScanOptions
 from .scan_connect import connect_scan
 from .scan_raw import raw_scan
+from .scan_udp import udp_scan
 from .targets import Target, reverse_lookup
 
 # Tyle adresów naraz pytamy, czy żyją (nmap.h: PING_GROUP_SZ)
@@ -30,10 +31,10 @@ MAX_PORTS_IN_GROUP = 1_000_000
 
 @dataclass
 class Plan:
-    """Które etapy wykonać. Szczegóły samego skanu są w ScanOptions."""
+    """Które etapy wykonać. Szczegóły każdego skanu są w jego ScanOptions."""
 
     list_only: bool = False                    # -sL
-    port_scan: bool = True                     # False = -sn
+    scans: tuple[ScanOptions, ...] = ()        # kolejne skany portów; puste = -sn
     ping: bool = True                          # False = -Pn
     ping_probes: tuple[PingProbe, ...] = ()    # puste = zestaw domyślny
     use_arp: bool = True
@@ -49,12 +50,17 @@ def host_group_size(plan: Plan, opts: ScanOptions, first: bool) -> int:
 
     Większa grupa jest szybsza, ale jej wyniki pojawiają się dopiero, gdy
     skończy najwolniejszy host. Przy dużej liczbie portów pierwsza grupa jest
-    mała, żeby szybko było co oglądać.
+    mała, żeby szybko było co oglądać. Skan UDP to głównie czekanie na każdy
+    host z osobna, więc tam grupa jest od razu duża.
     """
-    ports = max(len(opts.ports), 1)
-    size = min(max(1024 // ports, 64), MAX_PORTS_IN_GROUP // ports)
-    if first and ports > 1000 and opts.timing.level <= 4:
+    ports = max(sum(len(scan.ports) for scan in plan.scans), 1)
+    if any(scan.scan_type is ScanType.UDP for scan in plan.scans):
+        size = 128
+    elif first and ports > 1000 and opts.timing.level <= 4:
         size = 8 if opts.timing.level == 4 else 4
+    else:
+        size = max(1024 // ports, 64)
+    size = max(min(size, MAX_PORTS_IN_GROUP // ports), 1)
     return max(plan.min_hostgroup, min(size, plan.max_hostgroup))
 
 
@@ -72,32 +78,54 @@ def run(targets: Iterable[Target], opts: ScanOptions, plan: Plan) -> Iterator[Ho
                 yield HostReport.without_ports(target, listed=True)
             continue
 
-        # Przed skanem surowymi pakietami ARP działa mimo -Pn, jak w nmapie
-        raw_scan_follows = plan.port_scan and opts.scan_type is not ScanType.CONNECT
-        use_arp = plan.use_arp and (plan.ping or raw_scan_follows)
+        # Przed skanem innym niż -sT ARP działa mimo -Pn, jak w nmapie
+        arp_despite_pn = any(scan.scan_type is not ScanType.CONNECT for scan in plan.scans)
+        use_arp = plan.use_arp and (plan.ping or arp_despite_pn)
         discover(block, opts, plan.ping_probes, use_arp, plan.ping)
         if plan.resolve:
             reverse_lookup(t for t in block if t.up or plan.resolve_dead)
 
         waiting: list[Target] = []
         for target in block:
-            if target.up and plan.port_scan:
+            if target.up and plan.scans:
                 waiting.append(target)
             else:
                 yield HostReport.without_ports(target)
             if len(waiting) >= host_group_size(plan, opts, first_group):
-                yield from _scan_ports(waiting, opts)
+                yield from _scan_ports(waiting, plan.scans)
                 waiting, first_group = [], False
         if waiting:
-            yield from _scan_ports(waiting, opts)
+            yield from _scan_ports(waiting, plan.scans)
             first_group = False
 
 
-def _scan_ports(targets: list[Target], opts: ScanOptions) -> Iterator[HostReport]:
-    scan = connect_scan if opts.scan_type is ScanType.CONNECT else raw_scan
-    try:
-        yield from scan(targets, opts)
-    except ScanInterrupted as interrupted:
-        # Ctrl+C: oddajemy to, co już wiadomo, i dopiero potem kończymy
-        yield from interrupted.reports
-        raise
+def _scan_ports(targets: list[Target], scans: tuple[ScanOptions, ...]) -> Iterator[HostReport]:
+    """Wszystkie zamówione skany jednej grupy hostów, wynik po jednym raporcie na host."""
+    reports: dict[int, HostReport] = {}
+
+    def collect(results: list[HostReport]) -> None:
+        for report in results:
+            known = reports.setdefault(id(report.target), report)
+            if known is not report:
+                known.add_scan(report)
+            # kolejny skan zaczyna od zmierzonego RTT i wlicza się w --host-timeout
+            report.target.scan_time_s += report.elapsed_s
+            if report.srtt_us is not None:
+                report.target.rtt = report.rtt
+
+    interrupted = None
+    for opts in scans:
+        scan = {ScanType.CONNECT: connect_scan, ScanType.UDP: udp_scan}.get(
+            opts.scan_type, raw_scan
+        )
+        left = [t for t in targets if id(t) not in reports or not reports[id(t)].timed_out]
+        try:
+            collect(scan(left, opts))
+        except ScanInterrupted as exc:
+            # Ctrl+C: oddajemy to, co już wiadomo, i dopiero potem kończymy
+            interrupted = exc
+            collect(exc.reports)
+            break
+    yield from (reports[id(target)] for target in targets if id(target) in reports)
+    if interrupted:
+        raise interrupted

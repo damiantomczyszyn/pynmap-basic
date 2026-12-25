@@ -16,13 +16,15 @@ from pynmap.cli import (
     build_options,
     build_parser,
     build_plan,
+    build_scans,
     build_timing,
+    check_no_port_options,
     main,
     parse_args,
     parse_time,
     resolve_ports,
 )
-from pynmap.constants import ScanType, TcpFlags
+from pynmap.constants import Protocol, ScanType, TcpFlags
 from pynmap.discovery import PingKind, PingProbe
 from pynmap.engine import HostReport
 from pynmap.ports import PortSpecError
@@ -37,6 +39,17 @@ def services():
 
 def _args(argv):
     return parse_args(argv)
+
+
+def tcp_ports(argv, services):
+    """Porty, które przeskanowałoby to polecenie bez -sU."""
+    return resolve_ports(_args([*argv, "127.0.0.1"]), services, [Protocol.TCP])[Protocol.TCP]
+
+
+def scans(*argv, services=None):
+    """Skany portów, które uruchomiłoby to polecenie."""
+    args = _args([*argv, "127.0.0.1"])
+    return build_scans(args, build_options(args), services or ServiceDB(prefer_system=False))
 
 
 # ---------------------------------------------------------------------------
@@ -60,11 +73,11 @@ def big_services(tmp_path):
 )
 def test_default_port_counts_are_those_of_nmap(big_services, options, count):
     """Liczby wpisane wprost, bo porównanie ze stałą z kodu niczego nie pilnuje."""
-    assert len(resolve_ports(_args([*options, "127.0.0.1"]), big_services)) == count
+    assert len(tcp_ports([*options], big_services)) == count
 
 
 def test_small_builtin_database_is_used_whole(services):
-    assert len(resolve_ports(_args(["127.0.0.1"]), services)) == services.available_top_ports
+    assert len(tcp_ports([], services)) == services.available_top_ports()
 
 
 @pytest.mark.parametrize("spec, ports", [
@@ -72,38 +85,37 @@ def test_small_builtin_database_is_used_whole(services):
 ])
 def test_port_option_spellings(services, spec, ports):
     """`-p -1024` to w nmapie 1-1024, choć wygląda jak kolejna opcja."""
-    assert resolve_ports(_args([*spec, "127.0.0.1"]), services) == ports
+    assert tcp_ports([*spec], services) == ports
 
 
 def test_exclude_ports(services):
-    args = _args(["-p", "1-10", "--exclude-ports", "2-9,http", "127.0.0.1"])
-    assert resolve_ports(args, services) == [1, 10]
+    assert tcp_ports(["-p", "1-10,80", "--exclude-ports", "2-9,http"], services) == [1, 10]
     with pytest.raises(PortSpecError, match="nie został"):
-        resolve_ports(_args(["-p", "80", "--exclude-ports", "-100", "127.0.0.1"]), services)
+        tcp_ports(["-p", "80", "--exclude-ports", "-100"], services)
 
 
 def test_explicit_port_spec_wins(services):
-    assert resolve_ports(_args(["-p", "22,80", "127.0.0.1"]), services) == [22, 80]
+    assert tcp_ports(["-p", "22,80"], services) == [22, 80]
 
 
 def test_empty_port_spec_is_an_error(services):
     """`-p ""` to literówka albo nierozwinięta zmienna, nie skan top 100."""
     with pytest.raises(PortSpecError):
-        resolve_ports(_args(["-p", "", "127.0.0.1"]), services)
+        tcp_ports(["-p", ""], services)
 
 
 def test_top_ports_zero_is_an_error(services):
     with pytest.raises(PortSpecError):
-        resolve_ports(_args(["--top-ports", "0", "127.0.0.1"]), services)
+        tcp_ports(["--top-ports", "0"], services)
 
 
 def test_top_ports_negative_is_an_error(services):
     with pytest.raises(PortSpecError):
-        resolve_ports(_args(["--top-ports=-5", "127.0.0.1"]), services)
+        tcp_ports(["--top-ports=-5"], services)
 
 
 def test_top_ports_positive_works(services):
-    assert len(resolve_ports(_args(["--top-ports", "5", "127.0.0.1"]), services)) == 5
+    assert len(tcp_ports(["--top-ports", "5"], services)) == 5
 
 
 @pytest.mark.parametrize("options", [
@@ -113,12 +125,12 @@ def test_top_ports_positive_works(services):
 def test_port_options_are_mutually_exclusive(services, options):
     """Konflikt wykrywany po `is not None`, więc pusty -p też się liczy."""
     with pytest.raises(UsageError, match="wykluczają"):
-        resolve_ports(_args([*options, "127.0.0.1"]), services)
+        tcp_ports([*options], services)
 
 
 def test_top_ports_clamped_to_database_size(services):
-    ports = resolve_ports(_args(["--top-ports", "999999", "127.0.0.1"]), services)
-    assert len(ports) == services.available_top_ports
+    ports = tcp_ports(["--top-ports", "999999"], services)
+    assert len(ports) == services.available_top_ports()
 
 
 # ---------------------------------------------------------------------------
@@ -306,13 +318,14 @@ def privileged(monkeypatch):
 
 
 def _opts(*argv):
-    return build_options(_args([*argv, "127.0.0.1"]), [80])
+    """Opcje pierwszego skanu."""
+    return scans("-p", "80", *argv)[0]
 
 
 @pytest.mark.parametrize("option, scan_type", [
     ("-sS", ScanType.SYN), ("-sT", ScanType.CONNECT), ("-sA", ScanType.ACK),
     ("-sW", ScanType.WINDOW), ("-sF", ScanType.FIN), ("-sN", ScanType.NULL),
-    ("-sX", ScanType.XMAS), ("-sM", ScanType.MAIMON),
+    ("-sX", ScanType.XMAS), ("-sM", ScanType.MAIMON), ("-sU", ScanType.UDP),
 ])
 def test_scan_types(option, scan_type):
     assert _opts(option).scan_type is scan_type
@@ -405,25 +418,26 @@ def test_bare_ping_option_does_not_swallow_the_target():
 
 
 @pytest.mark.parametrize("options, stages", [
-    ([], (False, True, True)), (["-Pn"], (False, True, False)),
-    (["-sn"], (False, False, True)), (["-sL"], (True, False, False)),
+    ([], (False, True)), (["-Pn"], (False, False)), (["-sn"], (False, True)),
+    (["-sL"], (True, False)),
 ])
 def test_stages(options, stages):
     plan = build_plan(_args([*options, "10.0.0.1"]))
-    assert (plan.list_only, plan.port_scan, plan.ping) == stages
+    assert (plan.list_only, plan.ping) == stages
 
 
 @pytest.mark.parametrize("options", [
     ["-sn", "-p", "80"], ["-sn", "-F"], ["-sL", "--top-ports", "5"], ["-sn", "-sS"],
+    ["-sn", "-sU"],
 ])
 def test_port_options_without_a_port_scan(options):
     with pytest.raises(UsageError, match="nie ma sensu"):
-        build_plan(_args([*options, "10.0.0.1"]))
+        check_no_port_options(_args([*options, "10.0.0.1"]))
 
 
 @pytest.mark.parametrize("option, meaning", [
-    ("-sV", "wersji"), ("-sU", "UDP"), ("-O", "systemu"), ("-A", "agresywny"),
-    ("--script=vuln", "NSE"), ("-PU53", "ping UDP"),
+    ("-sV", "wersji"), ("-sO", "protokołów"), ("-O", "systemu"), ("-A", "agresywny"),
+    ("--script=vuln", "NSE"), ("-PY53", "ping SCTP"),
 ])
 def test_missing_nmap_options_are_explained(option, meaning, capsys):
     assert main([option, "127.0.0.1"]) == 2
@@ -562,3 +576,93 @@ def test_version_is_the_same_everywhere(capsys):
     with pytest.raises(SystemExit):
         main(["--version"])
     assert capsys.readouterr().out.split()[-1] == declared.split('"')[1]
+
+
+# ---------------------------------------------------------------------------
+# UDP i łączenie skanów
+# ---------------------------------------------------------------------------
+
+
+def _summary(found):
+    return [(scan.scan_type, scan.ports) for scan in found]
+
+
+@pytest.mark.parametrize("options, expected", [
+    (["-sU", "-p", "53,161"], [(ScanType.UDP, [53, 161])]),
+    # kolejność jak w nmapie: surowe TCP, UDP, na końcu -sT
+    (["-sU", "-sS", "-p", "53"], [(ScanType.SYN, [53]), (ScanType.UDP, [53])]),
+    (["-sT", "-sU", "-p", "T:80,U:53"], [(ScanType.UDP, [53]), (ScanType.CONNECT, [80])]),
+    (["-sU", "-p", "domain,U:5353"], [(ScanType.UDP, [53, 5353])]),
+])
+def test_udp_scan_alone_and_with_tcp(options, expected):
+    assert _summary(scans(*options)) == expected
+
+
+def test_default_ports_come_from_each_protocol(tmp_path):
+    path = tmp_path / "nmap-services"
+    path.write_text("".join(
+        f"u{port}\t{port}/udp\t{1 / port:.6f}\nt{port}\t{port + 5000}/tcp\t{1 / port:.6f}\n"
+        for port in range(1, 2001)
+    ), encoding="utf-8")
+    db = ServiceDB(services_path=str(path))
+    udp, = scans("-sU", services=db)
+    assert (len(udp.ports), udp.ports[-1]) == (1000, 1000)
+    syn, udp = scans("-sS", "-sU", "-F", services=db)
+    assert (syn.ports[0], len(syn.ports), udp.ports[0], len(udp.ports)) == (5001, 100, 1, 100)
+
+
+def test_scan_without_ports_is_skipped_aloud(capsys):
+    """Jak w nmapie: -sS -sU z samymi portami TCP to skan TCP i ostrzeżenie."""
+    assert _summary(scans("-sS", "-sU", "-p", "T:80")) == [(ScanType.SYN, [80])]
+    assert "pomijam -sU, bo nie podano portów UDP" in capsys.readouterr().err
+    with pytest.raises(PortSpecError, match="żadnego portu UDP"):
+        scans("-sU", "-p", "T:80")
+
+
+def test_excluded_ports_follow_the_same_prefixes():
+    found = scans("-sS", "-sU", "-p", "50-55", "--exclude-ports", "U:53-,T:-52")
+    assert _summary(found) == [(ScanType.SYN, [53, 54, 55]), (ScanType.UDP, [50, 51, 52])]
+
+
+def test_scanflags_do_not_apply_to_udp():
+    with pytest.raises(UsageError, match="scanflags"):
+        scans("-sU", "--scanflags", "SYN")
+    syn, udp = scans("-sS", "-sU", "--scanflags", "FIN")
+    assert syn.tcp_flags == TcpFlags.FIN
+
+
+def test_max_scan_delay_covers_udp():
+    """Szablony -T skracają tylko przerwy TCP: UDP bez nich gubi odpowiedzi ICMP."""
+    syn, udp = scans("-sS", "-sU", "-T4", "-p", "53")
+    assert (syn.effective_max_scan_delay_s(), udp.effective_max_scan_delay_s()) == (0.01, 1.0)
+    syn, udp = scans("-sS", "-sU", "-T4", "-p", "53", "--max-scan-delay", "20ms")
+    assert (syn.effective_max_scan_delay_s(), udp.effective_max_scan_delay_s()) == (0.02, 0.02)
+
+
+def test_udp_ping_option():
+    plan = build_plan(_args(["-PU", "-PU53,161", "-PE", "10.0.0.1"]))
+    assert plan.ping_probes == (
+        PingProbe(PingKind.UDP, 40125), PingProbe(PingKind.UDP, 53), PingProbe(PingKind.UDP, 161),
+        PingProbe(PingKind.ECHO),
+    )
+
+
+def test_defeat_icmp_ratelimit_option():
+    assert scans("-sU", "-p", "53", "--defeat-icmp-ratelimit")[0].defeat_icmp_ratelimit
+    assert not scans("-sU", "-p", "53")[0].defeat_icmp_ratelimit
+
+
+def test_slow_udp_target_is_explained_once(capsys):
+    """Bez tego kwadrans ciszy wygląda jak zawieszony program."""
+    notice = scans("-sU", "-p", "1-1000")[0].on_slow
+    notice("192.0.2.1", 12, 12.4)                 # nie warto o tym mówić
+    assert capsys.readouterr().err == ""
+    notice("192.0.2.1", 960, 979.0)
+    notice("192.0.2.2", 990, 1000.0)
+    err = capsys.readouterr().err
+    assert err.count("pynmap:") == 1
+    assert "192.0.2.1 odpowiada" in err and "Zostało portów: 960, czyli ok. 16 min" in err
+    assert "--defeat-icmp-ratelimit" in err
+    notice = scans("-sU", "-p", "1-1000")[0].on_slow
+    notice("192.0.2.1", 44, 45.2)
+    assert "ok. 45 s" in capsys.readouterr().err

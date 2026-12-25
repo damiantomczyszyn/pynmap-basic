@@ -44,10 +44,12 @@ from .constants import (
     MIN_EPHEMERAL_PORT,
     WINDOWS_MAX_SOCKETS,
     PortState,
+    Protocol,
     Reason,
     ScanType,
 )
-from .ports import PortList, order_ports
+from .icmp_budget import IcmpBudget
+from .ports import PortList, PortResult, order_ports
 from .targets import Target
 from .timing import (
     ScanPerformanceVars,
@@ -88,6 +90,9 @@ MAX_WAIT_S = 1.0
 # Jak długo po timeoucie przyjmujemy jeszcze spóźnioną odpowiedź.
 MAX_LATE_REPLY_S = 10.0
 
+# Skan UDP: ile najwyżej czekamy po ostatniej sondzie, zanim uznamy ciszę.
+MAX_FINAL_WAIT_S = 1.0
+
 # Przerwa po chwilowym braku zasobów (pełny bufor nadawczy itp.).
 DEFER_S = 0.01
 
@@ -118,9 +123,13 @@ class ScanOptions:
     min_rate: float = 0.0            # sondy na sekundę, 0 = bez wymuszenia
     max_rate: float = 0.0
     tcp_flags: int | None = None     # --scanflags; None = zależnie od typu skanu
+    defeat_icmp_ratelimit: bool = False    # -sU: nie czekaj na cele, które limitują ICMP
     seed: int | None = None
-    # wołane od razu, gdy znajdzie się otwarty port: (adres, port)
-    on_open: Callable[[str, int], None] | None = None
+    # wołane od razu, gdy znajdzie się otwarty port: (adres, port, protokół)
+    on_open: Callable[[str, int, Protocol], None] | None = None
+    # wołane co jakiś czas, gdy cel odpowiada na sondy UDP ok. raz na sekundę:
+    # (adres, ile portów zostało, ile sekund to jeszcze potrwa)
+    on_slow: Callable[[str, int, float], None] | None = None
 
     def effective_max_retries(self) -> int:
         return self.timing.max_retries if self.max_retries is None else self.max_retries
@@ -132,7 +141,11 @@ class ScanOptions:
 
     def effective_max_scan_delay_s(self) -> float:
         """Do ilu silnik może sam wydłużyć przerwę między sondami."""
-        return max(self.timing.max_scan_delay_ms / 1000.0, self.effective_scan_delay_s())
+        limit_ms = (
+            self.timing.max_udp_scan_delay_ms if self.scan_type is ScanType.UDP
+            else self.timing.max_scan_delay_ms
+        )
+        return max(limit_ms / 1000.0, self.effective_scan_delay_s())
 
     def effective_host_timeout_s(self) -> float:
         return self.host_timeout_s or (self.timing.host_timeout_ms / 1000.0)
@@ -177,8 +190,9 @@ class Probe:
     ping: bool = False               # ping czasowy, tryno to jego numer
 
     @property
-    def key(self) -> tuple[int, int, bool]:
-        return (self.port, self.tryno, self.ping)
+    def key(self) -> int:
+        """Rozróżnia sondy, także dwie do tego samego portu z tym samym numerem próby."""
+        return id(self)
 
 
 # ---------------------------------------------------------------------------
@@ -279,6 +293,7 @@ class HostScanStats:
         group: GroupScanStats | None = None,
         late_replies: bool = False,
         default_state: PortState = PortState.FILTERED,
+        on_forget: Callable[[Probe], None] | None = None,
     ):
         now = clock() if now is None else now
 
@@ -289,21 +304,29 @@ class HostScanStats:
         # Sonda connect() po timeoucie nie ma już gniazda, więc nie ma dokąd
         # przyjść spóźnionej odpowiedzi. Surowy socket odbiera wszystko.
         self.late_replies = late_replies
+        # Wołane, gdy na odpowiedź na sondę już nie czekamy. Jedyne miejsce,
+        # w którym skaner zwalnia jej zasoby.
+        self._on_forget = on_forget or (lambda _probe: None)
 
-        ordered = order_ports(
+        self.portlist = PortList(
+            default_state=default_state,
+            default_reason=Reason.NORESPONSE,
+            protocol=opts.scan_type.protocol,
+            requested=list(opts.ports),
+        )
+        self.ports_todo: deque[int] = deque(order_ports(
             opts.ports,
             randomize=opts.randomize_ports,
             rng=random.Random(opts.seed) if opts.seed is not None else None,
-        )
-        self.scanned_ports: list[int] = list(opts.ports)
-        self.ports_todo: deque[int] = deque(ordered)
+            protocol=opts.scan_type.protocol,
+        ))
 
         # OrderedDict, bo wpisy znikają głównie z początku (najstarsze
         # sondy), a zwykły dict po takich usunięciach skanuje puste miejsca.
-        self.active: OrderedDict[tuple, Probe] = OrderedDict()
-        self.waiting: OrderedDict[tuple, Probe] = OrderedDict()
-        self.parked: OrderedDict[tuple, Probe] = OrderedDict()
-        self.late: OrderedDict[tuple, Probe] = OrderedDict()
+        self.active: OrderedDict[int, Probe] = OrderedDict()
+        self.waiting: OrderedDict[int, Probe] = OrderedDict()
+        self.parked: OrderedDict[int, Probe] = OrderedDict()
+        self.late: OrderedDict[int, Probe] = OrderedDict()
         self.bench: list[tuple[int, int]] = []         # (port, ostatnie tryno)
         self.retry_stack: list[tuple[int, int]] = []   # (port, tryno do wysłania)
         # port -> sondy, do których może jeszcze przyjść odpowiedź
@@ -313,7 +336,9 @@ class HostScanStats:
         # odpowiadają pierwsze próby, dalsze retransmisje nic nie wnoszą.
         self.max_successful_tryno = 0
         self.max_tryno_sent = 0
-        self.hold_until = float("-inf")
+        # Trwa pauza przed pierwszą sondą o nowym numerze próby (do tej chwili).
+        # Kończy ją dopiero ta sonda, a nie sam upływ czasu.
+        self.hold_until: float | None = None
         # uwagi do raportu, każda najwyżej raz
         self.notes: list[str] = []
 
@@ -324,6 +349,16 @@ class HostScanStats:
             replace(target.rtt) if target.rtt is not None
             else TimeoutInfo.from_template(opts.timing, opts.effective_scan_delay_s())
         )
+
+        # Tylko skan UDP, w którym zamknięty port poznaje się po błędzie ICMP
+        self.icmp: IcmpBudget | None = None
+        if opts.scan_type is ScanType.UDP and not opts.defeat_icmp_ratelimit:
+            self.icmp = IcmpBudget(
+                opts.effective_max_scan_delay_s(),
+                first_wave=perf.host_initial_cwnd,
+                smallest_wave=perf.low_cwnd,
+                largest_wave=perf.max_cwnd,
+            )
 
         self.scan_delay_s = opts.effective_scan_delay_s()
         self._delay_changed_at = float("-inf")
@@ -336,11 +371,6 @@ class HostScanStats:
         self.pings_sent = 0
         self.last_ping_at = now
         self.probes_at_last_ping = 0
-
-        self.portlist = PortList(
-            default_state=default_state,
-            default_reason=Reason.NORESPONSE,
-        )
 
         self.created_at = now
         # None, a nie 0.0: zero jest poprawnym punktem na skali zegara
@@ -361,6 +391,11 @@ class HostScanStats:
     @property
     def in_flight(self) -> int:
         return len(self.active)
+
+    @property
+    def silence_may_mean_open(self) -> bool:
+        """-sU, -sF i podobne: otwarty port też zwykle nie odpowiada."""
+        return self.portlist.default_state is PortState.OPEN_FILTERED
 
     @property
     def tryno_limit(self) -> int:
@@ -432,7 +467,7 @@ class HostScanStats:
         limit = self.opts.effective_host_timeout_s()
         if limit <= 0 or self.started_at is None:
             return _FOREVER
-        return self.started_at + limit
+        return self.started_at + limit - self.target.scan_time_s
 
     def host_timed_out(self, now: float) -> bool:
         return now >= self.deadline
@@ -452,12 +487,18 @@ class HostScanStats:
         """
         if not self.sendable():
             return _FOREVER
-        if self._timing_in_use().room_for(self.in_flight):
+        repeating = self.icmp is not None and not self.ports_todo
+        if self.hold_until is not None:
+            # po pauzie jedna sonda idzie niezależnie od okna i przerw
             at = max(now, self.hold_until)
+        elif repeating or self._timing_in_use().room_for(self.in_flight):
+            at = now
             if self.scan_delay_s > 0 and self.last_probe_sent is not None:
                 at = max(at, self.last_probe_sent + self.scan_delay_s)
         else:
             at = _FOREVER
+        if repeating:
+            at = max(at, self.icmp.next_send_at(now, self.in_flight))
         # --min-rate każe wysłać mimo pełnego okna i trwającej przerwy
         return min(at, max(now, self.group.send_no_later_than))
 
@@ -468,12 +509,29 @@ class HostScanStats:
         oldest = next(iter(self.active.values()))
         return oldest.sent_at + self.probe_timeout_s()
 
+    def give_up_at(self) -> float:
+        """Kiedy cisza portów bez dalszych prób staje się ostateczna; inf = jeszcze nie."""
+        if self._limit_may_grow() or not (self.parked or self.bench):
+            return _FOREVER
+        if self.icmp is None or not self.icmp.answered:
+            return self.last_probe_sent                 # od razu
+        # Spóźniony błąd ICMP nie tylko zamyka swój port, ale i unieważnia
+        # ciszę pytanych tuż po nim, więc warto na niego zaczekać. Urządzenie
+        # na Wi-Fi, które oszczędza energię, potrafi zwlekać pół sekundy.
+        return self.last_probe_sent + min(MAX_FINAL_WAIT_S, 5 * self.probe_timeout_s())
+
     # -- rejestracja zdarzeń ------------------------------------------------
 
     def register_sent(self, probe: Probe, now: float) -> None:
         self.active[probe.key] = probe
         self._matchable.setdefault(probe.port, []).append(probe)
         self.last_probe_sent = now
+        self.hold_until = None
+        if self.icmp is not None and probe.tryno > 0 and not probe.ping:
+            self.icmp.sent(now)
+            if self.icmp.slow and self.opts.on_slow:
+                left = len(self.portlist.requested) - len(self.portlist.results)
+                self.opts.on_slow(self.target.ip, left, self.icmp.time_left(now, left))
         if self.started_at is None:
             self.started_at = now
         self.probes_sent += 1
@@ -505,15 +563,26 @@ class HostScanStats:
             reason=reason, reason_ttl=reason_ttl, rtt_us=rtt_us, tryno=probe.tryno,
         )
         if changed and state is PortState.OPEN and self.opts.on_open:
-            self.opts.on_open(self.target.ip, probe.port)
+            self.opts.on_open(self.target.ip, probe.port, self.portlist.protocol)
 
         # "filtered" znaczy, że przyszedł błąd ICMP. Te są limitowane w jądrze
         # celu (Linux: ok. jeden na sekundę), więc odpowiedź dopiero na
-        # ponowienie niczego nie mówi o stratach w sieci.
-        icmp_error = state is PortState.FILTERED
-        if not (icmp_error and probe.tryno > 0):
-            self._adjust_timing(probe, True, now, lost=probe.tryno > 0 and not already_known)
-            if probe.tryno > self.max_successful_tryno and not already_known:
+        # ponowienie niczego nie mówi o stratach w sieci. Wyjątkiem są skany,
+        # w których cisza może znaczyć "otwarty" (-sF i podobne): tam zgubiony
+        # błąd ICMP zmienia wynik, więc trzeba zwolnić. Skan UDP ma na to
+        # osobny rachunek (IcmpBudget), chyba że użytkownik nie chce czekać.
+        late_answer = probe.tryno > 0 and not already_known
+        if self.icmp is not None and reason is not Reason.UDPRESPONSE:
+            self.icmp.error_received(probe.sent_at, now)
+            if probe.key not in self.active:
+                self._doubt_silence()
+        if self.opts.defeat_icmp_ratelimit:
+            rate_limited = reason is not Reason.UDPRESPONSE
+        else:
+            rate_limited = state is PortState.FILTERED and not self.silence_may_mean_open
+        if not (rate_limited and probe.tryno > 0):
+            self._adjust_timing(probe, True, now, lost=late_answer and self.icmp is None)
+            if late_answer and probe.tryno > self.max_successful_tryno:
                 self._raise_tryno_limit(probe.tryno, now)
 
         self._detach(probe)
@@ -539,6 +608,12 @@ class HostScanStats:
         if probe.ping or self.portlist.has_result(probe.port):
             self._detach(probe)
             return
+        if (
+            self.icmp is not None and probe.tryno > 0
+            and not self.icmp.timed_out(probe.sent_at)
+        ):
+            self._ask_again(probe)
+            return
         if not self.late_replies:
             self._unmatch(probe)
 
@@ -557,28 +632,19 @@ class HostScanStats:
         else:
             self._unmatch(probe)
 
-    def process_timeouts(self, now: float) -> list[Probe]:
-        """
-        Przegląd kolejek po każdym nasłuchu — odpowiednik processData().
-
-        Zwraca sondy, które właśnie wygasły, żeby skaner mógł zwolnić ich
-        zasoby (w -sT gniazdo).
-        """
-        expired: list[Probe] = []
+    def process_timeouts(self, now: float) -> None:
+        """Przegląd kolejek po każdym nasłuchu — odpowiednik processData()."""
         if not (self.active or self.parked or self.bench or self.late):
-            return expired
+            return
         # To samo wyrażenie, z którego pętla liczy pobudkę. Drugi wzór na tę
         # samą chwilę (now - sent_at >= limit) przez zaokrąglenia potrafi się
         # z nim nie zgodzić, a wtedy pętla budzi się i nic nie znajduje.
         while self.next_timeout_at() <= now:
-            probe = next(iter(self.active.values()))
-            self.register_timeout(probe, now)
-            expired.append(probe)
+            self.register_timeout(next(iter(self.active.values())), now)
 
         self._stop_waiting_for_late_replies(now)
-        if not self._limit_may_grow():
+        if self.give_up_at() <= now:
             self._give_up_on_silent_ports()
-        return expired
 
     def hold_for_rate_limit(self, tryno: int, now: float) -> bool:
         """
@@ -588,9 +654,11 @@ class HostScanStats:
         sam pusty limit i port wyjdzie jako filtered. Pauza jest jedna na host
         i na numer próby, więc nie zależy od liczby cichych portów.
         """
-        if tryno <= self.max_tryno_sent or len(self.scanned_ports) < 2:
+        if tryno <= self.max_tryno_sent or len(self.portlist.requested) < 2:
             return False
         self.max_tryno_sent = tryno
+        if self.icmp is not None and self.icmp.answered:
+            return False      # wiadomo dokładniej, kiedy cel będzie gotowy
         self.hold_until = now + RATE_LIMIT_WAIT_S
         return True
 
@@ -603,14 +671,21 @@ class HostScanStats:
         których nie zdążyliśmy zbadać.
         """
         self._give_up_on_silent_ports()
-        self.group.in_flight -= len(self.active)
-        for queue in (self.active, self.waiting, self.late, self._matchable):
-            queue.clear()
+        self.forget_all_probes()
+        self.waiting.clear()
         self.ports_todo.clear()
         self.retry_stack.clear()
 
+    def forget_all_probes(self) -> None:
+        """Na żadną odpowiedź już nie czekamy, nawet spóźnioną."""
+        self.group.in_flight -= len(self.active)
+        self.active.clear()
+        self.late.clear()
+        for probe in self.outstanding_probes():
+            self._unmatch(probe)
+
     def finalize(self) -> None:
-        self.portlist.finalize(self.scanned_ports)
+        self.portlist.finalize()
 
     def note(self, text: str) -> None:
         if text not in self.notes:
@@ -666,7 +741,7 @@ class HostScanStats:
         Wtedy pomaga tylko przerwa między sondami: 5 ms, potem dwa razy tyle
         i tak dalej, do granicy z szablonu -T.
         """
-        longer = self.scan_delay_s * 2 if self.scan_delay_s else 0.005
+        longer = self.scan_delay_s * 2 or 0.005
         ceiling = min(max(self.scan_delay_s, 1.0), self.opts.effective_max_scan_delay_s())
         self.scan_delay_s = min(longer, ceiling)
         self._delay_changed_at = now
@@ -675,7 +750,7 @@ class HostScanStats:
     def _raise_tryno_limit(self, tryno: int, now: float) -> None:
         """Odpowiedziała dopiero dalsza próba: ciche porty dostają kolejną szansę."""
         self.max_successful_tryno = tryno
-        if tryno > (4 if self.opts.timing.level >= 4 else 3):
+        if self.icmp is None and tryno > (4 if self.opts.timing.level >= 4 else 3):
             self._boost_scan_delay(now)
 
         limit = self.tryno_limit
@@ -701,6 +776,25 @@ class HostScanStats:
             self._unmatch(probe)
         self.parked.clear()
         self.bench.clear()
+
+    def _ask_again(self, probe: Probe) -> None:
+        """
+        Cel nie miał z czego odpowiedzieć: to samo pytanie jeszcze raz, z tym
+        samym numerem próby. Na odpowiedź na poprzednie nadal czekamy.
+        """
+        self.late[probe.key] = probe
+        self.retry_stack.append((probe.port, probe.tryno))
+
+    def _doubt_silence(self) -> None:
+        """
+        Błąd ICMP przyszedł po timeoucie, więc nie wiedzieliśmy o zużytym
+        żetonie, zaliczając ciszę portów zapytanych tuż po tamtym.
+        """
+        for queue in (self.parked, self.waiting):
+            for key, probe in list(queue.items()):
+                if probe.tryno > 0 and not self.icmp.silence_counts(probe.sent_at):
+                    del queue[key]
+                    self._ask_again(probe)
 
     def _stop_waiting_for_late_replies(self, now: float) -> None:
         """Po dziesięciokrotności timeoutu odpowiedź już raczej nie przyjdzie."""
@@ -740,6 +834,7 @@ class HostScanStats:
             probes.remove(probe)
             if not probes:
                 del self._matchable[probe.port]
+            self._on_forget(probe)
 
 
 # ---------------------------------------------------------------------------
@@ -750,11 +845,10 @@ class HostScanStats:
 @dataclass
 class HostReport:
     target: Target
-    portlist: PortList
-    scanned_ports: list[int]
-    elapsed_s: float
-    probes_sent: int
-    replies_received: int
+    portlists: list[PortList] = field(default_factory=list)   # po jednej na skan
+    elapsed_s: float = 0.0
+    probes_sent: int = 0
+    replies_received: int = 0
     timed_out: bool = False
     host_up: bool = True
     skip_reason: str | None = None
@@ -766,16 +860,44 @@ class HostReport:
     listed: bool = False                 # -sL: tylko wypisany, o nic nie pytany
 
     @property
+    def portlist(self) -> PortList:
+        """Wyniki jedynego skanu. Przy -sS razem z -sU użyj `portlists`."""
+        return self.portlists[0] if self.portlists else PortList()
+
+    @property
+    def results(self) -> list[PortResult]:
+        """Wszystkie zmierzone porty, najpierw TCP, potem UDP."""
+        return [result for ports in self.portlists for result in ports.sorted_results()]
+
+    @property
+    def ports_requested(self) -> int:
+        return sum(len(ports.requested) for ports in self.portlists)
+
+    @property
     def srtt_us(self) -> int | None:
         return self.rtt.srtt if self.rtt is not None and self.rtt.srtt >= 0 else None
+
+    def add_scan(self, other: HostReport) -> None:
+        """Dokłada wyniki kolejnego skanu tego samego hosta, np. -sU po -sS."""
+        self.portlists = sorted(
+            self.portlists + other.portlists, key=lambda ports: ports.protocol.value
+        )
+        self.elapsed_s += other.elapsed_s
+        self.probes_sent += other.probes_sent
+        self.replies_received += other.replies_received
+        self.timed_out |= other.timed_out
+        self.host_up |= other.host_up
+        self.skip_reason = self.skip_reason or other.skip_reason
+        self.notes += [note for note in other.notes if note not in self.notes]
+        if other.srtt_us is not None:
+            self.rtt = other.rtt
 
     @classmethod
     def without_ports(cls, target: Target, listed: bool = False) -> HostReport:
         """Host, na którym nie było skanu portów: -sL, -sn albo martwy."""
         return cls(
-            target=target, portlist=PortList(), scanned_ports=[], elapsed_s=0.0,
-            probes_sent=0, replies_received=0, host_up=bool(target.up),
-            skip_reason=target.problem, rtt=target.rtt, listed=listed,
+            target=target, host_up=bool(target.up), skip_reason=target.problem,
+            rtt=target.rtt, listed=listed,
         )
 
 
@@ -783,13 +905,13 @@ class HostReport:
 class ScanReport:
     """Dane całego przebiegu. `hosts` bywa puste, gdy wyniki idą strumieniem."""
 
-    scan_type: ScanType
+    # wykonane skany: (typ, porty); puste przy -sn i -sL
+    scans: list[tuple[ScanType, list[int]]] = field(default_factory=list)
     hosts: list[HostReport] = field(default_factory=list)
     started_at: float = 0.0
     elapsed_s: float = 0.0
     command_line: str = ""
     services_source: str = "builtin"
-    ports: list[int] = field(default_factory=list)
     pinged: bool = False                 # czy było wykrywanie hostów
     interrupted: bool = False
     hosts_total: int = 0
@@ -845,6 +967,8 @@ class UltraScan:
     late_replies = False
     # stan portu, który nie odpowiedział
     default_state = PortState.FILTERED
+    # w jakiej kolejności opróżniać kolejki hosta
+    send_order = ("waiting", "retry_stack", "ports_todo")
 
     def __init__(self, opts: ScanOptions, perf: ScanPerformanceVars | None = None):
         self.opts = opts
@@ -876,6 +1000,7 @@ class UltraScan:
         """Zwalnia zasoby sondy (domyślnie nie ma żadnych)."""
 
     def _ping_score(self, port: int, state: PortState) -> int:
+        """Jak dobrze port nadaje się na ping czasowy; 0 = wcale."""
         return 0
 
     def _resources_left(self) -> bool:
@@ -891,6 +1016,7 @@ class UltraScan:
         return HostScanStats(
             target, self.opts, self.perf, group=self.group,
             late_replies=self.late_replies, default_state=self.default_state,
+            on_forget=self._release,
         )
 
     def _run(self, hosts: list[HostScanStats]) -> list[HostReport]:
@@ -901,9 +1027,8 @@ class UltraScan:
         try:
             while self.incomplete:
                 self._send_timing_pings()
-                self._round_robin("waiting", self._retransmit)
-                self._round_robin("retry_stack", self._send_from_retry_stack)
-                self._round_robin("ports_todo", self._send_fresh_port)
+                for queue in self.send_order:
+                    self._round_robin(queue)
                 self._wait_for_replies()
                 self._process_timeouts()
                 self._reap(reports)
@@ -924,13 +1049,18 @@ class UltraScan:
             and self.group.send_ok(now)
         )
 
-    def _round_robin(self, queue: str, step) -> None:
+    def _round_robin(self, queue: str) -> None:
         """
         Obchodzi w kółko hosty, które mają coś w podanej kolejce, po jednej
         sondzie na zmianę, dopóki ktokolwiek wysyła i okno grupy pozwala.
         """
         if not self._can_send(clock()):
             return
+        step = {
+            "waiting": self._retransmit,
+            "retry_stack": self._send_from_retry_stack,
+            "ports_todo": self._send_fresh_port,
+        }[queue]
         start = self._cursor
         ring = deque(
             host for host in self.incomplete[start:] + self.incomplete[:start]
@@ -963,7 +1093,11 @@ class UltraScan:
     def _retransmit(self, host: HostScanStats, now: float) -> bool:
         if not host.waiting or not host.send_ok(now):
             return False
-        probe = next(iter(host.waiting.values()))
+        # Od najnowszej, jak nmap: gdy cel limituje odpowiedzi, lepiej drążyć
+        # kilka portów, niż każdemu po kolei zmarnować próbę. Skan UDP zmarnowanych
+        # prób nie liczy, więc idzie zwyczajnie, od najstarszej.
+        waiting = host.waiting.values()
+        probe = next(reversed(waiting) if host.icmp is None else iter(waiting))
         if host.hold_for_rate_limit(probe.tryno + 1, now):
             return False
         if not self._try_launch(host, probe.port, probe.tryno + 1):
@@ -1006,6 +1140,7 @@ class UltraScan:
         for host in self.incomplete:
             if (
                 host.ping_port is None
+                or host.hold_until is not None    # pauza jest dla ponawianej sondy
                 or host.probes_sent < host.probes_at_last_ping + 10
                 or now - host.last_reply_at <= quiet_s
                 or now - host.last_ping_at <= quiet_s
@@ -1060,7 +1195,7 @@ class UltraScan:
         for host in self.incomplete:
             if host.completed():
                 return now
-            wake = min(wake, host.next_timeout_at())
+            wake = min(wake, host.next_timeout_at(), host.give_up_at())
             if has_deadline:
                 wake = min(wake, host.deadline)
             if can_send:
@@ -1089,7 +1224,7 @@ class UltraScan:
             host.register_ping_reply(probe, now)
             return
         host.register_reply(probe, state, reason, now, reason_ttl=reason_ttl)
-        score = 0 if state is PortState.FILTERED else self._ping_score(probe.port, state)
+        score = self._ping_score(probe.port, state)
         if score > host.ping_score:
             host.ping_port, host.ping_score = probe.port, score
 
@@ -1099,25 +1234,18 @@ class UltraScan:
         for host in self.incomplete:
             if has_deadline and host.host_timed_out(now) and not host.completed():
                 host.timed_out = True
-                self._abandon(host)
+                host.abandon()
                 continue
-            for probe in host.process_timeouts(now):
-                self._release(probe)
+            host.process_timeouts(now)
         if self._ping_host is not None:
-            for probe in self._ping_host.process_timeouts(now):
-                self._release(probe)
+            self._ping_host.process_timeouts(now)
 
     # -- koniec pracy nad hostem --------------------------------------------
-
-    def _abandon(self, host: HostScanStats) -> None:
-        for probe in host.outstanding_probes():
-            self._release(probe)
-        host.abandon()
 
     def _skip_host(self, host: HostScanStats, reason: str) -> None:
         """Hosta nie da się skanować dalej — zapisujemy powód i kończymy z nim."""
         host.skip_reason = reason
-        self._abandon(host)
+        host.abandon()
 
     def _reap(self, reports: dict[int, HostReport]) -> None:
         """Zdejmuje z pętli hosty, z którymi skończyliśmy, i dobiera następne."""
@@ -1133,8 +1261,7 @@ class UltraScan:
         self.group.hosts_left = len(still_running) + len(self._queue)
 
     def _finish(self, host: HostScanStats, reports: dict[int, HostReport]) -> None:
-        for probe in host.outstanding_probes():
-            self._release(probe)
+        host.forget_all_probes()
         self._host_done(host)
         # Host przerwany (--host-timeout) ani pominięty NIE dostaje stanu
         # domyślnego dla reszty portów: byłyby to wyniki zmyślone, a -oG
@@ -1157,8 +1284,7 @@ class UltraScan:
         elapsed = now - host.started_at if host.started_at is not None else 0.0
         return HostReport(
             target=host.target,
-            portlist=host.portlist,
-            scanned_ports=host.scanned_ports,
+            portlists=[host.portlist],
             elapsed_s=elapsed,
             started_at=time.time() - elapsed,
             probes_sent=host.probes_sent,

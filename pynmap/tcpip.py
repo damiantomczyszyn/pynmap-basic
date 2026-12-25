@@ -417,3 +417,24 @@ def icmp_error_reason(icmp_type: int, code: int) -> Reason | None:
     if icmp_type == 11:
         return Reason.TIMEEXCEEDED
     return None
+
+
+# ICMPv6 "destination unreachable" (typ 1, RFC 4443)
+_UNREACH6_REASONS: dict[int, Reason] = {
+    0: Reason.NOROUTE,
+    1: Reason.ADMINPROHIBITED,
+    2: Reason.BEYONDSCOPE,
+    3: Reason.HOSTUNREACH,
+    4: Reason.PORTUNREACH,
+    5: Reason.ADMINPROHIBITED,
+    6: Reason.REJECTROUTE,
+}
+
+
+def icmpv6_error_reason(icmp_type: int, code: int) -> Reason | None:
+    """Jak icmp_error_reason(), dla ICMPv6 (tam numery typów są inne)."""
+    if icmp_type == 1:
+        return _UNREACH6_REASONS.get(code)
+    if icmp_type == 3:
+        return Reason.TIMEEXCEEDED
+    return None

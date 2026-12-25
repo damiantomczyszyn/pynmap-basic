@@ -21,7 +21,7 @@ from collections.abc import Iterator
 from dataclasses import replace
 from itertools import chain
 
-from .constants import ScanType, TcpFlags
+from .constants import Protocol, ScanType, TcpFlags
 from .discovery import PingKind, PingProbe
 from .engine import ScanOptions, ScanReport, raw_scan_available
 from .output import (
@@ -31,7 +31,7 @@ from .output import (
     NormalFormat,
     XmlFormat,
 )
-from .ports import PortSpecError, parse_port_spec, without_ports
+from .ports import PortSpecError, parse_port_spec
 from .scan_raw import RawSocketError, check_raw_access
 from .services import ServiceDB, ServiceDBError
 from .session import Plan, run
@@ -46,7 +46,6 @@ _TIME_RE = re.compile(r"^(\d+(?:\.\d+)?)(ms|s|m|h)?$", re.IGNORECASE)
 # Opcje nmapa, których tu nie ma. Kto przychodzi od nmapa, ma się dowiedzieć,
 # czego brakuje, a nie tylko, że argument jest nieznany.
 _UNSUPPORTED = {
-    "-sU": "skan UDP",
     "-sV": "wykrywanie wersji usług",
     "-sC": "skrypty NSE",
     "-sI": "idle scan",
@@ -56,7 +55,6 @@ _UNSUPPORTED = {
     "-b": "FTP bounce scan",
     "-O": "wykrywanie systemu operacyjnego",
     "-A": "tryb agresywny (-O, -sV, -sC i --traceroute)",
-    "-PU": "ping UDP",
     "-PY": "ping SCTP",
     "-PO": "ping protokołów IP",
     "-PM": "ping ICMP address mask",
@@ -171,10 +169,12 @@ def parse_tcp_flags(value: str) -> TcpFlags:
     return TcpFlags(number)
 
 
-def _ping_ports(kind: PingKind):
+def _ping_ports(kind: PingKind, protocol: Protocol = Protocol.TCP, default: int = 80):
     def parse(value: str) -> list[PingProbe]:
         try:
-            ports = parse_port_spec(value) if value else [80]
+            ports = (
+                parse_port_spec(value, protocols=[protocol])[protocol] if value else [default]
+            )
         except PortSpecError as exc:
             raise argparse.ArgumentTypeError(str(exc)) from exc
         return [PingProbe(kind, port) for port in ports]
@@ -203,7 +203,7 @@ def normalize_argv(argv: list[str]) -> Iterator[str]:
                 yield arg
             else:
                 yield f"{'--ports' if arg == '-p' else arg}={value}"
-        elif arg[:3] in ("-PS", "-PA") and arg[3:4] != "=":
+        elif arg[:3] in ("-PS", "-PA", "-PU") and arg[3:4] != "=":
             yield f"{arg[:3]}={arg[3:]}"
         elif re.fullmatch(r"-[vd]\d", arg):
             yield from [arg[:2]] * int(arg[2])
@@ -264,11 +264,17 @@ def build_parser() -> argparse.ArgumentParser:
                       type=_ping_ports(PingKind.SYN), help="pytaj przez TCP SYN, np. -PS22,443")
     disc.add_argument("-PA", dest="ping_probes", action="append", metavar="[PORTY]",
                       type=_ping_ports(PingKind.ACK), help="pytaj przez TCP ACK, np. -PA80")
+    disc.add_argument("-PU", dest="ping_probes", action="append", metavar="[PORTY]",
+                      type=_ping_ports(PingKind.UDP, Protocol.UDP, 40125),
+                      help="pytaj przez UDP; najlepiej o port zamknięty, np. -PU40125")
     disc.add_argument("--disable-arp-ping", dest="use_arp", action="store_false",
                       help="nie używaj ARP w sieci lokalnej")
 
-    scan = parser.add_argument_group("typ skanu (surowe wymagają Linuksa i CAP_NET_RAW)")
+    scan = parser.add_argument_group("typ skanu (-sT i -sU wszędzie, reszta na Linuksie z "
+                                     "CAP_NET_RAW)")
     group = scan.add_mutually_exclusive_group()
+    scan.add_argument(ScanType.UDP.option, dest="udp_scan", action="store_true",
+                      help="UDP, bez uprawnień; można łączyć z jednym ze skanów TCP")
     for scan_type, text in (
         (ScanType.SYN, "TCP SYN, domyślny z uprawnieniami"),
         (ScanType.CONNECT, "TCP connect, domyślny bez uprawnień"),
@@ -286,7 +292,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     ports = parser.add_argument_group("porty")
     ports.add_argument("-p", "--ports", dest="port_spec", metavar="SPEC",
-                       help="np. 80 | 1-1024 | 22,80,443 | - (wszystkie) | http,ssh")
+                       help="np. 80 | 1-1024 | 22,80 | - (wszystkie) | http,ssh | T:80,U:53")
     ports.add_argument("-F", dest="fast", action="store_true",
                        help=f"tylko {FAST_TOP_PORTS} najczęstszych portów")
     ports.add_argument("--top-ports", type=int, metavar="N",
@@ -310,6 +316,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="porzuć host po tym czasie")
     timing.add_argument("--scan-delay", type=parse_time, metavar="CZAS",
                         help="przerwa między sondami do jednego hosta")
+    timing.add_argument("--defeat-icmp-ratelimit", action="store_true",
+                        help="-sU: nie czekaj na cele, które odpowiadają raz na sekundę; porty "
+                             "bez odpowiedzi będą closed|filtered")
     timing.add_argument("--max-scan-delay", type=parse_time, metavar="CZAS",
                         help="do ilu wolno samoczynnie wydłużyć tę przerwę")
     for name, text in (("initial", "początkowy timeout sondy"),
@@ -380,7 +389,24 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 # ---------------------------------------------------------------------------
 
 
-def resolve_ports(args: argparse.Namespace, services: ServiceDB) -> list[int]:
+def scan_types(args: argparse.Namespace) -> list[ScanType]:
+    """
+    Zamówione skany w kolejności wykonania, jak w nmapie: surowe TCP, UDP, -sT.
+
+    Bez podanego typu: -sS, jeśli tylko się da, a inaczej -sT.
+    """
+    tcp = args.scan_type
+    if tcp is None and not args.udp_scan:
+        tcp = ScanType.SYN if raw_scan_available() else ScanType.CONNECT
+    chosen = [tcp] if tcp else []
+    if args.udp_scan:
+        chosen.insert(0 if tcp is ScanType.CONNECT else len(chosen), ScanType.UDP)
+    return chosen
+
+
+def resolve_ports(
+    args: argparse.Namespace, services: ServiceDB, protocols: list[Protocol]
+) -> dict[Protocol, list[int]]:
     """
     Decyduje, które porty skanować: -p, -F, --top-ports albo domyślne.
 
@@ -396,19 +422,26 @@ def resolve_ports(args: argparse.Namespace, services: ServiceDB) -> list[int]:
         raise UsageError(f"{' i '.join(chosen)} wykluczają się")
 
     if args.port_spec is not None:
-        ports = parse_port_spec(args.port_spec, service_lookup=services.port_for_name)
+        ports = parse_port_spec(args.port_spec, services.ports_for_name, protocols)
     else:
         count = FAST_TOP_PORTS if args.fast else DEFAULT_TOP_PORTS
         if args.top_ports is not None:
             if args.top_ports <= 0:
                 raise PortSpecError("--top-ports wymaga liczby > 0")
             count = args.top_ports
-        ports = services.top_ports(min(count, services.available_top_ports))
+        ports = {protocol: services.top_ports(count, protocol) for protocol in protocols}
+        if not any(ports.values()):
+            names = " ani ".join(protocol.value.upper() for protocol in protocols)
+            raise PortSpecError(f"baza usług {services.source} nie ma portów {names}; podaj -p")
 
     if args.exclude_ports is not None:
-        ports = without_ports(
-            ports, parse_port_spec(args.exclude_ports, service_lookup=services.port_for_name)
-        )
+        excluded = parse_port_spec(args.exclude_ports, services.ports_for_name, protocols)
+        ports = {
+            protocol: sorted(set(found).difference(excluded[protocol]))
+            for protocol, found in ports.items()
+        }
+        if not any(ports.values()):
+            raise PortSpecError("po --exclude-ports nie został żaden port do skanowania")
     return ports
 
 
@@ -434,11 +467,38 @@ def build_timing(args: argparse.Namespace) -> TimingTemplate:
     template = replace(template, min_rtt_timeout_ms=low, max_rtt_timeout_ms=high,
                        initial_rtt_timeout_ms=initial)
     if args.max_scan_delay is not None:
-        template = replace(template, max_scan_delay_ms=round(args.max_scan_delay * 1000))
+        limit = round(args.max_scan_delay * 1000)
+        template = replace(template, max_scan_delay_ms=limit, max_udp_scan_delay_ms=limit)
     return template
 
 
-def build_options(args: argparse.Namespace, ports: list[int]) -> ScanOptions:
+class _SlowTargetNotice:
+    """
+    Wyjaśnia, raz na przebieg, czemu skan UDP trwa kwadrans.
+
+    Na stderr, żeby nie trafiło do raportu.
+    """
+
+    WORTH_MENTIONING_S = 30
+
+    def __init__(self) -> None:
+        self.shown = False
+
+    def __call__(self, ip: str, ports_left: int, seconds_left: float) -> None:
+        if self.shown or seconds_left < self.WORTH_MENTIONING_S:
+            return
+        self.shown = True
+        left = f"{seconds_left:.0f} s" if seconds_left < 90 else f"{seconds_left / 60:.0f} min"
+        print(
+            f"pynmap: {ip} odpowiada za zamknięte porty UDP tylko raz na sekundę (limit ICMP). "
+            f"Zostało portów: {ports_left}, czyli ok. {left}. "
+            "Szybciej: mniej portów, np. -F, albo --defeat-icmp-ratelimit.",
+            file=sys.stderr, flush=True,
+        )
+
+
+def build_options(args: argparse.Namespace) -> ScanOptions:
+    """Opcje wspólne dla wszystkich skanów, bez typu i portów."""
     if 0 < args.max_parallelism < args.min_parallelism:
         raise UsageError(
             f"--min-parallelism ({args.min_parallelism}) nie może być większe "
@@ -449,15 +509,7 @@ def build_options(args: argparse.Namespace, ports: list[int]) -> ScanOptions:
             f"--min-rate ({args.min_rate:g}) nie może być większe "
             f"niż --max-rate ({args.max_rate:g})"
         )
-    # domyślny typ skanu jak w nmapie: -sS, jeśli tylko się da
-    scan_type = args.scan_type or (
-        ScanType.SYN if raw_scan_available() else ScanType.CONNECT
-    )
-    if args.scanflags is not None and scan_type is ScanType.CONNECT:
-        raise UsageError("--scanflags wymaga skanu surowymi pakietami, np. -sS")
     return ScanOptions(
-        scan_type=scan_type,
-        ports=ports,
         timing=build_timing(args),
         max_retries=args.max_retries,
         host_timeout_s=args.host_timeout or 0.0,
@@ -471,21 +523,34 @@ def build_options(args: argparse.Namespace, ports: list[int]) -> ScanOptions:
         min_rate=args.min_rate,
         max_rate=args.max_rate,
         tcp_flags=args.scanflags,
+        defeat_icmp_ratelimit=args.defeat_icmp_ratelimit,
+        on_slow=_SlowTargetNotice(),
         seed=args.seed,
     )
 
 
-def build_plan(args: argparse.Namespace) -> Plan:
-    if args.no_port_scan or args.list_only:
-        stage = "-sn" if args.no_port_scan else "-sL"
-        for option, given in ((args.scan_type and args.scan_type.option, args.scan_type),
-                              ("-p", args.port_spec is not None), ("-F", args.fast),
-                              ("--top-ports", args.top_ports is not None)):
-            if given:
-                raise UsageError(f"{option} nie ma sensu z {stage}, bo nie będzie skanu portów")
+def build_scans(
+    args: argparse.Namespace, opts: ScanOptions, services: ServiceDB
+) -> tuple[ScanOptions, ...]:
+    """Po jednym ScanOptions na każdy zamówiony skan portów."""
+    types = scan_types(args)
+    if args.scanflags is not None and not any(t.is_raw for t in types):
+        raise UsageError("--scanflags wymaga skanu surowymi pakietami, np. -sS")
+    ports = resolve_ports(args, services, [t.protocol for t in types])
+    scans = []
+    for scan_type in types:
+        if ports[scan_type.protocol]:
+            scans.append(replace(opts, scan_type=scan_type, ports=ports[scan_type.protocol]))
+        else:
+            print(f"pynmap: pomijam {scan_type.option}, bo nie podano portów "
+                  f"{scan_type.protocol.value.upper()}", file=sys.stderr)
+    return tuple(scans)
+
+
+def build_plan(args: argparse.Namespace, scans: tuple[ScanOptions, ...] = ()) -> Plan:
     return Plan(
         list_only=args.list_only,
-        port_scan=not (args.no_port_scan or args.list_only),
+        scans=scans,
         ping=not (args.skip_ping or args.list_only),
         ping_probes=tuple(chain.from_iterable(args.ping_probes or ())),
         use_arp=args.use_arp,
@@ -494,6 +559,17 @@ def build_plan(args: argparse.Namespace) -> Plan:
         min_hostgroup=args.min_hostgroup,
         max_hostgroup=max(args.max_hostgroup, args.min_hostgroup),
     )
+
+
+def check_no_port_options(args: argparse.Namespace) -> None:
+    """-sn i -sL nie skanują portów, więc opcje portów to sprzeczne polecenie."""
+    stage = "-sn" if args.no_port_scan else "-sL"
+    for option, given in ((args.scan_type and args.scan_type.option, args.scan_type),
+                          (ScanType.UDP.option, args.udp_scan),
+                          ("-p", args.port_spec is not None), ("-F", args.fast),
+                          ("--top-ports", args.top_ports is not None)):
+        if given:
+            raise UsageError(f"{option} nie ma sensu z {stage}, bo nie będzie skanu portów")
 
 
 def collect_targets(args: argparse.Namespace):
@@ -636,26 +712,31 @@ def _main(argv: list[str]) -> int:
         build_parser().print_help()
         return 0
     args = parse_args(argv)
-    plan = build_plan(args)
     services = ServiceDB(services_path=args.services)
-    ports = resolve_ports(args, services) if plan.port_scan else []
-    opts = build_options(args, ports)
-    if plan.port_scan and opts.scan_type is not ScanType.CONNECT:
-        check_raw_access(opts.scan_type)     # przed wykrywaniem hostów, nie po nim
+    opts = build_options(args)
+    if args.no_port_scan or args.list_only:
+        check_no_port_options(args)
+        scans = ()
+    else:
+        scans = build_scans(args, opts, services)
+    for scan in scans:
+        if scan.scan_type.is_raw:
+            check_raw_access(scan.scan_type)     # przed wykrywaniem hostów, nie po nim
+    plan = build_plan(args, scans)
     targets = collect_targets(args)
 
     outputs = Outputs(args, services)
     if args.verbose and outputs.interactive:
-        opts.on_open = lambda ip, port: print(
-            f"Discovered open port {port}/tcp on {ip}", flush=True
-        )
+        for scan in scans:
+            scan.on_open = lambda ip, port, protocol: print(
+                f"Discovered open port {port}/{protocol.value} on {ip}", flush=True
+            )
 
     report = ScanReport(
-        scan_type=opts.scan_type,
+        scans=[(scan.scan_type, scan.ports) for scan in scans],
         started_at=time.time(),
         command_line="pynmap " + " ".join(map(shlex.quote, argv)),
         services_source=services.source,
-        ports=ports,
         pinged=plan.ping,
     )
     started = time.monotonic()

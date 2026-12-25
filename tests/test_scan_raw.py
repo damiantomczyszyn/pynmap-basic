@@ -6,6 +6,7 @@ Testy wymagające surowych socketów są pomijane bez CAP_NET_RAW, żeby
 `pytest` przechodził też na zwykłym koncie użytkownika.
 """
 
+import contextlib
 import errno
 import random
 import socket
@@ -376,8 +377,13 @@ def test_kernel_filter_lets_through_only_our_ports(listener):
     portów. Sprawdzamy na żywym ruchu, co dociera do gniazda.
     """
     with socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP) as raw:
-        raw.settimeout(1.0)
         assert accept_only_ports(raw, listener, listener)
+        # co przyszło przed założeniem filtra, czeka już w kolejce gniazda
+        raw.setblocking(False)
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                raw.recv(4096)
+        raw.settimeout(1.0)
         with socket.create_connection(("127.0.0.1", listener)):
             seen = [raw.recv(4096) for _ in range(2)]   # SYN i ACK klienta
         ports = {parse_tcp_header(data[20:]).dport for data in seen}

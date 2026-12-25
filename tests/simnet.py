@@ -15,11 +15,13 @@ from __future__ import annotations
 
 import heapq
 import itertools
+import random
 from dataclasses import dataclass
 
 import pynmap.engine as engine
-from pynmap.constants import PortState, Reason
+from pynmap.constants import PortState, Reason, ScanType
 from pynmap.engine import Launch, Probe, ScanOptions, UltraScan
+from pynmap.scan_udp import UdpScanner
 from pynmap.targets import Target
 
 # tyle trwa samo wysłanie jednej sondy
@@ -61,6 +63,50 @@ def icmp_error(delay: float = 0.001) -> Reply:
     return Reply(delay, PortState.FILTERED, Reason.ADMINPROHIBITED)
 
 
+class UdpHost:
+    """
+    Cel skanu UDP: otwarte porty odpowiadają, zamknięte wysyłają błąd ICMP,
+    o ile pozwala limit, a reszta milczy.
+
+    limit: None          bez limitu
+           (6, 1)        wiadro z żetonami: zapas 6, przybywa 1 na sekundę (Linux)
+           200           najwyżej tyle błędów w każdej sekundzie zegara (BSD, macOS)
+    """
+
+    def __init__(self, closed=(), opened=(), limit=None, rtt=0.002, jitter=0.0, loss=0.0, seed=1):
+        self.closed, self.opened = set(closed), set(opened)
+        self.limit, self.rtt, self.jitter, self.loss = limit, rtt, jitter, loss
+        self.random = random.Random(seed)
+        self.tokens, self.last = limit[0] if isinstance(limit, tuple) else 0, 0.0
+
+    def __call__(self, probe: Sent) -> Reply | None:
+        # tyle sonda leci do celu; powrót trwa zawsze tyle samo
+        there = self.rtt / 2 + self.random.uniform(0, self.jitter)
+        if self.random.random() < self.loss:
+            return None
+        if probe.port in self.opened:
+            state, reason = PortState.OPEN, Reason.UDPRESPONSE
+        elif probe.port in self.closed and self._may_answer(probe.at + there):
+            state, reason = PortState.CLOSED, Reason.PORTUNREACH
+        else:
+            return None
+        return Reply(there + self.rtt / 2, state, reason)
+
+    def _may_answer(self, now: float) -> bool:
+        if self.limit is None:
+            return True
+        if isinstance(self.limit, tuple):
+            burst, per_second = self.limit
+            self.tokens = min(burst, self.tokens + max(0.0, now - self.last) * per_second)
+            self.last = max(self.last, now)
+        elif int(now) != int(self.last):
+            self.tokens, self.last = self.limit, now
+        if self.tokens < 1:
+            return False
+        self.tokens -= 1
+        return True
+
+
 class SimNet:
     def __init__(self, behaviour, start: float = 1000.0, late_replies: bool = True):
         self.behaviour = behaviour
@@ -87,7 +133,9 @@ class SimNet:
 
     def scanner_for(self, **options) -> SimScanner:
         options.setdefault("randomize_ports", False)
-        self.scanner = SimScanner(ScanOptions(**options), self)
+        opts = ScanOptions(**options)
+        kind = SimUdpScanner if opts.scan_type is ScanType.UDP else SimScanner
+        self.scanner = kind(opts, self)
         return self.scanner
 
     def scan(self, ips: list[str], **options):
@@ -156,3 +204,16 @@ class SimScanner(UltraScan):
 
     def _ping_score(self, port, state):
         return 30 if state is PortState.OPEN else 60
+
+
+class SimUdpScanner(SimScanner):
+    """Te same reguły co w UdpScanner, tylko bez gniazd."""
+
+    send_order = UdpScanner.send_order
+    _ping_score = UdpScanner._ping_score
+
+    def __init__(self, opts: ScanOptions, net: SimNet):
+        super().__init__(opts, net)
+        self.default_state = (
+            PortState.CLOSED_FILTERED if opts.defeat_icmp_ratelimit else UdpScanner.default_state
+        )

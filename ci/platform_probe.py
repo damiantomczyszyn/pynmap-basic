@@ -39,6 +39,7 @@ from pynmap.engine import (                                             # noqa: 
 )
 from pynmap.scan_connect import connect_scan                           # noqa: E402
 from pynmap.scan_raw import RawSocketError, syn_scan                   # noqa: E402
+from pynmap.scan_udp import udp_scan                                   # noqa: E402
 from pynmap.targets import Target                                      # noqa: E402
 from pynmap.timing import TIMING_TEMPLATES                             # noqa: E402
 from pynmap.winsock import (                                           # noqa: E402
@@ -279,14 +280,29 @@ def show_system_arp() -> None:
 # ---------------------------------------------------------------------------
 
 
-def check_scanner(label: str, scan) -> bool:
+@contextlib.contextmanager
+def tcp_ports():
+    """Porty TCP o znanym stanie: {port: stan}."""
+    with server(accept) as open_port, server(accept_and_reset) as resetting:
+        yield {open_port: "open", resetting: "open",
+               **{closed_port(): "closed" for _ in range(5)}}
+
+
+@contextlib.contextmanager
+def udp_ports():
+    with udp_server(True) as answering, udp_server(False) as silent:
+        yield {answering: "open", silent: "open|filtered",
+               **{closed_port(socket.SOCK_DGRAM): "closed" for _ in range(5)}}
+
+
+def check_scanner(label: str, scan, ports=tcp_ports, source_port: int | None = None) -> bool:
     """Skanuje porty o znanym stanie; True, jeśli wszystkie się zgadzają."""
     truthful = True
     for level in (3, 4, 5):
-        with server(accept) as open_port, server(accept_and_reset) as resetting:
-            expected = {open_port: "open", resetting: "open"}
-            expected.update((closed_port(), "closed") for _ in range(5))
-            options = ScanOptions(ports=list(expected), timing=TIMING_TEMPLATES[level])
+        with ports() as expected:
+            options = ScanOptions(
+                ports=list(expected), timing=TIMING_TEMPLATES[level], source_port=source_port
+            )
             started = time.perf_counter()
             report = scan([Target(ip=LOCAL)], options)[0]
             elapsed = time.perf_counter() - started
@@ -312,6 +328,8 @@ def main() -> int:
 
     section("skaner kontra rzeczywistość")
     truthful = check_scanner("-sT", connect_scan)
+    truthful &= check_scanner("-sU", udp_scan, udp_ports)
+    truthful &= check_scanner("-sU -g", udp_scan, udp_ports, closed_port(socket.SOCK_DGRAM))
     if raw_scan_available():
         truthful &= check_scanner("-sS", syn_scan)
     else:

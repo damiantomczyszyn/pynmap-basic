@@ -447,6 +447,8 @@ class RawScanner(UltraScan):
         Najlepszy port do pingowania odpowiada RST: to kończy sprawę,
         a SYN/ACK zostawia celowi na wpół otwarte połączenie.
         """
+        if state is PortState.FILTERED:
+            return 20 if self.default_state is PortState.OPEN_FILTERED else 0
         if state is PortState.OPEN and self.flags & TcpFlags.SYN:
             return 30
         return 50 if port in _OFTEN_SPOOFED else 60

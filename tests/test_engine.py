@@ -85,6 +85,17 @@ def test_known_rtt_shortens_the_wait_for_probes_already_in_flight():
     assert net.elapsed == pytest.approx(1.2, abs=0.05)
 
 
+def test_steady_link_leaves_some_slack():
+    """
+    Droga trwa zawsze 150 ms, więc wariancja spada do zera, a timeout z wzoru
+    nmapa do samych 150 ms. Odpowiedź o 5 ms późniejsza to jeszcze nie strata.
+    """
+    net = SimNet(lambda s: opened(0.155 if s.port == 200 else 0.150), late_replies=False)
+    report, = net.scan([CEL], ports=list(range(1, 201)), timing=T4)
+    assert report.portlist.count_by_state() == {PortState.OPEN: 200}
+    assert len(net.sent) == 200
+
+
 @pytest.mark.parametrize("seed", range(8))
 def test_one_popular_open_port_is_enough_to_scan_quickly(seed):
     """
@@ -783,7 +794,7 @@ def test_deferred_launch_loses_neither_port_nor_try():
     _refuse_launches(scanner, lambda *key: calls.append(key) or len(calls) % 2)
     report = net.run(scanner, [CEL])[0]
     assert [(s.port, s.tryno) for s in net.sent] == [
-        (1, 0), (2, 0), (3, 0), (1, 1), (2, 1), (3, 1)
+        (1, 0), (2, 0), (3, 0), (3, 1), (2, 1), (1, 1)
     ]
     assert report.portlist.count_by_state() == {PortState.CLOSED: 3}
 

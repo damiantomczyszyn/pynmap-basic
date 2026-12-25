@@ -9,7 +9,8 @@ Mechanizm jak w nmapie:
   5. brak odpowiedzi w czasie probeTimeout() => retransmisja albo 'filtered'.
 
 Kolejkowaniem portów, retransmisjami i tempem zajmuje się UltraScan
-(engine.py). Tutaj jest tylko to, co dotyczy gniazd.
+(engine.py), a otwieraniem i zamykaniem gniazd SocketScanner (scan_socket.py).
+Tutaj zostaje to, co dotyczy samego connect().
 
 Tabela errno -> stan odtwarza decyzje handleConnectResult():
 
@@ -44,21 +45,11 @@ import selectors
 import socket
 import struct
 import sys
-import time
 
 from .constants import PortState, Reason, ScanType
-from .engine import (
-    HostReport,
-    HostScanStats,
-    Launch,
-    Probe,
-    ScanOptions,
-    UltraScan,
-    clock,
-    max_sockets_allowed,
-)
+from .engine import HostReport, HostScanStats, Launch, Probe, ScanOptions, clock
+from .scan_socket import SocketScanner
 from .targets import Target
-from .timing import ScanPerformanceVars
 from .winsock import disable_syn_retransmissions
 
 # ---------------------------------------------------------------------------
@@ -141,13 +132,7 @@ _IN_PROGRESS = {
 }
 
 # Chwilowy brak zasobów po naszej stronie. Nic nie mówi o porcie.
-_NO_DESCRIPTORS = {errno.EMFILE, errno.ENFILE}
 _NO_BUFFERS = {errno.ENOBUFS, errno.ENOMEM}
-
-# Ile razy pod rząd tolerujemy porażkę socket() przy pustym zbiorze sond
-# w locie, zanim uznamy host za nieskanowalny. Bez takiego limitu nie ma
-# nikogo, kto zwolniłby deskryptor, więc kolejne próby to pętla bez postępu.
-_FD_FAILURE_LIMIT = 3
 
 # struct linger: Windows ma dwa u_short, reszta świata dwa int. Pomyłka nie
 # wywraca programu, tylko po cichu zostawia opcję nieustawioną.
@@ -210,54 +195,19 @@ def _so_error(sock: socket.socket) -> int:
 # ---------------------------------------------------------------------------
 
 
-class ConnectScanner(UltraScan):
-    """Sondy to zwykłe connect(); odpowiedzią jest gotowość gniazda do zapisu."""
+class ConnectScanner(SocketScanner):
+    """
+    Sondy to zwykłe connect(); odpowiedzią jest gotowość gniazda do zapisu.
 
-    # po timeoucie zamykamy gniazdo, więc spóźniona odpowiedź nie ma dokąd trafić
-    late_replies = False
-
-    def __init__(self, opts: ScanOptions, perf: ScanPerformanceVars | None = None):
-        super().__init__(opts, perf)
-        self.max_sockets = max_sockets_allowed()
-        # ile razy pod rząd socket() zawiódł, nie mając ani jednej sondy
-        # w locie, która mogłaby zwolnić deskryptor
-        self._fd_failures = 0
-        self._selector = selectors.DefaultSelector()
-        # fd -> (HostScanStats, Probe)
-        self._pending: dict[int, tuple[HostScanStats, Probe]] = {}
-
-    # -- API ----------------------------------------------------------------
-
-    def scan(self, targets: list[Target]) -> list[HostReport]:
-        try:
-            return self._run([self._make_host(t) for t in targets])
-        finally:
-            for _host, probe in list(self._pending.values()):
-                self._release(probe)
-            self._selector.close()
-
-    # -- wysyłanie ----------------------------------------------------------
-
-    def _resources_left(self) -> bool:
-        return len(self._pending) < self.max_sockets
+    Po timeoucie zamykamy gniazdo, więc spóźniona odpowiedź nie ma dokąd
+    trafić (late_replies = False).
+    """
 
     def _launch(self, host: HostScanStats, port: int, tryno: int, ping: bool = False) -> Launch:
         """Odpowiednik sendConnectScanProbe()."""
-        try:
-            sock = socket.socket(host.target.family, socket.SOCK_STREAM)
-        except OSError as exc:
-            return self._no_socket(host, exc)
-        self._fd_failures = 0
-
-        sock.setblocking(False)
-        try:
-            self._configure_socket(sock, host)
-        except OSError as exc:
-            # Użytkownik zażądał konkretnego źródła (-S / -g). Skan z innego
-            # adresu lub portu to nie to samo, więc nie robimy go po cichu.
-            sock.close()
-            self._skip_host(host, f"nie da się użyć -S/-g: {exc.strerror or exc}")
-            return Launch.HOST_LOST
+        sock = self._open_socket(host)
+        if isinstance(sock, Launch):
+            return sock
 
         probe = Probe(port=port, tryno=tryno, sent_at=clock(), sock=sock, ping=ping)
         code = sock.connect_ex(self._sockaddr(host.target, port))
@@ -278,41 +228,13 @@ class ConnectScanner(UltraScan):
 
         host.register_sent(probe, probe.sent_at)
         if code in _IN_PROGRESS:
-            self._selector.register(sock, selectors.EVENT_WRITE)
-            self._pending[sock.fileno()] = (host, probe)
+            self._watch(host, probe, selectors.EVENT_WRITE)
         else:
             # rozstrzygnięte od ręki (typowe dla localhost)
             self._handle_result(host, probe, code, clock())
         return Launch.SENT
 
-    def _no_socket(self, host: HostScanStats, exc: OSError) -> Launch:
-        """socket() zawiódł: albo brakuje deskryptorów, albo to wina hosta."""
-        if exc.errno not in _NO_DESCRIPTORS:
-            # Typowy przypadek to EAFNOSUPPORT na maszynie z wyłączonym IPv6.
-            # Dotyczy całego hosta, ale nie pozostałych celów.
-            self._skip_host(
-                host, f"socket({self._family_name(host.target.family)}): {exc.strerror or exc}"
-            )
-            return Launch.HOST_LOST
-
-        # Podłoga musi wynosić 1, a nie np. 8: gdy realna pojemność jest
-        # mniejsza niż podłoga, bramka nigdy się nie zamyka i pętla kręci się
-        # bez końca na 100% CPU (wystarczał `ulimit -n 10`).
-        self.max_sockets = max(1, min(self.max_sockets, len(self._pending)))
-        if not self._pending:
-            # nie ma sondy, której koniec zwolniłby deskryptor
-            self._fd_failures += 1
-            if self._fd_failures >= _FD_FAILURE_LIMIT:
-                self._skip_host(
-                    host,
-                    "brak wolnych deskryptorów: "
-                    f"{exc.strerror or exc} (zwiększ ulimit -n)",
-                )
-                return Launch.HOST_LOST
-        return Launch.DEFERRED
-
     def _configure_socket(self, sock: socket.socket, host: HostScanStats) -> None:
-        """Odpowiednik init_socket(). Rzuca OSError, gdy nie da się zająć źródła."""
         # Zamknięcie z SO_LINGER = 0 wysyła RST zamiast FIN. Inaczej każdy
         # otwarty port zostawiałby u nas gniazdo w TIME_WAIT na minutę.
         try:
@@ -320,49 +242,10 @@ class ConnectScanner(UltraScan):
         except OSError:
             pass
         disable_syn_retransmissions(sock)   # tylko Windows
-        if self.opts.ttl:
-            if host.target.is_ipv6:
-                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_UNICAST_HOPS, self.opts.ttl)
-            else:
-                sock.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, self.opts.ttl)
+        super()._configure_socket(sock, host)
 
-        if self.opts.source_ip or self.opts.source_port:
-            # wiele gniazd naraz ma wychodzić z tego samego portu źródłowego
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            any_address = "::" if host.target.is_ipv6 else "0.0.0.0"
-            sock.bind((self.opts.source_ip or any_address, self.opts.source_port or 0))
-
-    @staticmethod
-    def _sockaddr(target: Target, port: int):
-        if target.is_ipv6:
-            return (target.ip, port, 0, 0)
-        return (target.ip, port)
-
-    @staticmethod
-    def _family_name(family: int) -> str:
-        return {socket.AF_INET: "AF_INET", socket.AF_INET6: "AF_INET6"}.get(
-            family, str(family)
-        )
-
-    # -- odbiór -------------------------------------------------------------
-
-    def _poll(self, timeout: float) -> None:
-        """Odpowiednik do_one_select_round()."""
-        if not self._pending:
-            # select() bez gniazd nie śpi, a na Windowsie zwraca błąd
-            if timeout > 0:
-                time.sleep(timeout)
-            return
-
-        events = self._selector.select(timeout)
-        now = clock()
-        for key, _mask in events:
-            # gniazdo mogło zniknąć przy obsłudze wcześniejszego zdarzenia
-            # z tej samej paczki (np. gdy pominęliśmy cały host)
-            entry = self._pending.get(key.fd)
-            if entry is not None:
-                host, probe = entry
-                self._handle_result(host, probe, read_connect_result(probe.sock), now)
+    def _ready(self, host: HostScanStats, probe: Probe, now: float) -> None:
+        self._handle_result(host, probe, read_connect_result(probe.sock), now)
 
     def _handle_result(
         self, host: HostScanStats, probe: Probe, code: int | None, now: float
@@ -386,15 +269,7 @@ class ConnectScanner(UltraScan):
     def _ping_score(self, port: int, state: PortState) -> int:
         # Każdy port, który odpowiedział, jest tak samo dobry, więc zostajemy
         # przy pierwszym zamiast zmieniać go przy każdej odpowiedzi.
-        return 10
-
-    def _release(self, probe: Probe) -> None:
-        sock, probe.sock = probe.sock, None
-        if sock is None:
-            return
-        if self._pending.pop(sock.fileno(), None) is not None:
-            self._selector.unregister(sock)
-        sock.close()
+        return 0 if state is PortState.FILTERED else 10
 
 
 def connect_scan(targets: list[Target], opts: ScanOptions) -> list[HostReport]:

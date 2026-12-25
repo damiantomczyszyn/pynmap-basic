@@ -6,7 +6,7 @@ import xml.etree.ElementTree as ET
 
 import pytest
 
-from pynmap.constants import PortState, Reason, ScanType
+from pynmap.constants import PortState, Protocol, Reason, ScanType
 from pynmap.engine import HostReport, ScanReport
 from pynmap.output import (
     GrepableFormat,
@@ -28,13 +28,14 @@ OPEN_FILTERED, UNFILTERED = PortState.OPEN_FILTERED, PortState.UNFILTERED
 
 def _host(ports=None, ip="192.0.2.10", srtt_us=1433, **fields):
     """ports: {numer: (stan, powód)} albo {numer: (stan, powód, ttl)}"""
-    portlist = PortList()
+    requested = fields.pop("requested", list(ports or ()))
+    portlist = PortList(requested=requested)
     for port, (state, reason, *ttl) in (ports or {}).items():
         portlist.set_state(port, state, reason, reason_ttl=ttl[0] if ttl else None, rtt_us=100)
     target_fields = {k: fields.pop(k) for k in list(fields) if k in Target.__dataclass_fields__}
     target = Target(ip=ip, up=True, **target_fields)
     report = {
-        "target": target, "portlist": portlist, "scanned_ports": list(ports or ()),
+        "target": target, "portlists": [portlist] if requested else [],
         "elapsed_s": 1.25, "probes_sent": 4, "replies_received": 3,
         "rtt": TimeoutInfo(srtt=srtt_us) if srtt_us else None, "started_at": 1_700_000_000.0,
     }
@@ -46,10 +47,11 @@ def _down(ip="192.0.2.99", reason=Reason.NORESPONSE):
 
 
 def _report(*hosts, **fields):
-    ports = sorted({p for host in hosts for p in host.scanned_ports})
+    ports = sorted({p for host in hosts for p in host.portlist.requested})
     return ScanReport(**{
-        "scan_type": ScanType.SYN, "hosts": list(hosts), "started_at": 1_700_000_000.0,
-        "elapsed_s": 1.3, "command_line": "pynmap -sS 192.0.2.10", "ports": ports, **fields,
+        "scans": [(ScanType.SYN, ports)] if ports else [], "hosts": list(hosts),
+        "started_at": 1_700_000_000.0, "elapsed_s": 1.3,
+        "command_line": "pynmap -sS 192.0.2.10", **fields,
     })
 
 
@@ -96,7 +98,7 @@ def test_ignored_states_follow_nmap(state, count, verbose, only_open, shown):
     fmt = NormalFormat(SERVICES, only_open=only_open, verbose=verbose)
     host = _host(_many(count, state))
     visible, hidden = fmt._split(host)
-    assert (len(visible), sum(group[0] for group in hidden)) == (
+    assert (len(visible), sum(len(group.ports) for group in hidden)) == (
         (count, 0) if shown else (0, count)
     )
 
@@ -237,9 +239,8 @@ def test_listed_targets():
 
 
 def _partial(**fields):
-    host = _host({8899: (OPEN, Reason.SYNACK), 22: (CLOSED, Reason.RESETPEER)}, **fields)
-    host.scanned_ports = list(range(1, 41))
-    return host
+    return _host({8899: (OPEN, Reason.SYNACK), 22: (CLOSED, Reason.RESETPEER)},
+                 requested=list(range(1, 41)), **fields)
 
 
 @pytest.mark.parametrize(
@@ -384,7 +385,8 @@ def test_unknown_service_is_left_out():
 def test_json_carries_the_whole_report():
     host = _host({**FOUR, **_many(40, start=1000)}, hostname="example.test", notes=["uwaga"])
     data = json.loads(_text(JsonFormat, host, _down()))
-    assert (data["tool"], data["scan_type"], data["interrupted"]) == ("pynmap-basic", "syn", False)
+    assert (data["tool"], data["scan_types"], data["interrupted"]) == (
+        "pynmap-basic", ["syn"], False)
     assert (data["hosts_total"], data["hosts_up"]) == (2, 1)
     (entry,) = data["hosts"]
     assert (entry["ip"], entry["hostname"], entry["up"]) == ("192.0.2.10", "example.test", True)
@@ -400,3 +402,78 @@ def test_json_carries_the_whole_report():
 def test_json_with_open_lists_only_open_ports():
     data = json.loads(_text(JsonFormat, _host(FOUR), only_open=True))
     assert [p["port"] for p in data["hosts"][0]["ports"]] == [22, 80]
+
+
+# ---------------------------------------------------------------------------
+# TCP i UDP w jednym raporcie. Wzorzec: nmap 7.94, `-sS -sU`
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def both():
+    """Raport ze skanu -sS -sU: 53 otwarty w obu protokołach, reszta głównie zamknięta."""
+    host = _host({22: (OPEN, Reason.SYNACK), 53: (OPEN, Reason.SYNACK),
+                  **_many(30, start=1000)})
+    udp = PortList(protocol=Protocol.UDP, requested=[53, 69, *range(2000, 2010)])
+    udp.set_state(53, OPEN, Reason.UDPRESPONSE, reason_ttl=64)
+    udp.set_state(69, OPEN_FILTERED, Reason.NORESPONSE)
+    for port in range(2000, 2010):
+        udp.set_state(port, CLOSED, Reason.PORTUNREACH)
+    host.portlists.append(udp)
+    return _report(host, scans=[(ScanType.SYN, host.portlist.requested),
+                                (ScanType.UDP, udp.requested)])
+
+
+def test_normal_output_of_two_protocols(both):
+    lines = _text(NormalFormat, report=both, show_reason=True).splitlines()
+    assert "Not shown: 30 closed tcp ports (reset), 10 closed udp ports (port-unreach)" in lines
+    table = lines[lines.index("PORT   STATE         SERVICE REASON"):][:5]
+    assert [line.split() for line in table[1:]] == [
+        ["22/tcp", "open", "ssh", "syn-ack"], ["53/tcp", "open", "domain", "syn-ack"],
+        ["53/udp", "open", "domain", "udp-response", "ttl", "64"],
+        ["69/udp", "open|filtered", "tftp", "no-response"],
+    ]
+
+
+def test_grepable_output_of_two_protocols(both):
+    text = _text(GrepableFormat, report=both, verbose=1)
+    assert "TCP(32;22,53,1000-1029) UDP(12;53,69,2000-2009) SCTP(0;) PROTOCOLS(0;)" in text
+    text = _text(GrepableFormat, report=both)
+    assert ("Ports: 22/open/tcp//ssh///, 53/open/tcp//domain///, 53/open/udp//domain///, "
+            "69/open|filtered/udp//tftp///\tIgnored State: closed (40)") in text
+
+
+def test_xml_output_of_two_protocols(both):
+    root = ET.fromstring(_text(XmlFormat, report=both))
+    assert [(i.get("type"), i.get("protocol"), i.get("numservices"))
+            for i in root.iter("scaninfo")] == [("syn", "tcp", "32"), ("udp", "udp", "12")]
+    extra, = root.iter("extraports")
+    assert (extra.get("state"), extra.get("count")) == ("closed", "40")
+    assert [(r.get("proto"), r.get("reason"), r.get("ports")) for r in extra] == [
+        ("tcp", "reset", "1000-1029"), ("udp", "port-unreach", "2000-2009")
+    ]
+    assert [(p.get("protocol"), p.get("portid")) for p in root.iter("port")] == [
+        ("tcp", "22"), ("tcp", "53"), ("udp", "53"), ("udp", "69")
+    ]
+
+
+def test_json_output_of_two_protocols(both):
+    data = json.loads(_text(JsonFormat, report=both))
+    assert data["scan_types"] == ["syn", "udp"]
+    host, = data["hosts"]
+    assert (host["ports_scanned"], host["ports_requested"]) == (44, 44)
+    assert host["summary"] == {"open": 3, "closed": 40, "open|filtered": 1}
+    assert [(p["port"], p["protocol"]) for p in host["ports"] if p["state"] == "open"] == [
+        (22, "tcp"), (53, "tcp"), (53, "udp")
+    ]
+
+
+def test_open_keeps_ports_that_may_be_open(both):
+    """Przy UDP to najczęstszy wynik, więc --open nie może go ukryć."""
+    text = _text(NormalFormat, report=both, only_open=True)
+    assert "69/udp" in text and "closed" not in text.split("PORT")[1]
+
+
+def test_grepable_leaves_unknown_service_empty():
+    text = _text(GrepableFormat, _host({64999: (OPEN, Reason.SYNACK)}))
+    assert "Ports: 64999/open/tcp/////" in text

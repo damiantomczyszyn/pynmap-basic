@@ -76,6 +76,18 @@ def test_subsequent_sample_formula():
     assert to.timeout == expected_srtt + (expected_rttvar << 2)
 
 
+def test_timeout_keeps_some_slack_above_the_rtt():
+    """Sam wzór nmapa zostawia tu zero zapasu; -T5 nadal nie czeka dłużej niż 300 ms."""
+    to = TimeoutInfo(min_timeout=50_000, max_timeout=300_000)
+    for _ in range(60):
+        to.adjust(200_000)
+    assert to.timeout - to.srtt < 100
+    assert to.timeout_s == pytest.approx(0.210)
+    for _ in range(60):
+        to.adjust(295_000)
+    assert to.timeout_s == 0.3
+
+
 def test_timeout_is_clamped_to_max():
     to = TimeoutInfo.from_template(TIMING_TEMPLATES[3])
     to.adjust(7_000_000)  # 7 s — ogromny RTT

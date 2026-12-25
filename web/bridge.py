@@ -17,6 +17,7 @@ from __future__ import annotations
 import ipaddress
 import sys
 
+from pynmap.constants import Protocol
 from pynmap.ports import PortSpecError, parse_port_spec
 from pynmap.services import ServiceDB
 from pynmap.targets import (
@@ -316,7 +317,7 @@ def cwnd_trace(events: str, template: int = 3) -> dict:
 def parse_ports(spec: str) -> dict:
     """Parsuje specyfikację -p. Komunikaty błędów są te same co w CLI."""
     try:
-        ports = parse_port_spec(str(spec), service_lookup=_SERVICES.port_for_name)
+        ports = parse_port_spec(str(spec), _SERVICES.ports_for_name)[Protocol.TCP]
     except PortSpecError as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -377,7 +378,7 @@ def parse_targets(spec: str) -> dict:
 
 def top_ports(count: int = 20) -> dict:
     """Lista najczęstszych portów z wbudowanej bazy."""
-    n = max(1, min(int(count), _SERVICES.available_top_ports))
+    n = max(1, int(count))
     return {
         "ok": True,
         "source": _SERVICES.source,
@@ -404,6 +405,6 @@ def environment() -> dict:
         "python": sys.version.split()[0],
         "platform": sys.platform,
         "services_source": _SERVICES.source,
-        "builtin_ports": _SERVICES.available_top_ports,
+        "builtin_ports": _SERVICES.available_top_ports(),
         "modules": probes,
     }

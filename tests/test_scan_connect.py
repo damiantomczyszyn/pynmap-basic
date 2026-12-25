@@ -17,7 +17,6 @@ import pytest
 from pynmap.constants import PortState, Reason, ScanType
 from pynmap.engine import Launch, ScanOptions, clock
 from pynmap.scan_connect import (
-    _FD_FAILURE_LIMIT,
     _IN_PROGRESS,
     ConnectScanner,
     classify_connect_errno,
@@ -25,6 +24,7 @@ from pynmap.scan_connect import (
     is_self_connected,
     read_connect_result,
 )
+from pynmap.scan_socket import _FD_FAILURE_LIMIT
 from pynmap.targets import Target
 from pynmap.timing import TIMING_TEMPLATES
 

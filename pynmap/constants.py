@@ -51,6 +51,7 @@ class Reason(str, Enum):
     SYNACK = "syn-ack"                  # ER_SYNACK     - przyszedł SYN/ACK
     SYN = "split-handshake-syn"         # ER_SYN        - SYN w odpowiedzi na SYN
     RESETPEER = "reset"                 # ER_RESETPEER
+    UDPRESPONSE = "udp-response"        # ER_UDPRESPONSE - przyszedł datagram
     ADMINPROHIBITED = "admin-prohibited"
     HOSTPROHIBITED = "host-prohibited"
     NETPROHIBITED = "net-prohibited"
@@ -60,6 +61,9 @@ class Reason(str, Enum):
     PORTUNREACH = "port-unreach"
     DESTUNREACH = "dest-unreach"
     TIMEEXCEEDED = "time-exceeded"
+    NOROUTE = "no-route"                # te trzy tylko w ICMPv6
+    BEYONDSCOPE = "beyond-scope"
+    REJECTROUTE = "reject-route"
     NORESPONSE = "no-response"
     # powody stanu hosta (wykrywanie hostów)
     ARPRESPONSE = "arp-response"
@@ -108,6 +112,16 @@ class TcpFlags(IntFlag):
 # ---------------------------------------------------------------------------
 
 
+class Protocol(str, Enum):
+    """Protokół portu. Port 53/tcp i 53/udp to dwie różne rzeczy."""
+
+    TCP = "tcp"
+    UDP = "udp"
+
+    def __str__(self) -> str:  # pragma: no cover - trywialne
+        return self.value
+
+
 class ScanType(str, Enum):
     """Wartości takie jak w atrybucie `type` elementu <scaninfo> w XML nmapa."""
 
@@ -119,11 +133,21 @@ class ScanType(str, Enum):
     NULL = "null"         # -sN
     XMAS = "xmas"         # -sX
     MAIMON = "maimon"     # -sM
+    UDP = "udp"           # -sU
 
     @property
     def option(self) -> str:
         """Opcja wiersza poleceń, np. '-sS'."""
         return _SCAN_OPTIONS[self]
+
+    @property
+    def protocol(self) -> Protocol:
+        return Protocol.UDP if self is ScanType.UDP else Protocol.TCP
+
+    @property
+    def is_raw(self) -> bool:
+        """Czy wymaga surowych pakietów (Linux i CAP_NET_RAW)."""
+        return self not in (ScanType.CONNECT, ScanType.UDP)
 
 
 _SCAN_OPTIONS = {
@@ -135,6 +159,7 @@ _SCAN_OPTIONS = {
     ScanType.NULL: "-sN",
     ScanType.XMAS: "-sX",
     ScanType.MAIMON: "-sM",
+    ScanType.UDP: "-sU",
 }
 
 
@@ -147,6 +172,7 @@ MAX_RTT_TIMEOUT_MS = 10_000     # nmap.h: MAX_RTT_TIMEOUT
 INITIAL_RTT_TIMEOUT_MS = 1_000  # nmap.h: INITIAL_RTT_TIMEOUT
 MAX_RETRANSMISSIONS = 10        # nmap.h: MAX_RETRANSMISSIONS (11 prób łącznie)
 MAX_TCP_SCAN_DELAY_MS = 1_000   # nmap.h: MAX_TCP_SCAN_DELAY
+MAX_UDP_SCAN_DELAY_MS = 1_000   # nmap.h: MAX_UDP_SCAN_DELAY; szablony -T go nie skracają
 
 # Ile deskryptorów trzymamy równolegle w connect scanie.
 # nmap wylicza to z getrlimit(RLIMIT_NOFILE); my robimy to samo w engine.py.

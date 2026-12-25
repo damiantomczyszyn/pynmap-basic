@@ -16,9 +16,10 @@ import json
 import math
 import time
 from collections import Counter, defaultdict
+from typing import NamedTuple
 from xml.sax.saxutils import quoteattr
 
-from .constants import PortState
+from .constants import PortState, Protocol, Reason
 from .engine import HostReport, ScanReport
 from .ports import PortResult, format_port_ranges
 from .services import ServiceDB
@@ -37,8 +38,14 @@ POSSIBLY_OPEN = frozenset(
     {PortState.OPEN, PortState.OPEN_FILTERED, PortState.UNFILTERED}
 )
 
-# (ile portów, stan, powód, numery portów)
-Hidden = tuple[int, PortState, object, list[int]]
+
+class Hidden(NamedTuple):
+    """Zwinięte porty o tym samym stanie, powodzie i protokole."""
+
+    state: PortState
+    reason: Reason
+    protocol: Protocol
+    ports: list[int]
 
 
 def split_results(
@@ -49,10 +56,10 @@ def split_results(
     """
     Dzieli porty na pokazywane i zwinięte — odpowiednik isIgnoredState().
 
-    Zwijamy stan, w którym jest więcej portów niż próg; `open` nigdy.
-    Z --open zwijamy też wszystko, co na pewno nie jest otwarte.
+    Zwijamy stan, w którym jest więcej portów niż próg (TCP i UDP razem);
+    `open` nigdy. Z --open zwijamy też wszystko, co na pewno nie jest otwarte.
 
-    Zwinięte porty są pogrupowane według stanu i powodu, od najliczniejszych.
+    Zwinięte porty są pogrupowane, od najliczniejszych.
     """
     counts = Counter(result.state for result in results)
     ignored = {
@@ -65,14 +72,17 @@ def split_results(
     groups: dict[tuple, list[int]] = defaultdict(list)
     for result in results:
         if result.state in ignored:
-            groups[result.state, result.reason].append(result.port)
-    hidden = [(len(ports), state, reason, ports) for (state, reason), ports in groups.items()]
-    hidden.sort(key=lambda group: (-counts[group[1]], str(group[1]), -group[0]))
+            groups[result.state, result.reason, result.protocol].append(result.port)
+    hidden = [Hidden(*key, ports) for key, ports in groups.items()]
+    hidden.sort(key=lambda g: (-counts[g.state], str(g.state), -len(g.ports)))
     return shown, hidden
 
 
 def has_possibly_open_port(host: HostReport) -> bool:
-    return any(result.state in POSSIBLY_OPEN for result in host.portlist.results.values())
+    return any(
+        result.state in POSSIBLY_OPEN
+        for ports in host.portlists for result in ports.results.values()
+    )
 
 
 def _plural(count: int, word: str, suffix: str = "s") -> str:
@@ -108,12 +118,16 @@ def _partial_scan_note(host: HostReport) -> str:
     brak raportu, bo nie da się odróżnić "port zamknięty" od "nie zdążyliśmy
     go zbadać".
     """
-    progress = f"zmierzono {len(host.portlist.results)} z {len(host.scanned_ports)} portów."
+    progress = f"zmierzono {_measured(host)} z {host.ports_requested} portów."
     if host.timed_out:
         return f"Host timeout; {progress}"
     if host.skip_reason:
         return f"Skan przerwany ({host.skip_reason}); {progress}"
     return ""
+
+
+def _measured(host: HostReport) -> int:
+    return sum(len(ports.results) for ports in host.portlists)
 
 
 class _Format:
@@ -144,7 +158,7 @@ class _Format:
         return ""
 
     def _split(self, host: HostReport) -> tuple[list[PortResult], list[Hidden]]:
-        return split_results(host.portlist.sorted_results(), self.only_open, self.threshold)
+        return split_results(host.results, self.only_open, self.threshold)
 
     def _omit(self, host: HostReport) -> bool:
         """Czy nmap w ogóle nie wspomniałby o tym hoście."""
@@ -152,7 +166,7 @@ class _Format:
             return False
         if not host.host_up:
             return not self.verbose or self.only_open
-        return self.only_open and bool(host.scanned_ports) and not has_possibly_open_port(host)
+        return self.only_open and bool(host.portlists) and not has_possibly_open_port(host)
 
 
 # ---------------------------------------------------------------------------
@@ -187,12 +201,12 @@ class NormalFormat(_Format):
         if note:
             lines.append(note)
         lines.extend(f"Uwaga: {note}." for note in host.notes)
-        if host.scanned_ports:
+        if host.portlists:
             lines.extend(self._ports(host))
         if host.target.mac:
             vendor = mac_vendor(host.target.mac) or "Unknown"
             lines.append(f"MAC Address: {host.target.mac} ({vendor})")
-        if host.scanned_ports:
+        if host.portlists:
             if self.verbose:
                 lines.append(
                     f"Sondy wysłane: {host.probes_sent}, odpowiedzi: "
@@ -213,24 +227,26 @@ class NormalFormat(_Format):
         lines = []
         if not shown:
             lines.append(
-                f"All {len(host.portlist.results)} scanned ports on "
+                f"All {_measured(host)} scanned ports on "
                 f"{host.target.display_name} are in ignored states."
             )
         if hidden:
             totals = Counter()
-            for count, state, _reason, _ports in hidden:
-                totals[state] += count
+            for group in hidden:
+                totals[group.state] += len(group.ports)
             lines.append("Not shown: " + ", ".join(
-                f"{count} {state} tcp port{'' if totals[state] == 1 else 's'} ({reason})"
-                for count, state, reason, _ports in hidden
+                f"{len(group.ports)} {group.state} {group.protocol} "
+                f"port{'' if totals[group.state] == 1 else 's'} ({group.reason})"
+                for group in hidden
             ))
         if shown:
             rows = [("PORT", "STATE", "SERVICE", "REASON")]
             for result in shown:
                 ttl = f" ttl {result.reason_ttl}" if result.reason_ttl else ""
                 rows.append((
-                    f"{result.port}/tcp", str(result.state),
-                    self.services.service_name(result.port), f"{result.reason}{ttl}",
+                    f"{result.port}/{result.protocol}", str(result.state),
+                    self.services.service_name(result.port, result.protocol),
+                    f"{result.reason}{ttl}",
                 ))
             lines.extend(_table([row if self.show_reason else row[:3] for row in rows]))
         return lines
@@ -272,10 +288,13 @@ class GrepableFormat(_Format):
             f"as: {report.command_line}\n"
         )
         if self.verbose:
-            text += (
-                f"# Ports scanned: TCP({len(report.ports)};{format_port_ranges(report.ports)}) "
-                "UDP(0;) SCTP(0;) PROTOCOLS(0;)\n"
+            ports = {protocol: [] for protocol in Protocol}
+            ports.update((scan_type.protocol, found) for scan_type, found in report.scans)
+            counts = " ".join(
+                f"{protocol.value.upper()}({len(found)};{format_port_ranges(found)})"
+                for protocol, found in ports.items()
             )
+            text += f"# Ports scanned: {counts} SCTP(0;) PROTOCOLS(0;)\n"
         return text
 
     def host(self, host: HostReport) -> str:
@@ -283,15 +302,18 @@ class GrepableFormat(_Format):
             return ""
         prefix = f"Host: {host.target.ip} ({host.target.name or ''})\t"
         lines = [f"{prefix}Status: {self._status(host)}"]
-        if host.scanned_ports and host.host_up:
+        if host.portlists and host.host_up:
             shown, hidden = self._split(host)
             ports = ", ".join(
-                f"{r.port}/{r.state}/tcp//{self.services.service_name(r.port)}///" for r in shown
+                f"{r.port}/{r.state}/{r.protocol}//"
+                f"{self.services.lookup(r.port, r.protocol) or ''}///"
+                for r in shown
             )
             line = f"{prefix}Ports: {ports}"
-            states = {state for _count, state, _reason, _ports in hidden}
+            states = {group.state for group in hidden}
             if len(states) == 1:   # format mieści tylko jeden zwinięty stan
-                line += f"\tIgnored State: {states.pop()} ({sum(h[0] for h in hidden)})"
+                count = sum(len(group.ports) for group in hidden)
+                line += f"\tIgnored State: {states.pop()} ({count})"
             lines.append(line)
         return "\n".join(lines) + "\n"
 
@@ -349,10 +371,10 @@ class XmlFormat(_Format):
                 version=VERSION, xmloutputversion="1.05",
             ).removesuffix("</nmaprun>"),
         ]
-        if report.ports:
+        for scan_type, ports in report.scans:
             lines.append(_element(
-                "scaninfo", type=report.scan_type.value, protocol="tcp",
-                numservices=len(report.ports), services=format_port_ranges(report.ports),
+                "scaninfo", type=scan_type.value, protocol=scan_type.protocol,
+                numservices=len(ports), services=format_port_ranges(ports),
             ))
         lines += [_element("verbose", level=self.verbose), _element("debugging", level=self.debug)]
         return "\n".join(lines) + "\n"
@@ -375,7 +397,7 @@ class XmlFormat(_Format):
             parts.append(_element("address", addr=target.mac, addrtype="mac",
                                   vendor=mac_vendor(target.mac)))
         parts.append(_element("hostnames", "".join(f"\n{name}" for name in names) + "\n"))
-        if host.scanned_ports:
+        if host.portlists:
             parts.append(self._ports(host))
         if host.rtt is not None and host.rtt.srtt >= 0:
             parts.append(_element("times", srtt=host.rtt.srtt, rttvar=host.rtt.rttvar,
@@ -391,24 +413,24 @@ class XmlFormat(_Format):
         shown, hidden = self._split(host)
         by_state: dict[PortState, list[Hidden]] = defaultdict(list)
         for group in hidden:
-            by_state[group[1]].append(group)
+            by_state[group.state].append(group)
         lines = []
         for state, groups in by_state.items():
             reasons = "".join(
-                "\n" + _element("extrareasons", reason=reason, count=count, proto="tcp",
-                                ports=format_port_ranges(ports))
-                for count, _state, reason, ports in groups
+                "\n" + _element("extrareasons", reason=group.reason, count=len(group.ports),
+                                proto=group.protocol, ports=format_port_ranges(group.ports))
+                for group in groups
             )
             lines.append(_element("extraports", reasons + "\n", state=state,
-                                  count=sum(group[0] for group in groups)))
+                                  count=sum(len(group.ports) for group in groups)))
         for result in shown:
-            service = self.services.lookup(result.port)
+            service = self.services.lookup(result.port, result.protocol)
             lines.append(_element(
                 "port",
                 _element("state", state=result.state, reason=result.reason,
                          reason_ttl=result.reason_ttl or 0)
                 + (_element("service", name=service, method="table", conf=3) if service else ""),
-                protocol="tcp", portid=result.port,
+                protocol=result.protocol, portid=result.port,
             ))
         return _element("ports", "\n".join(lines) + "\n")
 
@@ -458,25 +480,23 @@ class JsonFormat(_Format):
             "replies_received": host.replies_received,
             # Liczba portów, dla których MAMY wynik. Po --host-timeout jest
             # mniejsza od liczby zamówionych i to jest prawda.
-            "ports_scanned": len(host.portlist.results),
-            "ports_requested": len(host.scanned_ports),
+            "ports_scanned": _measured(host),
+            "ports_requested": host.ports_requested,
             "ports": [
                 {
                     "port": result.port,
-                    "protocol": "tcp",
+                    "protocol": result.protocol.value,
                     "state": result.state.value,
                     "reason": result.reason.value,
                     "reason_ttl": result.reason_ttl,
-                    "service": self.services.service_name(result.port),
+                    "service": self.services.service_name(result.port, result.protocol),
                     "rtt_us": result.rtt_us,
                     "tryno": result.tryno,
                 }
-                for result in host.portlist.sorted_results()
+                for result in host.results
                 if not self.only_open or result.state in POSSIBLY_OPEN
             ],
-            "summary": {
-                str(state): count for state, count in host.portlist.count_by_state().items()
-            },
+            "summary": dict(Counter(str(result.state) for result in host.results)),
         })
         return ""
 
@@ -484,7 +504,7 @@ class JsonFormat(_Format):
         return json.dumps({
             "tool": TOOL,
             "version": VERSION,
-            "scan_type": report.scan_type.value,
+            "scan_types": [scan_type.value for scan_type, _ports in report.scans],
             "command_line": report.command_line,
             "started_at": report.started_at,
             "elapsed_s": round(report.elapsed_s, 4),

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import json
 import os
 import shutil
 import signal
@@ -34,12 +35,16 @@ NETNS = "pynmap-lab"
 OUTSIDE, INSIDE = "pynmap-lab0", "pynmap-lab1"
 SCANNER, TARGET, NETWORK = "198.18.99.1", "198.18.99.2", "198.18.99.0"   # RFC 2544
 BROADCAST = "198.18.99.255"
+# Drugi host, z domyślnym w Linuksie limitem: jeden błąd ICMP na sekundę
+LIMITED_NETNS, LIMITED_OUTSIDE, LIMITED_INSIDE = "pynmap-lim", "pynmap-lim0", "pynmap-lim1"
+LIMITED_SCANNER, LIMITED = "198.18.97.1", "198.18.97.2"
 
-# Najdłuższy scenariusz trwa w obu programach niecałe 4 s
-TIME_LIMIT_S = 40
+# Najdłuższy scenariusz trwa w obu programach kilkanaście sekund
+TIME_LIMIT_S = 60
 
-# Co robi port. Reszta odpowiada zwykłym RST od jądra.
+# Co robi port. Reszta odpowiada jak zwykle: RST albo ICMP port unreachable.
 LISTENING = (22, 80, 3306)
+UDP_ECHO, UDP_EMPTY, UDP_SILENT = (7, 53, 5353), (301,), (300,)
 FIREWALL = """
 table inet lab {
   chain input {
@@ -53,19 +58,39 @@ table inet lab {
     tcp dport 89 reject with icmp type net-prohibited
     tcp dport 90 reject with icmp type prot-unreachable
     tcp dport 91 reject with tcp reset
+    udp dport 100-109 drop
+    udp dport 200 reject with icmp type admin-prohibited
+    udp dport 201 reject with icmp type port-unreachable
+    udp dport 202 reject with icmp type host-unreachable
+    udp dport 203 reject with icmp type net-unreachable
+    udp dport 204 reject with icmp type host-prohibited
+    udp dport 205 reject with icmp type net-prohibited
+    udp dport 206 reject with icmp type prot-unreachable
   }
 }
 """
 SERVER = """
-import selectors, socket, sys
+import json, selectors, socket, sys
+tcp, echo, empty, silent = json.loads(sys.argv[1])
 selector = selectors.DefaultSelector()
-for port in map(int, sys.argv[1:]):
+for port in tcp:
     server = socket.create_server(("0.0.0.0", port), backlog=128)
-    selector.register(server, selectors.EVENT_READ)
+    selector.register(server, selectors.EVENT_READ, lambda s: s.accept()[0].close())
+def answer(reply):
+    def handle(sock):
+        data, peer = sock.recvfrom(2048)
+        if reply is not None:
+            sock.sendto(reply(data), peer)
+    return handle
+for ports, reply in ((echo, lambda data: data or b"?"), (empty, lambda _: b""), (silent, None)):
+    for port in ports:
+        sock = socket.socket(type=socket.SOCK_DGRAM)
+        sock.bind(("0.0.0.0", port))
+        selector.register(sock, selectors.EVENT_READ, answer(reply))
 print("gotowe", flush=True)
 while True:
     for key, _ in selector.select():
-        key.fileobj.accept()[0].close()
+        key.data(key.fileobj)
 """
 
 
@@ -73,26 +98,42 @@ def sh(*command: str, **kwargs) -> subprocess.CompletedProcess:
     return subprocess.run(command, check=True, capture_output=True, text=True, **kwargs)
 
 
+def add_host(netns: str, outside: str, inside: str, scanner: str, target: str, limit: int):
+    """Host w osobnej przestrzeni nazw, połączony z nami kablem veth."""
+    run_inside = ("ip", "netns", "exec", netns)
+    sh("ip", "netns", "add", netns)
+    sh("ip", "link", "add", outside, "type", "veth", "peer", "name", inside, "netns", netns)
+    sh("ip", "addr", "add", f"{scanner}/24", "dev", outside)
+    sh("ip", "link", "set", outside, "up")
+    sh(*run_inside, "ip", "addr", "add", f"{target}/24", "dev", inside)
+    sh(*run_inside, "ip", "link", "set", inside, "up")
+    sh(*run_inside, "ip", "link", "set", "lo", "up")
+    sh(*run_inside, "sysctl", "-qw", f"net.ipv4.icmp_ratelimit={limit}")
+    if not limit:
+        # Jest jeszcze limit wspólny dla wszystkich odbiorców, a scenariusze
+        # idą równolegle. Osobny w każdej przestrzeni nazw od Linuksa 6.12;
+        # starszego nie ruszamy, bo dotyczyłby całej maszyny.
+        for name in ("icmp_msgs_per_sec", "icmp_msgs_burst"):
+            subprocess.run([*run_inside, "sysctl", "-qw", f"net.ipv4.{name}=100000"],
+                           capture_output=True)
+    return run_inside
+
+
 @contextlib.contextmanager
 def lab():
-    """Izolowana sieć z jednym hostem; sprząta po sobie także po błędzie."""
-    inside = ("ip", "netns", "exec", NETNS)
+    """Izolowana sieć; sprząta po sobie także po błędzie."""
     server = None
     remove_lab()     # pozostałość po przebiegu zabitym przez SIGKILL
     try:
-        sh("ip", "netns", "add", NETNS)
-        sh("ip", "link", "add", OUTSIDE, "type", "veth", "peer", "name", INSIDE, "netns", NETNS)
-        sh("ip", "addr", "add", f"{SCANNER}/24", "dev", OUTSIDE)
-        sh("ip", "link", "set", OUTSIDE, "up")
-        sh(*inside, "ip", "addr", "add", f"{TARGET}/24", "dev", INSIDE)
-        sh(*inside, "ip", "link", "set", INSIDE, "up")
-        sh(*inside, "ip", "link", "set", "lo", "up")
         # Bez limitu błędów ICMP powody są powtarzalne. Z limitem część portów
         # odpowiadałaby raz "admin-prohibited", a raz wcale.
-        sh(*inside, "sysctl", "-qw", "net.ipv4.icmp_ratelimit=0")
+        inside = add_host(NETNS, OUTSIDE, INSIDE, SCANNER, TARGET, limit=0)
+        add_host(LIMITED_NETNS, LIMITED_OUTSIDE, LIMITED_INSIDE, LIMITED_SCANNER, LIMITED,
+                 limit=1000)
         sh(*inside, "nft", "-f", "-", input=FIREWALL)
+        ports = json.dumps([LISTENING, UDP_ECHO, UDP_EMPTY, UDP_SILENT])
         server = subprocess.Popen(
-            [*inside, sys.executable, "-I", "-c", SERVER, *map(str, LISTENING)],
+            [*inside, sys.executable, "-I", "-c", SERVER, ports],
             stdout=subprocess.PIPE, text=True,
         )
         server.stdout.readline()
@@ -105,8 +146,9 @@ def lab():
 
 
 def remove_lab() -> None:
-    subprocess.run(["ip", "link", "del", OUTSIDE], capture_output=True)
-    subprocess.run(["ip", "netns", "del", NETNS], capture_output=True)
+    for interface, netns in ((OUTSIDE, NETNS), (LIMITED_OUTSIDE, LIMITED_NETNS)):
+        subprocess.run(["ip", "link", "del", interface], capture_output=True)
+        subprocess.run(["ip", "netns", "del", netns], capture_output=True)
 
 
 # ---------------------------------------------------------------------------
@@ -126,14 +168,17 @@ def read_report(path: Path, what: str) -> dict:
     """
     Wynik jako słownik, niezależny od tego, które porty program zwinął.
 
-    what: "ports"   {adres: {port: (stan, powód)}}
+    what: "ports"   {adres: {port/protokół: (stan, powód)}}
           "hosts"   {adres: (stan, powód)}
           "targets" {adres: "cel"}
-          "scanned" {port: "skanowany"} — z samej listy zamówionych portów
+          "scanned" {port/protokół: "skanowany"} — z samej listy zamówionych portów
     """
     root = ET.parse(path).getroot()
     if what == "scanned":
-        return dict.fromkeys(expand(root.find("scaninfo").get("services")), "skanowany")
+        return {
+            f"{port}/{info.get('protocol')}": "skanowany"
+            for info in root.findall("scaninfo") for port in expand(info.get("services"))
+        }
     result = {}
     for host in root.findall("host"):
         address = next(a.get("addr") for a in host.findall("address") if "ip" in a.get("addrtype"))
@@ -147,10 +192,12 @@ def read_report(path: Path, what: str) -> dict:
             for extra in host.iterfind("ports/extraports"):
                 for reason in extra:
                     for port in expand(reason.get("ports")):
-                        ports[port] = (extra.get("state"), reason.get("reason"))
+                        ports[f"{port}/{reason.get('proto')}"] = (
+                            extra.get("state"), reason.get("reason"))
             for port in host.iterfind("ports/port"):
                 state = port.find("state")
-                ports[int(port.get("portid"))] = (state.get("state"), state.get("reason"))
+                ports[f"{port.get('portid')}/{port.get('protocol')}"] = (
+                    state.get("state"), state.get("reason"))
             result[address] = ports
     return result
 
@@ -171,10 +218,12 @@ class Scenario:
     name: str
     arguments: str
     what: str = "ports"
+    pause_s: float = 0.0       # przerwa między programami, żeby cel doszedł do siebie
 
     def run(self, directory: Path) -> tuple[list[str], float, float]:
         times, reports = [], []
         for program in (["nmap"], [sys.executable, "-m", "pynmap"]):
+            time.sleep(self.pause_s if times else 0)
             path = directory / f"{self.name}-{len(times)}.xml".replace(" ", "_")
             started = time.perf_counter()
             problem = ""
@@ -219,6 +268,7 @@ SUBNET = f"--exclude {SCANNER} {NETWORK}"
 
 WIDE = f"-T4 -p 1-1200 {TARGET}"
 NARROW = f"-T4 -p 1-130 {TARGET}"
+UDP_PORTS = "-p 1-130,200-206,300-301,5353"
 
 SCENARIOS = [
     Scenario("syn", f"-sS {WIDE}"),
@@ -250,6 +300,19 @@ SCENARIOS = [
     Scenario("wykrywanie ack", f"-sn -PA --disable-arp-ping {TARGET}", "hosts"),
     Scenario("wykrywanie zablokowane", f"-sn -v -PS100,200 -PA300 --disable-arp-ping {TARGET}",
              "hosts"),
+    Scenario("wykrywanie udp", f"-sn -PU --disable-arp-ping {TARGET}", "hosts"),
+    Scenario("wykrywanie udp otwarty", f"-sn -PU7 --disable-arp-ping {TARGET}", "hosts"),
+    Scenario("wykrywanie udp odmowa", f"-sn -PU2000 --disable-arp-ping {TARGET}", "hosts"),
+    Scenario("wykrywanie udp cisza", f"-sn -v -PU100 --disable-arp-ping {TARGET}", "hosts"),
+    Scenario("udp", f"-sU -T4 {UDP_PORTS} {TARGET}"),
+    Scenario("udp -T3", f"-sU {UDP_PORTS} {TARGET}"),
+    Scenario("udp port źródłowy", f"-sU -g 53 -T4 {UDP_PORTS} {TARGET}"),
+    Scenario("udp cała sieć", f"-sU -T4 -p 7,53,69,100,200 {SUBNET}/24"),
+    Scenario("udp rozgłoszeniowy", f"-sU -Pn --disable-arp-ping -T4 -p 53,69 {BROADCAST}"),
+    Scenario("syn i udp", f"-sS -sU -T4 -p T:20-100,U:50-60,100,200-206,300 {TARGET}"),
+    Scenario("connect i udp", f"-sT -sU -T4 -p 22,53,80,201,300 {TARGET}"),
+    # Zamknięte porty odpowiadają tu raz na sekundę. Kto nie zwolni, uzna je za otwarte.
+    Scenario("udp z limitem icmp", f"-sU -p 400-414 {LIMITED}", pause_s=7),
     Scenario("lista celów", f"-sL {NETWORK}/28 198.18.98-99.7,30-32 --exclude {NETWORK}/30",
              "targets"),
     Scenario("porty domyślne", "-sS 127.0.0.1", "scanned"),
@@ -257,6 +320,9 @@ SCENARIOS = [
     Scenario("porty --top-ports", "-sS --top-ports 2345 127.0.0.1", "scanned"),
     Scenario("porty zakresy", "-sS -p -20,ssh,http,8000-8010,65530- "
                               "--exclude-ports 5-7,8005 127.0.0.1", "scanned"),
+    Scenario("porty domyślne udp", "-sU 127.0.0.1", "scanned"),
+    Scenario("porty -F udp", "-sU -sS -F 127.0.0.1", "scanned"),
+    Scenario("porty obu protokołów", "-sS -sU -p domain,T:http*,U:-5,snmp* 127.0.0.1", "scanned"),
 ]
 
 

@@ -17,6 +17,8 @@ sondy, a pierwsza odpowiedź kończy pracę nad hostem. Trzy sposoby pytania:
     ConnectPing  bez uprawnień: zwykłe connect(). Odmowa też dowodzi, że
                  host żyje. Na Windowsie równolegle pytamy o sieć lokalną
                  przez systemowe ARP.
+    UdpPing      -PU, też bez uprawnień: datagram na port, który zwykle jest
+                 zamknięty. Przydaje się, gdy firewall filtruje tylko TCP.
 """
 
 from __future__ import annotations
@@ -43,6 +45,7 @@ from .engine import (
 )
 from .scan_connect import ConnectScanner
 from .scan_raw import RawScanner
+from .scan_udp import UdpScanner
 from .targets import Target, ask_in_background
 from .tcpip import build_icmp_query, get_source_address, random_seq
 from .winsock import arp_lookup, best_route
@@ -53,6 +56,7 @@ class PingKind(str, Enum):
     TIMESTAMP = "timestamp"    # -PP
     SYN = "syn"                # -PS
     ACK = "ack"                # -PA
+    UDP = "udp"                # -PU
 
 
 @dataclass(frozen=True)
@@ -91,7 +95,7 @@ class _StopAtFirstAnswer:
     def _answer(self, host, probe, state, reason, now, reason_ttl=None):
         super()._answer(host, probe, state, reason, now, reason_ttl=reason_ttl)
         if state is not PortState.FILTERED:
-            self._abandon(host)
+            host.abandon()
 
     def _host_done(self, host: HostScanStats) -> None:
         super()._host_done(host)
@@ -109,22 +113,36 @@ class _StopAtFirstAnswer:
         target.problem = host.skip_reason
 
 
-def _ping_options(opts: ScanOptions, questions: Iterable, **changes) -> ScanOptions:
+def _ping_options(
+    opts: ScanOptions, questions: Iterable, scan_type: ScanType = ScanType.SYN, **changes
+) -> ScanOptions:
     """Opcje skanu portów przerobione na skan sond wykrywających."""
     return replace(
         opts,
         ports=list(questions),
         randomize_ports=False,
-        scan_type=ScanType.SYN,
+        scan_type=scan_type,
         tcp_flags=None,
-        host_timeout_s=float("inf"),    # --host-timeout dotyczy skanu portów
+        # --host-timeout i --defeat-icmp-ratelimit dotyczą skanu portów
+        host_timeout_s=float("inf"),
+        defeat_icmp_ratelimit=False,
         on_open=None,
+        on_slow=None,
         **changes,
     )
 
 
 class ConnectPing(_StopAtFirstAnswer, ConnectScanner):
     """connect() na kilka portów. Działa wszędzie i bez uprawnień."""
+
+
+class UdpPing(_StopAtFirstAnswer, UdpScanner):
+    """Datagramy na podane porty. Odmowa ICMP od celu dowodzi, że żyje."""
+
+    default_state = PortState.FILTERED       # tu cisza niczego nie sugeruje
+
+    def _icmp_verdict(self, reason: Reason, from_target: bool) -> PortState:
+        return PortState.OPEN if from_target else PortState.FILTERED
 
 
 class RawPing(_StopAtFirstAnswer, RawScanner):
@@ -269,7 +287,7 @@ class ArpPing(_StopAtFirstAnswer, UltraScan):
                 continue
             # Odpowiedź ARP nie mówi, na którą próbę przyszła. Zakładamy
             # najnowszą: zawyżone RTT wydłużyłoby timeouty całego skanu.
-            probes = host.find_probes(host.scanned_ports[0])
+            probes = host.find_probes(host.portlist.requested[0])
             if probes:
                 host.target.mac = reply[1]
                 self._answer(host, probes[-1], PortState.OPEN, Reason.ARPRESPONSE, clock())
@@ -392,6 +410,9 @@ def discover(
     ARP. W sieci lokalnej brak odpowiedzi ARP znaczy, że pod tym adresem
     nikogo nie ma, więc skanowanie portów byłoby czekaniem na nic.
     """
+    probes = list(probes)
+    udp_ports = [probe.port for probe in probes if probe.kind is PingKind.UDP]
+    others = [probe for probe in probes if probe.kind is not PingKind.UDP]
     raw = raw_scan_available()
     by_connect: list[Target] = []
     by_raw: list[Target] = []
@@ -415,12 +436,18 @@ def discover(
         else:
             by_raw.append(target)
 
+    # Samo -PU nie wyłącza pytań domyślnych po cichu, tylko je zastępuje
+    ask_tcp_or_icmp = bool(others) or not udp_ports
     if by_connect:
         collect_arp = ask_system_arp(by_connect if use_arp else [])
-        ConnectPing(_ping_options(opts, connect_ports(probes))).scan(by_connect)
+        if ask_tcp_or_icmp:
+            ConnectPing(_ping_options(opts, connect_ports(others))).scan(by_connect)
         collect_arp()
-    if by_raw:
-        RawPing(_ping_options(opts, probes or DEFAULT_PROBES)).scan(by_raw)
+    if by_raw and ask_tcp_or_icmp:
+        RawPing(_ping_options(opts, others or DEFAULT_PROBES)).scan(by_raw)
+    if udp_ports:
+        still_silent = [target for target in by_connect + by_raw if not target.up]
+        UdpPing(_ping_options(opts, udp_ports, ScanType.UDP)).scan(still_silent)
     for interface, group in by_arp.items():
         timing = replace(
             opts.timing,

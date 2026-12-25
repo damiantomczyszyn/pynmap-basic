@@ -53,6 +53,8 @@ class Target:
     up_reason: Reason = Reason.NORESPONSE
     up_reason_ttl: int | None = None
     rtt: TimeoutInfo | None = field(default=None, repr=False)
+    # ile już trwały skany portów tego hosta; --host-timeout liczy je łącznie
+    scan_time_s: float = 0.0
     mac: str | None = None
     # dlaczego nie dało się go nawet zapytać (np. brak trasy)
     problem: str | None = None

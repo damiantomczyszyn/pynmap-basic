@@ -96,3 +96,55 @@ def silent_port():
         for client in clients:
             client.close()
         srv.close()
+
+
+class UdpServer:
+    """Serwer UDP w osobnym wątku. Zapamiętuje, co i skąd przyszło."""
+
+    def __init__(self, reply=lambda data: data or b"?", host="127.0.0.1"):
+        self.reply = reply                       # funkcja albo None = milczy
+        self.received: list[tuple[bytes, int]] = []
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        self.sock = socket.socket(family, socket.SOCK_DGRAM)
+        self.sock.bind((host, 0))
+        self.sock.settimeout(0.1)
+        self.port = self.sock.getsockname()[1]
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        while not self._stop.is_set():
+            try:
+                data, peer = self.sock.recvfrom(2048)
+            except OSError:      # timeout, a na Windowsie też odmowa na naszą odpowiedź
+                continue
+            self.received.append((data, peer[1]))
+            if self.reply is not None:
+                self.sock.sendto(self.reply(data), peer)
+
+    def close(self):
+        self._stop.set()
+        self._thread.join(timeout=1.0)
+        self.sock.close()
+
+
+@pytest.fixture
+def udp_server():
+    """Fabryka serwerów UDP: udp_server() odpowiada echem, udp_server(None) milczy."""
+    servers = []
+
+    def start(*args, **kwargs):
+        servers.append(UdpServer(*args, **kwargs))
+        return servers[-1]
+
+    yield start
+    for server in servers:
+        server.close()
+
+
+@pytest.fixture
+def closed_udp_port():
+    with socket.socket(type=socket.SOCK_DGRAM) as tmp:
+        tmp.bind(("127.0.0.1", 0))
+        return tmp.getsockname()[1]

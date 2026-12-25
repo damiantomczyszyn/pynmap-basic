@@ -21,6 +21,7 @@ from .constants import (
     MAX_RETRANSMISSIONS,
     MAX_RTT_TIMEOUT_MS,
     MAX_TCP_SCAN_DELAY_MS,
+    MAX_UDP_SCAN_DELAY_MS,
     MIN_RTT_TIMEOUT_MS,
 )
 
@@ -51,6 +52,7 @@ class TimingTemplate:
     max_retries: int = MAX_RETRANSMISSIONS
     scan_delay_ms: int = 0
     max_scan_delay_ms: int = MAX_TCP_SCAN_DELAY_MS
+    max_udp_scan_delay_ms: int = MAX_UDP_SCAN_DELAY_MS
     max_parallelism: int = 0          # 0 = bez limitu (dynamiczny cwnd)
     host_timeout_ms: int = 0          # 0 = brak limitu
 
@@ -89,6 +91,9 @@ TIMING_TEMPLATES: dict[int, TimingTemplate] = {
 # ---------------------------------------------------------------------------
 # struct timeout_info + adjust_timeouts2()
 # ---------------------------------------------------------------------------
+
+
+MIN_RTT_SLACK_US = 10_000
 
 
 @dataclass
@@ -166,7 +171,16 @@ class TimeoutInfo:
 
     @property
     def timeout_s(self) -> float:
-        return self.timeout / 1_000_000.0
+        """
+        Ile czekać na odpowiedź: `timeout`, ale co najmniej 10 ms ponad RTT.
+
+        nmap tego zapasu nie ma. Na równym łączu rttvar spada prawie do zera,
+        timeout zrównuje się z RTT i byle drgnienie udaje stratę, a w -sT, gdzie
+        spóźniona odpowiedź przepada, robi z otwartego portu `filtered`. TCP
+        chroni się tak samo (RFC 6298, składnik G).
+        """
+        with_slack = min(self.srtt + MIN_RTT_SLACK_US, self.max_timeout)
+        return max(self.timeout, with_slack) / 1_000_000.0
 
 
 # ---------------------------------------------------------------------------
