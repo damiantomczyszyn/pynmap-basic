@@ -1,6 +1,8 @@
 """Silnik skryptów: wczytywanie, wybór, argumenty i uruchamianie."""
 
 import asyncio
+import contextlib
+import os
 import signal
 import subprocess
 import sys
@@ -84,6 +86,16 @@ def test_built_in_scripts():
         assert script.categories and script.categories <= known, script.id
         assert "default" not in script.categories or "safe" in script.categories, script.id
         assert asyncio.iscoroutinefunction(script.action), script.id
+
+
+def test_documentation_lists_every_script():
+    """W tabeli w docs/skrypty.md domyślne są pogrubione."""
+    text = (Path(__file__).parent.parent / "docs/skrypty.md").read_text(encoding="utf-8")
+    table = text.partition("## Co jest w zestawie")[2].partition("\n---")[0]
+    rows = [line.split("|")[1].strip() for line in table.splitlines() if line.startswith("| ")][1:]
+    assert sorted(rows) == sorted(
+        f"**`{script.id}`**" if "default" in script.categories else f"`{script.id}`"
+        for script in load_directory(BUILTIN_SCRIPTS))
 
 
 # ---------------------------------------------------------------------------
@@ -585,7 +597,8 @@ def test_encryption_follows_the_port(network):
     assert set(network.opened) == {(4444, True), (993, False)}
 
 
-def test_connection_is_closed_after_the_script(network):
+def test_connection_is_closed_at_once(network):
+    """Od razu, a nie dopiero na końcu skanu: małe urządzenie ma tylko kilka miejsc."""
     ended = []
 
     async def waits(say, listen):
@@ -596,13 +609,15 @@ def test_connection_is_closed_after_the_script(network):
             ended.append(True)
 
     async def ask(net):
-        async with net.connect() as connection:
-            await connection.receive()
-            raise KeyError("blad w srodku rozmowy")
+        with contextlib.suppress(KeyError):
+            async with net.connect() as connection:
+                await connection.receive()
+                raise KeyError("blad w srodku rozmowy")
+        await asyncio.sleep(0.05)
+        return len(ended)
 
     network.tcp[80] = waits
-    network.run(_asks(ask))
-    assert ended == [True]
+    assert network.run(_asks(ask)).output == "1"
 
 
 def test_scripts_share_web_pages(network):
@@ -672,6 +687,19 @@ def test_real_sockets(servers, udp_server, closed_port):
     script_scan([report], ScanOptions(), ScriptOptions(
         [_asks(lambda net: net.ask("halo"))], lambda port, _protocol: None))
     assert _outputs(report) == {port: {"moj": "HALO"}, udp: {"moj": "olah"}}
+
+
+def test_blocked_script_does_not_hold_the_program(tmp_path, listener):
+    """Zwykłej funkcji nie da się przerwać, ale program kończy się bez niej."""
+    script = _file(tmp_path, "zawieszony.py", GOOD.replace("async def", "def").replace(
+        'return "wynik"', "import time; time.sleep(30)"))
+    started = time.monotonic()
+    done = subprocess.run(
+        [sys.executable, "-m", "pynmap", "-sT", "-Pn", "-n", "-p", str(listener), "--script", str(script),
+         "--script-timeout", "300ms", "127.0.0.1"], capture_output=True, text=True, timeout=25,
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"}, encoding="utf-8")
+    assert time.monotonic() - started < 20
+    assert "|_zawieszony: przerwany po 0.3 s (--script-timeout)" in done.stdout
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="na Windowsie nie da się wysłać Ctrl+C procesowi")

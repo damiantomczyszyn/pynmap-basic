@@ -14,6 +14,7 @@ import pytest
 from servers import MemoryTls, Web, certificate, page
 
 from pynmap import asn1
+from pynmap.dnsmessage import PTR, SRV, TXT, A
 from pynmap.script_engine import BUILTIN_SCRIPTS, load
 from pynmap.scripting import Host, Port
 
@@ -335,10 +336,11 @@ def test_ssl_cert_says_more_when_asked(network):
         "Issuer: commonName=router/organizationName=Producent",
         "Public Key type: rsa", "Public Key bits: 2048", "Signature Algorithm: sha256WithRSAEncryption",
         lines[5], lines[6],
-        "MD5:   838b:46bc:75ce:45eb:a8fd:f2c0:9204:41ca", lines[8]]
+        "MD5:     838b 46bc 75ce 45eb a8fd f2c0 9204 41ca", lines[8], lines[9]]
+    assert lines[8].startswith("SHA-1:   ") and lines[9].startswith("SHA-256: ")
     lines = network.run("ssl-cert", verbose=1).output.split("\n")
     assert lines[0].endswith("/organizationalUnitName=Dzial/emailAddress=a@example.com")
-    assert lines[9] == "-----BEGIN CERTIFICATE-----"
+    assert lines[10] == "-----BEGIN CERTIFICATE-----"
 
 
 @pytest.mark.parametrize("port, dialog", [
@@ -585,15 +587,26 @@ def test_smtp_that_never_stops(network):
     assert network.run("smtp-commands") is None
 
 
-def test_banner(network):
-    network.tcp[2222] = _dialog(b"SSH-2.0-OpenSSH_9.6\r\n")
-    assert network.run("banner").output == "SSH-2.0-OpenSSH_9.6"
+@pytest.mark.parametrize("words, output", [
+    (b"SSH-2.0-OpenSSH_9.6\r\n", "SSH-2.0-OpenSSH_9.6"), ("Żółta łódź\n".encode(), "Żółta łódź"),
+    (b"220-Witaj\r\n220 koniec\r\n", r"220-Witaj\x0D\x0A220 koniec"),
+    (b"\xff\xfd\x18\x00login: ", r"\xFF\xFD\x18\x00login:"),            # telnet
+    # nmap łamie wiersze w tych samych miejscach
+    (b"x" * 200, "x" * 63 + "\n" + "x" * 68 + "..."), (b"x" * 134, "x" * 63 + "\n" + "x" * 71),
+    (b"\r\n", None),
+])
+def test_banner(network, words, output):
+    network.tcp[2222] = _dialog(words)
+    result = network.run("banner")
+    assert (result and result.output) == output
 
 
-def test_banner_does_not_wait_long(network):
+@pytest.mark.parametrize("args, message", [("banner.timeout=100ms", None), ("banner.timeout=x", "czas")])
+def test_banner_does_not_wait_long(network, args, message):
     network.tcp[2222] = _dialog()
     started = time.monotonic()
-    assert network.run("banner", args="banner.timeout=0.1") is None
+    result = network.run("banner", args=args)
+    assert result is None if message is None else message in result.output
     assert time.monotonic() - started < 2
 
 
@@ -691,7 +704,7 @@ def test_mqtt(network):
 def test_mqtt_stops_listening_after_a_while(network):
     network.tcp[1883] = _dialog(None, b"\x20\x02\0\0", None, _publish(b"a", b"1"))
     started = time.monotonic()
-    result = network.run("mqtt-subscribe", args="mqtt-subscribe.listen-time=0.2,mqtt-subscribe.topic=a")
+    result = network.run("mqtt-subscribe", args="mqtt-subscribe.listen-time=200ms,mqtt-subscribe.topic=a")
     assert result.output == "\n  Topics and their most recent payloads: \n    a: 1"
     assert time.monotonic() - started < 2
 
@@ -826,7 +839,7 @@ def _smb(network, mode=1, boot=0, port=445, before=()):
     (0, "Message signing is disabled and not required!"), (2, "Message signing is disabled!")])
 def test_smb_signing(network, mode, text):
     _smb(network, mode)
-    assert network.run("smb2-security-mode").data == {"3:1:1": [text]}
+    assert network.run("smb2-security-mode").data == {"3.1.1": [text]}
 
 
 def test_smb_time(network):
@@ -844,24 +857,37 @@ def test_smb_over_netbios(network):
     assert network.run("smb2-security-mode") is None
 
 
-UPNP = (b"HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1810\r\nLOCATION: http://%b/rootDesc.xml\r\n"
-        b"SERVER: Linux/6.1 UPnP/1.0 MiniDLNA/1.3.3\r\nST: upnp:rootdevice\r\n\r\n")
-DEVICE = ("<root><device><deviceType>x</deviceType><friendlyName>Dom &amp; ogród</friendlyName><manufacturer>"
-          "Justin</manufacturer><modelName>MiniDLNA</modelName><modelNumber>1.3.3</modelNumber></device></root>")
+UPNP = (b"HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1810\r\nLOCATION: http://%b/opis.xml?a=1\r\n"
+        b"SERVER: Linux/6.1 UPnP/1.0\r\nUSN: uuid:aa-11::upnp:rootdevice\r\nST: upnp:rootdevice\r\n\r\n")
+# Router: urządzenie główne, a w nim drugie
+DEVICES = """<root><device><deviceType>router</deviceType><friendlyName>Dom &amp; ogród</friendlyName>
+<manufacturer>Fabryka</manufacturer><modelNumber/><UDN>uuid:aa-11</UDN>
+<serviceList><service><serviceType>urn:Layer3</serviceType></service></serviceList>
+<deviceList><device><deviceType>wan</deviceType><friendlyName> WAN </friendlyName><UDN>uuid:bb-22</UDN></device>
+</deviceList></device></root>"""
 
 
 @pytest.mark.parametrize("address", [b"10.0.0.5:8200", b"192.168.99.99:8200"])
 def test_upnp(network, address):
     """Pod obcy adres nie idziemy, nawet gdy urządzenie tak każe."""
-    network.udp[1900], network.tcp[8200] = _dialog(None, UPNP % address), Web({"/rootDesc.xml": DEVICE})
+    network.udp[1900] = _dialog(None, UPNP % address)
+    network.tcp[8200] = Web({"/opis.xml?a=1": page(DEVICES, Server="gniazdko/1.0")})
     assert network.run("upnp-info").data == {
-        "Server": "Linux/6.1 UPnP/1.0 MiniDLNA/1.3.3", "Location": f"http://{address.decode()}/rootDesc.xml",
-        "Name": "Dom & ogród", "Manufacturer": "Justin", "Model Name": "MiniDLNA", "Model Version": "1.3.3"}
+        "usn": "uuid:aa-11", "location": f"http://{address.decode()}/opis.xml?a=1",
+        "server": "Linux/6.1 UPnP/1.0", "webserver": "gniazdko/1.0", "deviceType": "router",
+        "friendlyName": "Dom & ogród", "manufacturer": "Fabryka", "services": ["urn:Layer3"],
+        "devices": {"uuid:bb-22": {"deviceType": "wan", "friendlyName": "WAN"}}}
 
 
 def test_upnp_without_details(network):
     network.udp[1900] = _dialog(None, UPNP % b"10.0.0.5:8200")
-    assert list(network.run("upnp-info").data) == ["Server", "Location"]
+    assert list(network.run("upnp-info").data) == ["usn", "location", "server"]
+
+
+def test_upnp_in_the_default_set_does_not_download_the_description(network):
+    network.udp[1900], network.tcp[8200] = _dialog(None, UPNP % b"10.0.0.5:8200"), Web({})
+    result, = (one for port in network.scan("default").results for one in port.scripts if one.id == "upnp-info")
+    assert list(result.data) == ["usn", "location", "server"]
 
 
 # Dwie odpowiedzi biblioteki python-zeroconf, której używa Home Assistant
@@ -884,9 +910,47 @@ def test_dns_service_discovery(network):
         await say(SERVICES if b"_services" in question else HOME if b"_home" in question else ESP)
 
     network.udp[5353] = responder
-    assert network.run("dns-service-discovery").output == (
-        "\n  6053/tcp esphomelib\n    version=2026.12.2\n    Address=10.98.0.2"
-        "\n  8123/tcp home-assistant\n    location_name=Dom\n    version=2026.12.3\n    Address=10.98.0.2")
+    assert network.run("dns-service-discovery").data == {
+        "6053/tcp esphomelib": {"ipv4": "10.98.0.2", "name": "kuchnia", "TXT": ["version=2026.12.2"]},
+        "8123/tcp home-assistant": {"ipv4": "10.98.0.2", "name": "Dom", "hostname": "homeassistant",
+                                    "TXT": ["location_name=Dom", "version=2026.12.3"]}}
+
+
+def _records(*records):
+    """Odpowiedź mDNS: (nazwa, rodzaj, dane)."""
+    def name(text):
+        return b"".join(bytes([len(part)]) + part.encode() for part in text.split(".")) + b"\0"
+
+    body = b""
+    for owner, kind, value in records:
+        value = {PTR: name, A: lambda ip: bytes(map(int, ip.split("."))),
+                 SRV: lambda place: struct.pack(">HHH", 0, 0, place[0]) + name(place[1]),
+                 TXT: lambda text: bytes([len(text)]) + text.encode()}[kind](value)
+        body += name(owner) + struct.pack(">HHIH", kind, 1, 60, len(value)) + value
+    return struct.pack(">6H", 0x7079, 0x8400, 0, len(records), 0, 0) + body
+
+
+def test_dns_service_discovery_of_several_devices(network):
+    """Serwer pośredniczący ogłasza cudze usługi. nmap pokazuje z nich tylko pierwszą."""
+    web, info = "_http._tcp.local", "_device-info._tcp.local"
+
+    async def responder(say, listen):
+        question = await listen()
+        if b"_services" in question:
+            await say(_records(*(("_services._dns-sd._udp.local", PTR, one) for one in (info, web, "zle"))))
+        elif b"_http" in question:
+            await say(_records(
+                (web, PTR, f"Drukarka.{web}"), (web, PTR, f"Kamera.{web}"),
+                (f"Drukarka.{web}", SRV, (80, "druk.local")), (f"Kamera.{web}", SRV, (80, "kam.local")),
+                ("druk.local", A, "10.0.0.8"), ("kam.local", A, "10.0.0.9")))
+        else:
+            await say(_records((info, PTR, f"nas.{info}"), (f"nas.{info}", TXT, "model=RackMac")))
+
+    network.udp[5353] = responder
+    assert network.run("dns-service-discovery").data == {
+        "80/tcp http": {"ipv4": "10.0.0.8", "name": "Drukarka", "hostname": "druk"},
+        "80/tcp http (Kamera)": {"ipv4": "10.0.0.9", "name": "Kamera", "hostname": "kam"},
+        "Device Information": {"name": "nas", "TXT": ["model=RackMac"]}}
 
 
 @pytest.mark.parametrize("answer", [_dns_answer(0x8400), b"smieci", SERVICES[:40]])
@@ -900,8 +964,9 @@ def test_dns_service_discovery_without_services(network, answer):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("answer", [b"", b"\0" * 300, b"\xff" * 300, b"HTTP/1.1 200 OK\r\n\r\n", b"220 \r\n" * 50,
-                                    "żółw\n".encode() * 50, b"\x16\x03\x01\0\x05abcde"])
+@pytest.mark.parametrize("answer", [
+    b"", b"\0" * 300, b"\xff" * 300, b"HTTP/1.1 200 OK\r\n\r\n", b"220 \r\n" * 50, "żółw\n".encode() * 50,
+    b"\x16\x03\x01\0\x05abcde"], ids=["nic", "zera", "jedynki", "http", "220", "tekst", "tls"])
 def test_nonsense_never_breaks_a_script(network, monkeypatch, answer):
     monkeypatch.setattr("pynmap.scripting._UDP_WAITS_S", (0.02,))
     monkeypatch.setattr("pynmap.script_engine.ANSWER_TIMEOUT_S", 0.05)

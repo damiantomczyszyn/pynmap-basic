@@ -45,8 +45,9 @@ def text(certificate, verbose):
     lines += [f"Not valid before: {moment(certificate.not_before)}",
               f"Not valid after:  {moment(certificate.not_after)}"]
     if verbose:
-        lines += [f"MD5:   {grouped(certificate.digest('md5'))}",
-                  f"SHA-1: {grouped(certificate.digest('sha1'))}"]
+        lines += [f"MD5:     {grouped(certificate.digest('md5'))}",
+                  f"SHA-1:   {grouped(certificate.digest('sha1'))}",
+                  f"SHA-256: {grouped(certificate.digest('sha256'))}"]
     if verbose > 1:
         lines.append(certificate.pem)
     return "\n".join(lines)
@@ -68,6 +69,7 @@ def data(certificate):
                      "notAfter": moment(certificate.not_after)},
         "md5": certificate.digest("md5"),
         "sha1": certificate.digest("sha1"),
+        "sha256": certificate.digest("sha256"),
         "pem": certificate.pem,
     }
 
@@ -77,4 +79,4 @@ def moment(time):
 
 
 def grouped(digest):
-    return ":".join(digest[n:n + 4] for n in range(0, len(digest), 4))
+    return " ".join(digest[n:n + 4] for n in range(0, len(digest), 4))

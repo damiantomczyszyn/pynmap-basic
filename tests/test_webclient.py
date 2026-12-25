@@ -109,7 +109,7 @@ def test_body(answer, body):
 
 def test_answer_to_head_has_no_body():
     """Content-Length mówi, ile by było. Czekanie na treść trwałoby do końca limitu."""
-    web = Web({"/": "x", "HEAD /": b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n"})
+    web = Web({"/": "x", "HEAD /": b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\nto nie tresc"})
     assert asyncio.run(Site(web).request("HEAD")).body == b""
 
 
@@ -148,13 +148,13 @@ def test_redirect_on_the_same_server(target):
 
 
 @pytest.mark.parametrize("target", [
-    "http://obcy.lan/", "https://kamera.lan/", "http://kamera.lan:8080/", "ftp://kamera.lan/",
-    "http://kamera.lan@obcy.lan/", "http://ja@kamera.lan/", "http://kamera.lan:99999/",
-    "http://[zepsuty/", "javascript:alert(1)", "/", "",
+    "http://obcy.lan/x", "https://kamera.lan/x", "http://kamera.lan:8080/x", "ftp://kamera.lan/x",
+    "http://kamera.lan@obcy.lan/x", "http://ja@kamera.lan/x", "http://kamera.lan:99999/x",
+    "http://[zepsuty/x", "javascript:alert(1)", "/", "",
 ])
 def test_redirect_we_do_not_follow(target):
     """Obcego serwera nikt nie kazał skanować. Dokąd nas wysyłano, wiadomo z `redirects`."""
-    web = Web({"/": page(status="301 Moved Permanently", Location=target)})
+    web = Web({"/": page(status="301 Moved Permanently", Location=target), "/x": "tu nie zaglądamy"})
     answer = asyncio.run(Site(web).get())
     assert answer.status == 301 and web.asked == ["GET /"]
     assert answer.redirects == ([target] if target else [])
@@ -318,7 +318,8 @@ def test_endless_chunk():
 
 
 @pytest.mark.parametrize("answer", [
-    b"HTTP/1.1 200 OK\r\n" + b"X: y\r\n" * 5000, b"HTTP/1.1 200 OK\r\nX: " + b"y" * 200_000])
+    b"HTTP/1.1 200 OK\r\n" + b"X: y\r\n" * 5000 + b"\r\n", b"HTTP/1.1 200 OK\r\nX: " + b"y" * 200_000,
+], ids=["dużo", "długi"])
 def test_endless_headers(answer):
     with pytest.raises(NoAnswer):
         _get(answer, tls=False)

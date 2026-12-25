@@ -5,7 +5,7 @@ Jeśli broker wpuszcza bez hasła, widać wszystko, co wysyłają czujniki, a zw
 się też włączać nimi światło. Słucha 5 s albo do 100 wiadomości.
 
 Argumenty: mqtt-subscribe.topic (domyślnie {$SYS/#,#}), .username, .password,
-.listen-time (sekundy) i .listen-msgs.
+.listen-time (np. 30s) i .listen-msgs.
 """
 
 import asyncio
@@ -23,7 +23,7 @@ REFUSALS = {4: "Bad username or password", 5: "Not authorized"}
 
 async def action(host, port, net):
     topics = net.arg("topic", ["$SYS/#", "#"])
-    seconds, messages = float(net.arg("listen-time", 5)), int(net.arg("listen-msgs", 100))
+    seconds, messages = net.seconds("listen-time", 5), int(net.arg("listen-msgs", 100))
     async with net.connect() as connection:
         await connection.send(greeting(net.arg("username"), net.arg("password")))
         kind, _flags, body = await packet(connection)

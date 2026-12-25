@@ -56,7 +56,7 @@ def test_error_code():
     _answer(b"\x01a\xc0\x0c", A, b"\1\2\3\4"),             # pętla, która po drodze rośnie
     _answer(b"\0", A, b"\1\2\3"),                         # adres z trzech bajtów
     _answer(b"\0", SRV, b"\0\0"),
-])
+], ids=lambda message: f"{len(message)} B")
 def test_garbage(message):
     with pytest.raises(NoAnswer):
         parse(message)

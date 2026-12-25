@@ -12,10 +12,13 @@ CATEGORIES = ("default", "discovery", "safe")
 
 portrule = can_encrypt
 
+# Nazwy z rejestru IANA (TLS ALPN Protocol IDs) i jedna z gRPC
 PROTOCOLS = [
-    "h2", "http/1.1", "http/1.0", "http/0.9", "spdy/3", "spdy/2", "spdy/1", "mqtt", "imap", "pop3",
-    "ftp", "smb", "irc", "nntp", "xmpp-client", "xmpp-server", "coap", "dot", "acme-tls/1",
-    "stun.turn", "webrtc", "managesieve", "ntske/1", "postgresql", "grpc-exp",
+    "h2", "http/1.1", "http/1.0", "http/0.9", "h3", "h2c", "spdy/3", "spdy/2", "spdy/1", "mqtt",
+    "imap", "pop3", "managesieve", "ftp", "smb", "irc", "nntp", "nnsp", "xmpp-client", "xmpp-server",
+    "sip/2", "coap", "co", "dot", "doq", "acme-tls/1", "stun.turn", "stun.nat-discovery", "webrtc",
+    "c-webrtc", "ntske/1", "sunrpc", "postgresql", "tds/8.0", "radius/1.0", "radius/1.1", "dicom",
+    "grpc-exp",
 ]
 
 

@@ -21,7 +21,7 @@ _EPOCH = datetime(1601, 1, 1, tzinfo=timezone.utc)          # od tego roku liczy
 
 
 class Negotiated(NamedTuple):
-    dialect: str                       # np. "3:1:1"
+    dialect: str                       # np. "3.1.1"
     security_mode: int                 # bity: 1 = podpisywanie włączone, 2 = wymagane
     system_time: datetime | None
     boot_time: datetime | None
@@ -55,7 +55,7 @@ async def negotiate(net: Net, port: int) -> Negotiated:
         raise NoAnswer("to nie SMB 2")
     _size, mode, dialect = struct.unpack_from("<HHH", answer, 64)
     system_time, boot_time = struct.unpack_from("<QQ", answer, 64 + 40)
-    return Negotiated(":".join(f"{dialect:03x}"), mode, _time(system_time), _time(boot_time))
+    return Negotiated(".".join(f"{dialect:03x}"), mode, _time(system_time), _time(boot_time))
 
 
 def _netbios_name(name: bytes, kind: int) -> bytes:

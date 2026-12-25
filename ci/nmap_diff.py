@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import concurrent.futures
 import contextlib
+import functools
 import json
 import os
 import re
@@ -319,8 +320,9 @@ def read_report(path: Path, what: str) -> dict:
     if what == "scripts":
         owners = [(f"{port.get('portid')}/{port.get('protocol')}", port) for port in root.iter("port")]
         owners += [("host", found) for found in root.iter("hostscript")]
-        return {name: {script.get("id"): _script(script) for script in owner.findall("script")}
-                for name, owner in owners}
+        skipped = NEWER_FORMAT if nmap_version() < (7, 98) else set()
+        return {name: {script.get("id"): _script(script) for script in owner.findall("script")
+                       if script.get("id") not in skipped} for name, owner in owners}
     result = {}
     for host in root.findall("host"):
         address = next(a.get("addr") for a in host.findall("address") if "ip" in a.get("addrtype"))
@@ -374,6 +376,11 @@ def _service(port: ET.Element) -> dict:
                     "cpe": " ".join(cpe.text for cpe in service.findall("cpe"))}
 
 
+@functools.cache
+def nmap_version() -> tuple[int, ...]:
+    return tuple(map(int, re.search(r"version (\d+)\.(\d+)", sh("nmap", "--version").stdout).groups()))
+
+
 def _script(script: ET.Element) -> dict:
     """Tekst i dane skryptu, bez tego, co świadomie robimy inaczej."""
     def data(element: ET.Element) -> list:
@@ -385,9 +392,12 @@ def _script(script: ET.Element) -> dict:
     def known_difference(element: ET.Element) -> bool:
         # z rozszerzeń certyfikatu pokazujemy tylko nazwy, dla których go wydano
         name = element.findtext("elem[@key='name']", "")
-        return name.startswith("X509v3") and "Alternative" not in name or element.get("key") == "sha256"
+        return name.startswith("X509v3") and "Alternative" not in name
 
-    return {"tekst": script.get("output").replace("\r", "").rstrip(), "dane": data(script)}
+    found = {"tekst": script.get("output").replace("\r", "").rstrip(), "dane": data(script)}
+    if script.get("id") == "ssh-hostkey":                    # skrót SHA-256 dodajemy od siebie
+        found["dane"] = [(None, [item for item in key if item[0] != "sha256"]) for _, key in found["dane"]]
+    return found
 
 
 def forget_extra_data(nmap: dict, pynmap: dict) -> None:
@@ -483,14 +493,15 @@ UDP_SERVICES = ",".join(
 # 6 s czekania na baner to większość czasu, więc pytamy o wiele portów naraz
 VERSIONS = "-sV -T5 --min-parallelism 100"
 
-# Tylko skrypty, które mają i nmap, i my. Bez upnp-info: ten z nmapa 7.94 nie pobiera opisu
-# urządzenia, bo szuka w adresie znaku końca wiersza, który sam wcześniej usunął.
+# Wszystkie skrypty, które mają i nmap, i my
 SCRIPTS = ("http-title,http-methods,http-robots.txt,http-auth,http-cookie-flags,http-generator,"
            "http-headers,ssl-cert,tls-alpn,ssh-hostkey,ftp-anon,smtp-commands,redis-info,vnc-info,"
-           "mqtt-subscribe,smb2-security-mode,smb2-time")
-UDP_SCRIPTS = "snmp-sysdescr,dns-recursion,nbstat,dns-service-discovery"
+           "mqtt-subscribe,smb2-security-mode,smb2-time,banner")
+UDP_SCRIPTS = "snmp-sysdescr,dns-recursion,nbstat,dns-service-discovery,upnp-info"
+# Te cztery od nmapa 7.98 układają wynik inaczej, a my naśladujemy nowszą wersję
+NEWER_FORMAT = {"ssl-cert", "smb2-security-mode", "dns-service-discovery", "upnp-info"}
 SCRIPT_PORTS = "21,22,25,80,143,443,445,1883,5900,6379,8000,8008,8080"
-SCRIPT_ARGS = "mqtt-subscribe.listen-msgs=1"
+SCRIPT_ARGS = "mqtt-subscribe.listen-msgs=1,banner.timeout=2s"
 
 SCENARIOS = [
     Scenario("syn", f"-sS {WIDE}"),

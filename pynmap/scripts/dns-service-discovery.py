@@ -27,10 +27,12 @@ async def action(host, port, net):
     answers = await asyncio.gather(*(ask(net, name) for name in names), return_exceptions=True)
     found = [entry for name, answer in zip(names, answers, strict=True)
              if not isinstance(answer, Exception) for entry in describe(name, answer)]
-    lines = []
-    for _port, title, details in sorted(found, key=lambda entry: entry[:2]):
-        lines += [f"  {title}", *(f"    {detail}" for detail in details)]
-    return "\n" + "\n".join(lines) if lines else None
+    result = {}
+    for _number, title, details in sorted(found, key=lambda entry: entry[:2]):
+        if title in result:                              # to samo na tym samym porcie: dwie nazwy
+            title += f" ({details['name']})"
+        result[title] = details
+    return result
 
 
 async def ask(net, name):
@@ -39,15 +41,21 @@ async def ask(net, name):
 
 def describe(service, answer):
     """(port, tytuł, szczegóły) każdego urządzenia, które ogłasza tę usługę."""
-    texts = {record.name: record.data for record in answer.of(TXT)}
-    addresses = [record.data for record in (*answer.of(A), *answer.of(AAAA))]
-    address = [f"Address={' '.join(addresses)}"] if addresses else []
-    if service == DEVICE_INFO:                           # to nie usługa, więc na końcu listy
-        details = [text for part in texts.values() for text in part if text]
-        yield 65536, "Device Information", details + address
-        return
     kind, protocol = SERVICE.match(service).groups()
-    for record in answer.of(SRV):
-        number, _target = record.data
-        details = [text for text in texts.get(record.name, ()) if text]
-        yield number, f"{number}/{protocol} {kind}", details + address
+    places = {record.name: record.data for record in answer.of(SRV)}
+    texts = {record.name: [text for text in record.data if text] for record in answer.of(TXT)}
+    for name in dict.fromkeys(record.data for record in answer.of(PTR)):
+        number, target = places.get(name, (65536, ""))       # bez portu: na końcu listy
+        title = f"{number}/{protocol} {kind}" if name in places else service
+        own_name, hostname = name.removesuffix(f".{service}"), target.removesuffix(".local")
+        yield number, "Device Information" if service == DEVICE_INFO else title, {
+            "ipv4": address(answer.of(A), target), "ipv6": address(answer.of(AAAA), target),
+            "name": own_name, "hostname": hostname if hostname != own_name and hostname else None,
+            "TXT": texts.get(name) or None,
+        }
+
+
+def address(records, target):
+    """Adres hosta z usługą. Gdy go nie ma, pierwszy, jaki podał serwer."""
+    known = {record.name: record.data for record in reversed(records)}
+    return known.get(target, records[0].data if records else None)

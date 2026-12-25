@@ -58,14 +58,15 @@ def _with_time(tag, text):
         body[1].raw, body[2].raw)
 
 
-@pytest.mark.parametrize("tag, text, year", [
-    (0x17, b"991231235959Z", 1999), (0x17, b"491231235959Z", 2049), (0x17, b"5001010000Z", 1950),
-    (0x18, b"99991231235959Z", 9999), (0x18, b"20300101000000Z", 2030),
+@pytest.mark.parametrize("tag, text, date", [
+    (0x17, b"991231235959Z", "1999-12-31 23:59:59"), (0x17, b"491231235959Z", "2049-12-31 23:59:59"),
+    (0x17, b"5001011230Z", "1950-01-01 12:30:00"), (0x18, b"99991231235959Z", "9999-12-31 23:59:59"),
+    (0x18, b"203001021530Z", "2030-01-02 15:30:00"),
 ])
-def test_dates(tag, text, year):
+def test_dates(tag, text, date):
     """Dwucyfrowy rok od 50 to XX wiek; sekund może nie być."""
     found = parse_certificate(_with_time(tag, text))
-    assert (found.not_before.year, found.not_after.year) == (year, year)
+    assert str(found.not_before) == str(found.not_after) == date + "+00:00"
 
 
 @pytest.mark.parametrize("text", [b"", b"Z", b"261332000000Z", b"000000000000Z", b"wczoraj", b"\xff" * 9])
@@ -78,7 +79,7 @@ def test_date_that_makes_no_sense(text):
     b"", b"\x30", b"\x30\x03abc", b"HTTP/1.1 200 OK", bytes(100), b"\x30\x80" + bytes(50),
     asn1.encode(0x30), asn1.encode(0x30, asn1.encode(0x30), asn1.encode(0x30), asn1.encode(3)),
     *(certificate("rsa.pem")[:size] for size in range(1, 800, 97)),
-])
+], ids=lambda der: f"{len(der)} B")
 def test_not_a_certificate(der):
     with pytest.raises(NoAnswer):
         parse_certificate(der)

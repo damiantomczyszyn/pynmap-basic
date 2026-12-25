@@ -341,9 +341,15 @@ class RawScanner(UltraScan):
                 except OSError:
                     break   # zwykle BlockingIOError: bufor opróżniony
                 now = clock()
-                if self.opts.trace:
+                if self.opts.trace and not self._is_foreign(data):
                     self.opts.trace.packet(RECEIVED, data)
                 key.data(data, now)
+
+    def _is_foreign(self, data: bytes) -> bool:
+        """Segment z cudzej rozmowy, której port przypadkiem mieści się w naszym zakresie."""
+        ip = parse_ip_header(data)
+        return (ip is not None and ip.proto == socket.IPPROTO_TCP
+                and self._host_at(ip.src) is None)
 
     def _probes_to(self, host: HostScanStats, port: int) -> list[Probe]:
         """Sondy TCP do danego portu, na które może przyjść odpowiedź."""

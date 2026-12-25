@@ -35,7 +35,9 @@ PAGE = b"""<html><head><title>Kamera na ganku</title>
 ROBOTS = "User-agent: *\n" + "".join(f"Disallow: /katalog/{n}\n" for n in range(20))
 DEVICE = b"""<root><device><deviceType>router</deviceType><friendlyName>Brama</friendlyName>
 <manufacturer>Fabryka</manufacturer><modelDescription>Router domowy</modelDescription>
-<modelName>R1</modelName><modelNumber>1.2</modelNumber><UDN>uuid:1</UDN></device></root>"""
+<modelName>R1</modelName><modelNumber>1.2</modelNumber><UDN>uuid:1f-2a</UDN>
+<deviceList><device><deviceType>wan</deviceType><friendlyName>Internet</friendlyName>
+<UDN>uuid:3c-4d</UDN></device></deviceList></device></root>"""
 COOKIES = [("Set-Cookie", "PHPSESSID=abc; path=/"), ("Set-Cookie", "motyw=ciemny")]
 SITES = {
     80: {"/": ("200 OK", COOKIES, PAGE), "/robots.txt": ("200 OK", [], ROBOTS.encode()),
@@ -241,7 +243,8 @@ def nbstat(data: bytes) -> bytes:
 
 def ssdp(_data: bytes) -> bytes:
     return (f"HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=100\r\nLOCATION: http://{ADDRESS}:80/opis.xml\r\n"
-            "SERVER: Linux/6.1 UPnP/1.0 gniazdko/1.0\r\nST: upnp:rootdevice\r\n\r\n").encode()
+            "SERVER: Linux/6.1 UPnP/1.0 gniazdko/1.0\r\nUSN: uuid:1f-2a::upnp:rootdevice\r\n"
+            "ST: upnp:rootdevice\r\n\r\n").encode()
 
 
 def mdns(data: bytes) -> bytes:

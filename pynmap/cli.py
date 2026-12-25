@@ -40,7 +40,7 @@ from .scan_raw import RawSocketError, check_raw_access
 from .services import ServiceDB, ServiceDBError
 from .session import Plan, run
 from .targets import TargetSpecError, iter_targets, read_target_file
-from .timing import TIMING_TEMPLATES, TimingTemplate
+from .timing import TIMING_TEMPLATES, TimingTemplate, seconds
 from .trace import PacketTrace
 
 if TYPE_CHECKING:
@@ -50,8 +50,6 @@ if TYPE_CHECKING:
 DEFAULT_TOP_PORTS = 1000
 DEFAULT_INTENSITY = 7            # -sV; --version-light to 2, --version-all to 9
 FAST_TOP_PORTS = 100        # -F
-
-_TIME_RE = re.compile(r"^(\d+(?:\.\d+)?)(ms|s|m|h)?$", re.IGNORECASE)
 
 # Opcje nmapa, których tu nie ma. Kto przychodzi od nmapa, ma się dowiedzieć,
 # czego brakuje, a nie tylko, że argument jest nieznany.
@@ -80,18 +78,10 @@ _UNSUPPORTED = {
 
 
 def parse_time(value: str) -> float:
-    """
-    Parsuje czas w notacji nmapa: 500ms, 30s, 5m, 2h (goła liczba = sekundy).
-    """
-    match = _TIME_RE.match(value.strip())
-    if not match:
-        raise argparse.ArgumentTypeError(
-            f"Niepoprawny czas: '{value}' (użyj np. 500ms, 30s, 5m, 2h)"
-        )
-    amount = float(match.group(1))
-    unit = (match.group(2) or "s").lower()
-    factors = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}
-    return amount * factors[unit]
+    try:
+        return seconds(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def _positive_time(value: str) -> float:

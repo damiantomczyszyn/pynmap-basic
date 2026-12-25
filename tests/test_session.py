@@ -1,6 +1,7 @@
 """Testy przebiegu skanu: kolejność etapów, grupy hostów, przerwanie."""
 
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -286,21 +287,21 @@ def test_interrupted_port_scan_does_not_start_version_detection(two_scans, monke
 
 
 def test_scripts_run_after_version_detection_and_share_its_time_limit(two_scans, monkeypatch):
-    seen = []
+    seen, now = [], [100.0]
+    monkeypatch.setattr(session, "time", SimpleNamespace(monotonic=lambda: now[0], time=time.time))
 
     def stage(name, takes):
         def run_stage(reports, _opts, options):
-            seen.append((name, options, round(reports[0].elapsed_s, 1)))
-            time.sleep(takes)
+            seen.append((name, options, reports[0].elapsed_s))
+            now[0] += takes
 
         return run_stage
 
-    monkeypatch.setattr(service_scan, "service_scan", stage("wersje", 0.2))
-    monkeypatch.setattr(script_engine, "script_scan", stage("skrypty", 0.1))
+    monkeypatch.setattr(service_scan, "service_scan", stage("wersje", 7.0))
+    monkeypatch.setattr(script_engine, "script_scan", stage("skrypty", 5.0))
     report, = run(iter_targets(["10.0.0.2"]), OPTS, _plan(SYN, ping=False, version="w", scripts="s"))
-    ports = seen[0][2]                               # tyle trwał skan portów
-    assert seen == [("wersje", "w", ports), ("skrypty", "s", round(ports + 0.2, 1))]
-    assert report.elapsed_s > ports + 0.25           # zegar Windowsa skacze co 16 ms
+    assert seen == [("wersje", "w", 2.0), ("skrypty", "s", 9.0)]          # skan portów trwał 2 s
+    assert report.elapsed_s == 14.0
 
 
 def test_interrupted_scripts_still_show_the_ports(two_scans, monkeypatch):

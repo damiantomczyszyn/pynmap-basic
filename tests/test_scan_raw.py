@@ -11,6 +11,7 @@ import errno
 import random
 import socket
 import struct
+from types import SimpleNamespace
 
 import pytest
 
@@ -222,6 +223,25 @@ def test_reply_is_credited_to_the_try_it_answers(source_port):
     assert host.portlist.get(80).rtt_us == pytest.approx(500_000, rel=0.01)
 
 
+def test_trace_shows_only_our_conversations():
+    """Filtr w jądrze patrzy na port docelowy, a ten może się powtórzyć w cudzej rozmowie."""
+    shown = []
+    scanner, _host = _scanner(trace=SimpleNamespace(packet=lambda _direction, data: shown.append(data)))
+    ours, foreign = _tcp(80, 40000, SYN | ACK), _tcp(80, 40000, ACK, src=ROUTER)
+    error = build_ip_header(ROUTER, MY, 8, socket.IPPROTO_ICMP) + b"\3\1" + bytes(6)
+    waiting = [error, ours, foreign]
+
+    def recv(_size):
+        if not waiting:
+            raise BlockingIOError
+        return waiting.pop()
+
+    key = SimpleNamespace(fileobj=SimpleNamespace(recv=recv), data=lambda _data, _now: None)
+    scanner._selector = SimpleNamespace(select=lambda _timeout: [(key, 1)])
+    scanner._poll(0)
+    assert shown == [ours, error]
+
+
 @pytest.mark.parametrize("garbage", [b"", b"\x45", b"\x60" + b"\0" * 60, b"\x45" + b"\0" * 19])
 def test_malformed_packets_are_ignored(garbage):
     scanner, host = _scanner()
@@ -399,7 +419,9 @@ def test_scanner_sockets_are_filtered(listener):
         with socket.create_connection(("127.0.0.1", listener)):
             pass
         with pytest.raises(BlockingIOError):
-            scanner._tcp_sock.recv(4096)
+            while True:                       # inne programy też mogą akurat używać localhost
+                segment = parse_tcp_header(scanner._tcp_sock.recv(4096)[20:])
+                assert listener not in (segment.sport, segment.dport)
     finally:
         scanner._close_sockets()
 

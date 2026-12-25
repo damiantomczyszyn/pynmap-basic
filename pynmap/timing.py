@@ -14,6 +14,7 @@ Jednostki: wszystko wewnętrznie w mikrosekundach (jak w nmapie).
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from .constants import (
@@ -358,3 +359,14 @@ class UltraTimingVals:
         self.ssthresh = int(max(in_flight / perf.group_drop_ssthresh_divisor, 2))
         self.last_drop = now
         return True
+
+
+_DURATION = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m|h)?", re.IGNORECASE)
+
+
+def seconds(text: str) -> float:
+    """Czas w zapisie nmapa: 500ms, 30s, 5m, 2h; sama liczba to sekundy."""
+    match = _DURATION.fullmatch(text.strip())
+    if not match:
+        raise ValueError(f"Niepoprawny czas: '{text}' (użyj np. 500ms, 30s, 5m, 2h)")
+    return float(match[1]) * {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}[(match[2] or "s").lower()]

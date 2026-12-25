@@ -34,6 +34,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 
 from .links import Connection, NoAnswer, Silence
+from .timing import seconds
 from .webclient import MAX_REDIRECTS, Response, Website
 
 __all__ = [
@@ -161,6 +162,10 @@ class Net:
         Wartość z --script-args. Najpierw szuka `skrypt.nazwa`, potem samej `nazwa`.
         """
         return self._arguments.get(f"{self.script}.{name}", self._arguments.get(name, default))
+
+    def seconds(self, name: str, default: float) -> float:
+        """Argument, który jest czasem: 500ms, 30s, 5m albo sama liczba sekund."""
+        return seconds(str(self.arg(name, default)))
 
     @asynccontextmanager
     async def connect(
