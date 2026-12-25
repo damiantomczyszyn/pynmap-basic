@@ -84,8 +84,8 @@ a wbudowana dopisuje w nawiasie, co stoi za serwerem:
 
 ## Własne urządzenie, krok po kroku
 
-Załóżmy, że ESP32 słucha na porcie 5000 i po połączeniu wysyła wiersz
-`CZUJNIK v1.4 sypialnia`, a drugie ma stronę WWW na 5080.
+Załóżmy, że ESP32 na porcie 5000 po połączeniu wysyła wiersz
+`CZUJNIK v1.4 sypialnia`, a na 5080 ma stronę WWW.
 
 **1. Sprawdź, co widać.** Odpowiedzi, której nikt nie rozpoznał, program nie
 wyrzuca, tylko pokazuje w postaci gotowej do wklejenia do wzorca:
@@ -104,11 +104,11 @@ Odpowiedzi, których baza wzorców nie zna:
 **2. Zapisz wzorce**, na przykład w `moje-urzadzenia.txt`:
 
 ```
-# Urządzenie, które przedstawia się samo
+# Port, na którym urządzenie przedstawia się samo
 Probe TCP NULL q||
 match czujnik m|^CZUJNIK v([\d.]+) (\w+)| p/Mój czujnik/ v/$1/ i/$2/ d/ESP32 device/
 
-# Urządzenie ze stroną WWW
+# Strona WWW
 Probe TCP GetRequest q|GET / HTTP/1.0\r\n\r\n|
 match http m|^HTTP/1\.[01] 200 .*<title>Stacja pogody ([\d.]+)|s p/Stacja pogody/ v/$1/ d/ESP32 device/
 ```
