@@ -380,7 +380,7 @@ class HostScanStats:
         self.probes_sent = 0
         self.replies_received = 0
         self.timed_out = False
-        # ustawiane przez skany surowe (adres źródłowy wybrany dla tej trasy)
+        # adres źródłowy wybrany dla tej trasy (skany surowe, a w zwykłych -S i -g)
         self.source_ip: str | None = None
         # powód pominięcia hosta (np. brak IPv6 w jądrze) — gdy jest
         # ustawiony, host nie trafia do raportu jako przeskanowany

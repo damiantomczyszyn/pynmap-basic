@@ -241,6 +241,9 @@ class Scenario:
                 return [f"{program[-1]}: {problem}"], *[*times, 0.0][:2]
             reports.append(path)
         problems = differences(*(read_report(path, self.what) for path in reports))
+        if problems:      # np. "Skipping 198.18.99.2 (...)", czego w XML-u nie widać
+            problems += [f"pynmap: {line}" for line in (done.stdout + done.stderr).splitlines()
+                         if line.startswith(("Skipping", "Skan przerwany", "Uwaga", "pynmap:"))]
         problems += invalid_xml(reports[1])
         # Zapas na start interpretera i losową kolejność. Poprzedni silnik
         # potrzebował na skan "syn" ponad dwóch minut.

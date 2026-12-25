@@ -25,6 +25,7 @@ from .engine import (
     max_sockets_allowed,
 )
 from .targets import Target
+from .tcpip import get_source_address
 from .timing import ScanPerformanceVars
 
 # Chwilowy brak zasobów po naszej stronie. Nic nie mówi o porcie.
@@ -121,8 +122,22 @@ class SocketScanner(UltraScan):
         if self.opts.source_ip or self.opts.source_port:
             # wiele gniazd naraz ma wychodzić z tego samego portu źródłowego
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            any_address = "::" if host.target.is_ipv6 else "0.0.0.0"
-            sock.bind((self.opts.source_ip or any_address, self.opts.source_port or 0))
+            if host.source_ip is None:
+                host.source_ip = self.opts.source_ip or self._own_address(host.target)
+            sock.bind((host.source_ip, self.opts.source_port or 0))
+
+    @staticmethod
+    def _own_address(target: Target) -> str:
+        """
+        Adres, z którego i tak wyjdą pakiety do celu.
+
+        Port źródłowy zajmujemy tylko na nim. Na wszystkich adresach naraz
+        przeszkadzałby byle lokalny serwer DNS (-g 53 to najczęstsze użycie).
+        """
+        address = get_source_address(target.ip)
+        if address is None or address.startswith("fe80:"):   # ten wymaga numeru interfejsu
+            return "::" if target.is_ipv6 else "0.0.0.0"
+        return address
 
     @staticmethod
     def _sockaddr(target: Target, port: int):

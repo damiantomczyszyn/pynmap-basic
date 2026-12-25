@@ -90,6 +90,9 @@ def test_all_questions_go_out_at_once_from_one_port(udp_server, monkeypatch):
     monkeypatch.setattr(scan_udp, "payloads_for", lambda _port: (b"raz", b"dwa"))
     server = udp_server(lambda data: b"tak" if data == b"dwa" else b"nie wiem")
     assert _verdicts(_scan(server.port)) == {server.port: OPEN}
+    deadline = time.monotonic() + 2          # serwer zapisuje datagramy w swoim wątku
+    while len(server.received) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
     (first, port), (second, same_port) = server.received
     assert (first, second) == (b"raz", b"dwa")
     assert port == same_port
@@ -111,6 +114,21 @@ def test_source_port(udp_server, closed_udp_port):
     report = _scan(*ports, closed_udp_port, source_port=source)
     assert _verdicts(report) == {**dict.fromkeys(ports, OPEN), closed_udp_port: CLOSED}
     assert {port for server in servers for _data, port in server.received} == {source}
+
+
+def test_source_port_taken_on_another_address_does_not_matter(udp_server):
+    """Lokalny serwer DNS na 127.0.0.53 to nie powód, żeby -g 53 odmawiało."""
+    with socket.socket(type=socket.SOCK_DGRAM) as resolver:
+        try:
+            resolver.bind(("127.0.0.2", 0))
+        except OSError:
+            pytest.skip("ten system ma tylko 127.0.0.1")
+        server = udp_server()
+        source = resolver.getsockname()[1]
+        report = _scan(server.port, source_port=source)
+    assert report.skip_reason is None
+    assert _verdicts(report) == {server.port: OPEN}
+    assert server.received[0][1] == source
 
 
 def test_retry_with_a_fixed_source_port_replaces_the_first_try(udp_server, monkeypatch):
