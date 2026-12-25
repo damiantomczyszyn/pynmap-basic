@@ -1,13 +1,13 @@
 """--packet-trace: opisy pakietów. Wzorzec: nmap 7.94, porównywany też w ci/nmap_diff.py."""
 
 import errno
-import os
 import random
 import socket
 import struct
 
 import pytest
 
+from pynmap import tcpip
 from pynmap.cli import main
 from pynmap.constants import Reason, TcpFlags
 from pynmap.discovery import build_arp_request
@@ -22,6 +22,12 @@ from pynmap.trace import (
 )
 
 US, TARGET = "10.0.0.1", "10.0.0.2"
+
+
+@pytest.fixture(autouse=True)
+def packets_as_on_the_wire(monkeypatch):
+    """Na macOS wysyłany pakiet ma długość zapisaną odwrotnie, bo tak chce tamtejsze jądro."""
+    monkeypatch.setattr(tcpip, "_BSD_LENGTH_QUIRK", False)
 
 
 def _tcp(flags, mss=1460, **fields):
@@ -141,12 +147,11 @@ def trace():
 
 def test_connect(trace):
     shown, lines = trace
-    shown.connect("10.0.0.2", 80, errno.EINPROGRESS)
     shown.connect("fe80::1", 80, 0)
-    assert lines == [
-        f"CONN (1.2346s) TCP localhost > 10.0.0.2:80 => {os.strerror(errno.EINPROGRESS)}",
-        "CONN (1.2346s) TCP localhost > [fe80::1]:80 => Connected",
-    ]
+    shown.connect("10.0.0.2", 80, errno.ECONNREFUSED)
+    assert lines[0] == "CONN (1.2346s) TCP localhost > [fe80::1]:80 => Connected"
+    # tekst zależy od systemu: "Connection refused", na Windowsie z kropką
+    assert lines[1].startswith("CONN (1.2346s) TCP localhost > 10.0.0.2:80 => Connection refused")
 
 
 def test_datagram_and_its_icmp_error(trace):

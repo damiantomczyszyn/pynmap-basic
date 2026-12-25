@@ -189,9 +189,11 @@ def test_scan_without_progress_sleeps_longer():
 # ---------------------------------------------------------------------------
 
 
-def test_no_keyboard_without_a_terminal(monkeypatch):
-    with open(os.devnull) as nothing:
-        monkeypatch.setattr(sys, "stdin", nothing)
+def test_no_keyboard_without_a_terminal(monkeypatch, tmp_path):
+    path = tmp_path / "cele"
+    path.touch()
+    with path.open() as file:                        # pynmap ... < plik
+        monkeypatch.setattr(sys, "stdin", file)
         assert keyboard() is None
     monkeypatch.setattr(sys, "stdin", None)          # np. pythonw na Windowsie
     assert keyboard() is None

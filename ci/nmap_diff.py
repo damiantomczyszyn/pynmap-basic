@@ -328,9 +328,16 @@ def read_report(path: Path, what: str) -> dict:
 
 
 def trace_lines(output: str) -> dict:
-    """--packet-trace bez tego, co losowe: czasu, numerów i naszych portów. TTL losuje nmap."""
+    """
+    --packet-trace bez tego, co losowe: czasu, numerów i naszych portów. TTL losuje nmap.
+
+    Gniazdo ICMP słyszy też błędy wywołane przez scenariusze, które idą równolegle.
+    Nasza sonda SYN ma 44 bajty, więc błąd, który ją cytuje, ma ich 72.
+    """
     lines = {}
     for line in output.splitlines():
+        if line.startswith("RCVD") and " ICMP " in line and "iplen=72 " not in line:
+            continue
         if line.startswith(("SENT", "RCVD", "CONN")):
             line = re.sub(r"\(\d+\.\d+s\)", "", line)
             line = re.sub(r"\b(id|seq|ack)=\d+", r"\1=?", line)
