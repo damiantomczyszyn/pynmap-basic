@@ -24,6 +24,7 @@ import traceback
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
+from difflib import get_close_matches
 from fnmatch import fnmatchcase
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -140,9 +141,11 @@ def _from_disk(rule: str, available: list[Script]) -> list[Script]:
                 raise ScriptError(f"w katalogu '{rule}' nie ma skryptów (*.py)")
             return found
     known = sorted(set().union(*(script.categories for script in available)))
+    similar = get_close_matches(rule, [*known, *(script.id for script in available)], 1)
     raise ScriptError(
         f"'{rule}' nie pasuje do żadnego skryptu, kategorii ({', '.join(known)}), pliku ani "
-        "katalogu. Listę skryptów pokazuje --script-help all"
+        f"katalogu. {f'Może chodziło o {similar[0]}? ' if similar else ''}"
+        "Listę skryptów pokazuje --script-help all"
     )
 
 

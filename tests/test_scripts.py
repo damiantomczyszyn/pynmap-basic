@@ -262,8 +262,10 @@ SHELLY_1 = '{"type":"SHSW-25","mac":"5ecf7f1632e8","auth":true,"fw":"20230913-11
     (page("", "401 Unauthorized", WWW_Authenticate='Basic realm="shelly1-B929CC"'), SHELLY_1,
      "\n  Model: SHSW-25\n  Generation: 1\n  Firmware: 20230913-112003/v1.14.0-gcb84623"
      "\n  MAC address: 5E:CF:7F:16:32:E8"),
+    ("shelly", '{"mac":"A8032ABE54DC","gen":3,"auth_en":true}',
+     "\n  Generation: 3\n  MAC address: A8:03:2A:BE:54:DC"),
     ("Shelly to fajne urządzenia", "<html>nie ma</html>", None), ("shelly", '["mac"]', None),
-])
+], ids=["bez hasła", "pierwsza generacja", "z hasłem", "strona o Shelly", "nie ten JSON"])
 def test_shelly(network, root, info, output):
     result = _web(network, "shelly-info", {"/": root, "/shelly": info})
     assert (result and result.output) == output
@@ -559,7 +561,7 @@ def test_ftp_anon_without_passive_mode(network):
     [b"421 za duzo polaczen\r\n"]])
 def test_ftp_that_does_not_let_everybody_in(network, dialog):
     network.tcp[21] = _dialog(*dialog)
-    assert network.run("ftp-anon") is None
+    assert network.run("ftp-anon", args="ftp-anon.maxlist=0") is None
 
 
 def test_smtp_commands(network):
@@ -671,7 +673,8 @@ def test_redis_with_a_password(network):
 
 
 @pytest.mark.parametrize("answer", [
-    b"HTTP/1.1 400\r\n", b"*1\r\n*1\r\n*1\r\n", b"$-5\r\n", b"$99999999\r\n", b"*2\r\n$1\r\na\r\n$1\r\nb\r\n", b":5\r\n"])
+    b"HTTP/1.1 400\r\n", b"*1\r\n" * 5000, b"$-5\r\n", b"$99999999\r\n", b"*2\r\n$1\r\na\r\n$1\r\nb\r\n",
+    b":5\r\n"], ids=["http", "listy w listach", "ujemna", "ogromna", "lista", "liczba"])
 def test_something_else_than_redis(network, answer):
     network.tcp[6379] = _dialog(None, answer, then="koniec")
     result = network.run("redis-info")
@@ -696,7 +699,7 @@ def test_mqtt(network):
         await listen()
 
     network.tcp[1883] = broker
-    result = network.run("mqtt-subscribe", args="mqtt-subscribe.listen-msgs=6")
+    result = network.run("mqtt-subscribe", args="mqtt-subscribe.listen-msgs=5")
     assert result.data == {"Topics and their most recent payloads": {
         "dom/temp": "21.7", "dom/swiatlo": "ON", "dom/zdjecie": "\\xff\\xd8", "dlugi": "x" * 200}}
 
@@ -707,6 +710,19 @@ def test_mqtt_stops_listening_after_a_while(network):
     result = network.run("mqtt-subscribe", args="mqtt-subscribe.listen-time=200ms,mqtt-subscribe.topic=a")
     assert result.output == "\n  Topics and their most recent payloads: \n    a: 1"
     assert time.monotonic() - started < 2
+
+
+def test_mqtt_long_message(network):
+    """Od 128 bajtów długość zajmuje dwa bajty."""
+    async def broker(say, listen):
+        await listen()
+        await say(b"\x20\x02\0\0")
+        assert await listen() == b"\x82\xcd\x01" + b"\0\1\0\xc8" + b"x" * 200 + b"\0"
+        await say(_publish(b"a", b"1"))
+        await listen()
+
+    network.tcp[1883] = broker
+    assert network.run("mqtt-subscribe", args=f"topic={'x' * 200},listen-msgs=1")
 
 
 def test_mqtt_login(network):
@@ -775,6 +791,14 @@ def test_snmp_question(network):
     assert network.run("snmp-sysdescr", args="snmp-sysdescr.community=tajne")
 
 
+def test_snmp_that_refuses(network):
+    """noSuchName: odpowiedź jest, ale bez wartości."""
+    refusal = SNMP.replace(b"\x02\x01\x01\x02\x01\x00\x02\x01\x000Y", b"\x02\x01\x01\x02\x01\x02\x02\x01\x010Y")
+    assert refusal != SNMP
+    network.udp[161] = _dialog(None, refusal)
+    assert network.run("snmp-sysdescr") is None
+
+
 @pytest.mark.parametrize("ticks, text", [
     (0, "0.00s"), (1029, "10.29s"), (6000, "1m00.00s"), (131441, "21m54.41s"), (366000, "1h01m00.00s"),
     (8640000 * 3 + 5, "3d00h00m00.05s"),
@@ -815,6 +839,14 @@ def test_nbstat(network, mac, output):
         "Names:", "  TESTPC<00>           Flags: <unique><active>",
         "  TESTPC<20>           Flags: <unique><active>", "  DOM<00>              Flags: <group><active>",
         "  ALA<03>              Flags: <unique><active>"]
+
+
+def test_nbstat_without_a_file_server(network):
+    """Nazwę bierze z wpisu <00>, ale nie z grupy, która ma ten sam numer."""
+    answer = NBSTAT.replace(b"\x04TESTPC         \x00\x04\x00TESTPC         \x20\x04\x00",
+                            b"\x03TESTPC         \x00\x04\x00")
+    network.udp[137] = _dialog(None, answer + bytes(46))
+    assert network.run("nbstat").data["server_name"] == "TESTPC"
 
 
 @pytest.mark.parametrize("ports, runs", [
@@ -888,6 +920,7 @@ def test_upnp_in_the_default_set_does_not_download_the_description(network):
     network.udp[1900], network.tcp[8200] = _dialog(None, UPNP % b"10.0.0.5:8200"), Web({})
     result, = (one for port in network.scan("default").results for one in port.scripts if one.id == "upnp-info")
     assert list(result.data) == ["usn", "location", "server"]
+    assert 8200 not in dict(network.opened)
 
 
 # Dwie odpowiedzi biblioteki python-zeroconf, której używa Home Assistant

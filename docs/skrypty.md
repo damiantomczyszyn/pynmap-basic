@@ -43,12 +43,17 @@ Działa na każdym systemie i bez uprawnień większych, niż wymaga sam skan.
 ## Jak wybrać skrypty
 
 ```bash
-# strony WWW, certyfikaty i urządzenia w całej sieci domowej, także na Windowsie
-python3 -m pynmap -sT -F --open -T4 -sC 192.168.1.0/24
-
-# to, co widać tylko przez UDP: mDNS, UPnP, SNMP, NetBIOS
-python3 -m pynmap -sU -p 53,137,161,1900,5353 --open -sC 192.168.1.0/24
+# urządzenia w domu: strony WWW, Home Assistant, ESPHome, MQTT, dyski sieciowe
+python3 -m pynmap -sT -sC --open -T4 -p 22,80,443,445,1883,6053,8080,8123 192.168.1.0/24
 ```
+
+```bash
+# to, co widać tylko przez UDP: mDNS, UPnP, SNMP, NetBIOS
+python3 -m pynmap -sU -sC --open -T4 -p 53,137,161,1900,5353 192.168.1.0/24
+```
+
+Porty są wypisane, bo listy nmapa (`-F`, a także domyślny tysiąc) nie obejmują 1883,
+6053 ani 8123.
 
 | Opcja | Co uruchamia |
 |---|---|
@@ -222,7 +227,7 @@ Jedno pytanie i jedna odpowiedź, na przykład przez UDP, mieszczą się w wiers
 | `net.http_request(metoda, ścieżka, nagłówki, treść)` | dowolne zapytanie HTTP |
 | `net.connect()` | połączenie: `send`, `receive`, `read_line`, `read_until`, `read_exactly` |
 | `net.ask(pytanie)` | wyślij i odbierz jedną odpowiedź |
-| `net.arg("nazwa", domyślnie)` | wartość z `--script-args` |
+| `net.arg("nazwa", domyślnie)` | wartość z `--script-args`; `net.seconds(...)`, gdy to czas, np. `30s` |
 
 - Wynikiem może być tekst, słownik, lista albo para `(dane, tekst)`. `None` znaczy
   „nic ciekawego" i nic nie wypisuje.
@@ -250,6 +255,9 @@ wybrać, nawet z `--script-help`, żeby jego kod się wykonał.
   naprawdę się loguje.
 - **Nic nie zmieniamy.** Wbudowane skrypty czytają, a przez HTTP wysyłają tylko
   GET, HEAD i OPTIONS. nmap w `http-methods` próbuje też POST.
+- **OpenSSH się broni.** Od wersji 9.8 po kilkunastu połączeniach bez logowania
+  blokuje adres na kilkanaście sekund. Po kilku skanach pod rząd `ssh-hostkey` może
+  więc nic nie pokazać. Odczekaj minutę.
 - **Małe urządzenia.** Do jednego serwera WWW idą najwyżej dwa zapytania naraz, bo
   ESP8266 obsługuje ledwie kilka połączeń.
 - **`mqtt-subscribe`** słucha wszystkich tematów przez 5 sekund. U siebie to

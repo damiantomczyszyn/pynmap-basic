@@ -151,8 +151,8 @@ python3 -m pynmap -sT -p- 192.168.1.10
 # co działa na otwartych portach: program, wersja, urządzenie
 python3 -m pynmap -sT -sV 192.168.1.10
 
-# szczegóły: certyfikaty, strony WWW, Home Assistant, ESPHome, Shelly
-python3 -m pynmap -sT -sC 192.168.1.10
+# urządzenia w domu: strony WWW, Home Assistant, ESPHome, MQTT, dyski sieciowe
+python3 -m pynmap -sT -sC --open -T4 -p 22,80,443,445,1883,6053,8080,8123 192.168.1.0/24
 
 # usługi UDP: DNS, SNMP, mDNS, CoAP, KNX, żarówki i gniazdka Wi-Fi
 python3 -m pynmap -sU -F 192.168.1.10

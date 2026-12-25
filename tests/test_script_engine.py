@@ -159,6 +159,8 @@ def test_forced():
 @pytest.mark.parametrize("rules, message", [
     ("nieznany", r"'nieznany' nie pasuje do żadnego skryptu, kategorii \(auth, default, discovery, "
                  r"intrusive, safe\), pliku"),
+    ("htpp-title", r"katalogu\. Może chodziło o http-title\? Listę"), ("defualt", r"chodziło o default\?"),
+    ("nieznany", r"katalogu\. Listę skryptów"),
     ("default and", "niedokończone wyrażenie"), ("and default", "niedokończone wyrażenie"),
     ("not", "niedokończone"), ("(default", r"brakuje '\)'"), ("()", "niedokończone"),
     ("default auth", "nie rozumiem 'auth'"), ("default)", r"nie rozumiem '\)'"),

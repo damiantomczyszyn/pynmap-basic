@@ -9,8 +9,8 @@ więc różnice w kodzie wynikają z języka, a nie z projektu.
 |---|---|---|---|
 | **nmap** (oryginał) | C++ | ~17 000 w plikach o podobnym zakresie, ~59 000 w głównym katalogu | wszystko |
 | **`c_reference/connect_scan.c`** | C11 | 731 | `-sT`, jeden host, IPv4 |
-| **`pynmap/`** | Python 3.10+ | 7 059 w 35 modułach, 940 w 26 skryptach | [README](../README.md#użycie) |
-| z tego silnik `-sT` | | 1 581 | `engine`, `scan_connect`, `scan_socket`, `timing`, `ports`, `constants` |
+| **`pynmap/`** | Python 3.10+ | 7 062 w 35 modułach, 940 w 26 skryptach | [README](../README.md#użycie) |
+| z tego silnik `-sT` | | 1 632 | `engine`, `scan_connect`, `scan_socket`, `timing`, `ports`, `constants` |
 
 \* dla C i Pythona bez komentarzy, pustych linii i docstringów; dla nmapa
 wszystkie linie.
@@ -304,7 +304,7 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)               # module.action to zwykła funkcja
 ```
 
-Cały silnik (`script_engine.py`) ma 344 wiersze, razem z wybieraniem po
+Cały silnik (`script_engine.py`) ma 347 wierszy, razem z wybieraniem po
 kategoriach i wyrażeniach. Oba rozwiązania łączy jedno: skrypt może wszystko, co
 program. Lua dałoby się zamknąć w piaskownicy, ale nmap tego nie robi, a w Pythonie
 się nie da.
