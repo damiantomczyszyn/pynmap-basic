@@ -9,15 +9,15 @@ więc różnice w kodzie wynikają z języka, a nie z projektu.
 |---|---|---|---|
 | **nmap** (oryginał) | C++ | ~17 000 w plikach o podobnym zakresie, ~59 000 w głównym katalogu | wszystko |
 | **`c_reference/connect_scan.c`** | C11 | 731 | `-sT`, jeden host, IPv4 |
-| **`pynmap/`** | Python 3.10+ | 5 765 w 26 modułach | [README](../README.md#użycie) |
+| **`pynmap/`** | Python 3.10+ | 7 059 w 35 modułach, 940 w 26 skryptach | [README](../README.md#użycie) |
 | z tego silnik `-sT` | | 1 581 | `engine`, `scan_connect`, `scan_socket`, `timing`, `ports`, `constants` |
 
 \* dla C i Pythona bez komentarzy, pustych linii i docstringów; dla nmapa
 wszystkie linie.
 
 Wersji w Pythonie nie należy czytać jako „dwa razy dłuższa niż C". Obsługuje
-grupy hostów, IPv6, Windows, pingi czasowe, UDP, skany surowe i wykrywanie usług,
-a wersja w C żadnej z tych rzeczy.
+grupy hostów, IPv6, Windows, pingi czasowe, UDP, skany surowe, wykrywanie usług
+i skrypty, a wersja w C żadnej z tych rzeczy.
 
 ---
 
@@ -291,6 +291,27 @@ W Pythonie trudniej popełnić ten błąd, bo `sorted(self.results)` jest króts
 od podwójnej pętli. Biblioteka standardowa podsuwa rozwiązania o dobrej
 złożoności, a w C trzeba o nich pamiętać.
 
+### 2.10 Skrypty: wbudowany język czy ten sam
+
+C++ nie wczyta w trakcie działania kawałka C++, więc nmap wbudowuje interpreter
+Lua i tłumaczy między dwoma światami: 7500 wierszy w plikach `nse_*.cc` (gniazda,
+TLS, certyfikaty, stan skanu) i 1500 wierszy w `nse_main.lua`. W Pythonie
+interpreter już jest:
+
+```python
+spec = importlib.util.spec_from_loader(name, SourceFileLoader(name, str(path)))
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)               # module.action to zwykła funkcja
+```
+
+Cały silnik (`script_engine.py`) ma 344 wiersze, razem z wybieraniem po
+kategoriach i wyrażeniach. Oba rozwiązania łączy jedno: skrypt może wszystko, co
+program. Lua dałoby się zamknąć w piaskownicy, ale nmap tego nie robi, a w Pythonie
+się nie da.
+
+W obu językach skrypty czekają na sieć po kilkadziesiąt naraz w jednym wątku: tam
+to korutyny Lua, tu `asyncio`.
+
 ---
 
 ## 3. Ten sam błąd w obu językach
@@ -317,7 +338,7 @@ go to samo: licznik kolejnych porażek przy pustym zbiorze sond.
 | Funkcja | Dlaczego |
 |---|---|
 | SCTP, protokoły IP, idle scan, FTP bounce | niezrobione; jest 9 z 14 typów skanu portów |
-| system (`-O`), skrypty (NSE) | osobne, duże podsystemy |
+| system (`-O`) | osobny, duży podsystem |
 | skany surowe na Windowsie i macOS | trzeba Npcapa albo `/dev/bpf` |
 | IPv6 w skanach surowych | inny nagłówek i suma kontrolna |
 | fragmentacja, wabiki, fałszywy MAC | poza zakresem |

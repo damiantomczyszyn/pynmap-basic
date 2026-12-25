@@ -1,0 +1,285 @@
+# Skrypty (`-sC`, `--script`)
+
+`-sV` mówi, jaki program działa na porcie. Skrypty idą o krok dalej i pytają
+o szczegóły: czy strona ma hasło, do kiedy ważny jest certyfikat, co wysyłają
+czujniki przez MQTT. Prawdziwy Home Assistant i ESPHome w sieci testowej:
+
+```
+$ sudo python3 -m pynmap -sS -sU -n -p T:6053,8123,U:5353 -sC 10.98.0.2
+PORT     STATE SERVICE
+6053/tcp open  x11
+| esphome-info: 
+|   Name: kuchnia
+|   Friendly name: Czujnik w kuchni
+|   ESPHome version: 2026.12.2
+|   Board: host
+|   Manufacturer: Host
+|   Compiled: 2026-12-25 06:47:58 +0000
+|   MAC address: 98:35:69:AB:F6:79
+|   Encryption: no
+|_  WARNING: Anyone on the network can control this device without a password
+8123/tcp open  polipo
+| home-assistant-info: 
+|   Login methods: 
+|_    Home Assistant Local
+| http-robots.txt: 1 disallowed entry 
+|_/
+|_http-title: Home Assistant
+5353/udp open  zeroconf
+| dns-service-discovery: 
+|   8123/tcp home-assistant: 
+|     ipv4: 10.98.0.2
+|     name: Dom
+|     TXT: 
+|       location_name=Dom
+|       version=2026.2.3
+|_      internal_url=http://10.98.0.2:8123
+```
+
+Działa na każdym systemie i bez uprawnień większych, niż wymaga sam skan.
+
+---
+
+## Jak wybrać skrypty
+
+```bash
+# strony WWW, certyfikaty i urządzenia w całej sieci domowej, także na Windowsie
+python3 -m pynmap -sT -F --open -T4 -sC 192.168.1.0/24
+
+# to, co widać tylko przez UDP: mDNS, UPnP, SNMP, NetBIOS
+python3 -m pynmap -sU -p 53,137,161,1900,5353 --open -sC 192.168.1.0/24
+```
+
+| Opcja | Co uruchamia |
+|---|---|
+| `-sC` | zestaw domyślny |
+| `--script ssl-cert,ssh-hostkey` | te dwa |
+| `--script "http-*"` | wszystkie, których nazwa pasuje |
+| `--script "default and not http-*"` | wyrażenie: nazwy i kategorie, `and`, `or`, `not`, nawiasy |
+| `--script moj.py`, `--script katalog/` | własne pliki |
+| `-sC --script banner` | domyślne i jeszcze jeden |
+| `--script +banner` | plus: na wszystkich otwartych portach, bez patrzenia na numer |
+| `-A` | `-sV` i `-sC` razem |
+
+Skrypt sam wybiera porty. Bez `-sV` zgaduje po numerze, więc strony WWW na porcie
+7777 nie zauważy. Z `-sV` liczy się to, co usługa sama o sobie powiedziała.
+
+| Opcja | Do czego |
+|---|---|
+| `--script-help all` | opis i argumenty każdego skryptu |
+| `--script-args http-title.path=/panel` | argument dla jednego skryptu; samo `path=/panel` trafi do wszystkich |
+| `--script-args-file plik` | to samo z pliku, np. z hasłem |
+| `--script-trace` | każdy wysłany i odebrany bajt |
+| `--script-timeout 30s` | limit na jeden skrypt, domyślnie 2 minuty |
+
+Skrypt wybrany z nazwy mówi więcej niż w zestawie domyślnym, jakby było `-v`.
+Na przykład `--script ssl-cert` dodaje wystawcę, klucz i skróty certyfikatu.
+
+---
+
+## Co jest w zestawie
+
+Pogrubione należą do domyślnych (`-sC`).
+
+| Skrypt | Co mówi |
+|---|---|
+| **`home-assistant-info`** | sposoby logowania, brak konta właściciela, logowanie bez hasła |
+| **`esphome-info`** | nazwa, płytka i wersja ESPHome; czy rozmowa jest szyfrowana |
+| **`shelly-info`** | model, wersja i czy ustawiono hasło |
+| **`dns-service-discovery`** | co urządzenie ogłasza przez mDNS; stąd wersja Home Assistanta |
+| **`upnp-info`** | nazwa, producent i model routera, telewizora, głośnika |
+| `mqtt-subscribe` | tematy brokera MQTT i ostatnie wartości |
+| **`http-title`** | tytuł strony i dokąd przekierowuje |
+| **`http-methods`** | niebezpieczne metody HTTP, np. PUT i TRACE |
+| **`http-robots.txt`** | ścieżki ukryte przed wyszukiwarkami |
+| **`http-auth`** | jak strona każe się zalogować |
+| **`http-cookie-flags`** | ciasteczka sesji bez `HttpOnly` i `Secure` |
+| **`http-generator`** | WordPress, Joomla, Hugo… |
+| `http-headers` | wszystkie nagłówki odpowiedzi |
+| **`ssl-cert`** | certyfikat: dla kogo i do kiedy; także SMTP, IMAP, POP3, FTP, PostgreSQL i RDP |
+| **`tls-alpn`** | protokoły wewnątrz TLS: `h2`, `http/1.1`, `mqtt` |
+| **`ssh-hostkey`** | odciski kluczy SSH |
+| **`ftp-anon`** | czy FTP wpuszcza każdego i co wtedy widać |
+| **`smtp-commands`** | rozszerzenia serwera poczty |
+| **`vnc-info`** | czy pulpit VNC wymaga hasła |
+| `redis-info` | wersja i klienci Redisa, jeśli wpuszcza bez hasła |
+| **`smb2-security-mode`** | czy Windows albo Samba wymaga podpisywania |
+| **`smb2-time`** | zegar serwera plików |
+| **`nbstat`** | nazwa komputera, grupa robocza i MAC z NetBIOS-u |
+| **`snmp-sysdescr`** | opis i czas pracy, jeśli SNMP zna słowo `public` |
+| **`dns-recursion`** | czy DNS odpowiada na dowolne pytania |
+| `banner` | pierwsze słowa usługi, która przedstawia się sama |
+
+Trzy pierwsze nie mają odpowiednika w nmapie. `home-assistant-info`
+i `esphome-info` są sprawdzone na prawdziwych programach. `shelly-info` powstał
+według dokumentacji i integracji z Home Assistanta, bez urządzenia pod ręką.
+
+---
+
+## Własny skrypt, krok po kroku
+
+Załóżmy, że stacja pogodowa na ESP32 ma na porcie 5080 stronę WWW, a pod adresem
+`/api/state` podaje:
+
+```json
+{"version": "2.1", "temperature": 21.5, "humidity": 48, "password": false}
+```
+
+**1. Zapisz skrypt** w pliku `stacja-pogody.py`. Nazwa pliku to nazwa skryptu.
+
+```python
+"""
+Stacja pogody na ESP32: pomiary i czy ustawiono hasło.
+"""
+
+from pynmap.scripting import port_or_service
+
+CATEGORIES = ("discovery", "safe")
+
+portrule = port_or_service(5080)
+
+
+async def action(host, port, net):
+    state = (await net.http_get("/api/state")).json()
+    if not isinstance(state, dict) or "temperature" not in state:
+        return None                                  # to nie nasza stacja
+    return {
+        "Firmware": state.get("version"),
+        "Temperature": f"{state['temperature']} °C",
+        "WARNING": None if state.get("password") else "No password set",
+    }
+```
+
+**2. Uruchom:**
+
+```
+$ python3 -m pynmap -sT -p 5080 --script stacja-pogody.py 192.168.1.50
+PORT     STATE SERVICE
+5080/tcp open  onscreen
+| stacja-pogody: 
+|   Firmware: 2.1
+|   Temperature: 21.5 °C
+|_  WARNING: No password set
+```
+
+W `-oX` i `-oJ` te same dane mają osobne pola, więc łatwo je odczytać programem.
+
+**3. Gdy coś nie działa**, `--script-trace` pokazuje całą rozmowę z urządzeniem,
+a `-d` ślad stosu po błędzie:
+
+```
+|_stacja-pogody: BŁĄD w skrypcie: KeyError: 'temp' (więcej: -d)
+```
+
+### Bez HTTP
+
+Urządzenie, które po połączeniu mówi `CZUJNIK v1.4 sypialnia`, a na `STAN`
+odpowiada kilkoma wierszami zakończonymi kropką:
+
+```python
+"""
+Pomiary z czujnika na ESP32 (port 5000).
+"""
+
+from pynmap.scripting import port_or_service
+
+CATEGORIES = ("discovery", "safe")
+
+portrule = port_or_service(5000)
+
+
+async def action(host, port, net):
+    async with net.connect() as connection:
+        greeting = await connection.read_line()             # CZUJNIK v1.4 sypialnia
+        if not greeting.startswith(b"CZUJNIK"):
+            return None
+        await connection.send("STAN\r\n")
+        answer = await connection.read_until(b"\r\n.\r\n")
+    lines = answer.decode().split("\r\n")
+    return dict(line.split("=", 1) for line in lines if "=" in line)
+```
+
+Jedno pytanie i jedna odpowiedź, na przykład przez UDP, mieszczą się w wierszu:
+`answer = await net.ask(b"INFO")`. Zgubiony datagram zostanie wysłany ponownie.
+
+---
+
+## Z czego składa się skrypt
+
+| Nazwa | Znaczenie |
+|---|---|
+| `portrule` | na których portach uruchomić: `port_or_service(numery, usługi, "udp")`, gotowe `http` i `tls` albo własna funkcja `(host, port)` |
+| `hostrule` | zamiast `portrule`: raz na hosta, funkcja `(host)` |
+| `action(host, port, net)` | właściwa praca |
+| `CATEGORIES` | `default`, `safe`, `discovery`, `auth`, `vuln`, `intrusive` albo własne |
+| opis na początku pliku | pokazuje go `--script-help` |
+
+| W `action` | |
+|---|---|
+| `host.ip`, `host.name`, `host.mac`, `host.port(22)` | badany host; `port()` zwraca otwarty port albo `None` |
+| `port.number`, `port.service`, `port.product`, `port.version` | badany port |
+| `net.http_get(ścieżka)` | strona: `.status`, `.header(nazwa)`, `.text`, `.json()` |
+| `net.http_request(metoda, ścieżka, nagłówki, treść)` | dowolne zapytanie HTTP |
+| `net.connect()` | połączenie: `send`, `receive`, `read_line`, `read_until`, `read_exactly` |
+| `net.ask(pytanie)` | wyślij i odbierz jedną odpowiedź |
+| `net.arg("nazwa", domyślnie)` | wartość z `--script-args` |
+
+- Wynikiem może być tekst, słownik, lista albo para `(dane, tekst)`. `None` znaczy
+  „nic ciekawego" i nic nie wypisuje.
+- Ciszy, odmowy i zerwanego połączenia nie trzeba obsługiwać: skrypt po prostu
+  się kończy.
+- TLS włącza się sam na znanych portach i tam, gdzie wykryło go `-sV`.
+- `net.http_get` pamięta strony, więc dziesięć skryptów pyta serwer o `/` raz.
+- `action` może też być zwykłą funkcją, bez `async`. Dostaje wtedy własny wątek
+  i łączy się po swojemu, na przykład przez `urllib` albo `paho-mqtt`.
+
+Wbudowane skrypty (`pynmap/scripts/`) to dobre wzory: większość ma mniej niż 70
+wierszy.
+
+---
+
+## Zanim uruchomisz cudzy skrypt
+
+**Przeczytaj go.** Skrypt to zwykły program: może czytać Twoje pliki i wysłać je,
+dokąd chce. Nie ma tu żadnej piaskownicy, tak samo jak w nmapie. Wystarczy go
+wybrać, nawet z `--script-help`, żeby jego kod się wykonał.
+
+## Zanim zapytasz
+
+- **To widać.** Każdy skrypt zostawia ślad w dzienniku serwera, a `ftp-anon`
+  naprawdę się loguje.
+- **Nic nie zmieniamy.** Wbudowane skrypty czytają, a przez HTTP wysyłają tylko
+  GET, HEAD i OPTIONS. nmap w `http-methods` próbuje też POST.
+- **Małe urządzenia.** Do jednego serwera WWW idą najwyżej dwa zapytania naraz, bo
+  ESP8266 obsługuje ledwie kilka połączeń.
+- **`mqtt-subscribe`** słucha wszystkich tematów przez 5 sekund. U siebie to
+  najszybszy sposób, żeby się przekonać, co widzi gość podłączony do Wi-Fi.
+
+---
+
+## Różnice względem nmapa
+
+23 skrypty mają w nmapie odpowiednik o tej samej nazwie i dają ten sam wynik, co do
+znaku. Pilnuje tego `ci/nmap_diff.py`: porównuje tekst i dane z `-oX` z nmapem 7.98
+na serwerze, który mówi 15 protokołami. Starszy nmap układa inaczej wyniki czterech
+z nich (`ssl-cert`, `smb2-security-mode`, `dns-service-discovery`, `upnp-info`).
+
+Świadome różnice:
+
+- Skrypty są w Pythonie. Tych z nmapa (Lua, `.nse`) nie da się tu uruchomić, a jest
+  ich ponad 600.
+- `ssh-hostkey` rozmawia też z OpenSSH 10 i serwerami, które zostawiły tylko
+  algorytmy postkwantowe. nmap 7.98 dostaje od nich odmowę.
+  `ssh-hostkey.format=sha256` daje zapis znany ze współczesnego klienta SSH.
+- `ssl-cert` umie zapytać pulpit zdalny (RDP), a z rozszerzeń certyfikatu pokazuje
+  tylko nazwy, dla których go wydano.
+- `http-title` zamienia `&oacute;` na „ó", a polskie litery zostają literami. nmap
+  pisze zamiast nich `\xC4\x85`.
+- `http-cookie-flags` zna też `connect.sid`, ciasteczko aplikacji w Node.js.
+- `dns-service-discovery` pokazuje każde urządzenie; nmap z kilku usług tego samego
+  rodzaju zostawia jedną.
+- `and` wiąże mocniej niż `or`, jak w Pythonie. nmap czyta `a and b or c` jako
+  `a and (b or c)`, więc przy mieszaniu obu pisz nawiasy.
+- Skrypt przerwany przez limit czasu mówi o tym. nmap domyślnie nie ma limitu,
+  a o przerwanym milczy.
+- `--script-updatedb` jest niepotrzebne: katalog czytamy przy każdym uruchomieniu.

@@ -176,9 +176,9 @@ sztucznych usług TCP i 35 UDP i porównuje każde pole `<service>` z `-oX`.
 
 - Zaczynamy od odpowiedzi, którą dostał skan UDP. Usług takich jak OpenVPN nie da
   się zapytać dwa razy, a `open|filtered` nie dostaje drugi raz tych samych pytań.
-- Nie ma skryptów NSE. nmap uruchamia przy `-sV` 46 z nich (kategoria
-  `version`) i to one podają na przykład wersję brokera MQTT. Wbudowana baza robi
-  to zwykłym wzorcem.
+- `-sV` nie uruchamia skryptów. nmap dokłada wtedy 46 swoich (kategoria `version`)
+  i to one podają na przykład wersję brokera MQTT. Wbudowana baza robi to zwykłym
+  wzorcem, a do szczegółów są [osobne skrypty](skrypty.md).
 - Zamiast prośby o wysłanie „odcisku" nieznanej usługi na nmap.org pokazujemy samą
   odpowiedź.
 - Przy pominiętym porcie drukarki widać powód: „Excluded from version scan".

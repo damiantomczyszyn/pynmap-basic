@@ -1,19 +1,19 @@
 # Plan rozwoju
 
-Stan na grudzień 2026, wersja 0.4. Oznaczenia: **[S]** dzień–dwa, **[M]**
+Stan na grudzień 2026, wersja 0.5. Oznaczenia: **[S]** dzień–dwa, **[M]**
 tydzień, **[L]** kilka tygodni, **[XL]** osobny projekt.
 
 **Jest:** 9 z 14 typów skanu portów (`-sS -sT -sU -sA -sW -sF -sN -sX -sM`)
 i `--scanflags`, wykrywanie hostów (ARP, ICMP, TCP, UDP), wersje usług (`-sV`),
-skanowanie grupami, limity tempa, `-oN`/`-oG`/`-oX`/`-oJ`. Wyniki i czasy zgodne
-z nmapem, sprawdzane w CI.
+skrypty (`-sC`, `--script`), skanowanie grupami, limity tempa,
+`-oN`/`-oG`/`-oX`/`-oJ`. Wyniki i czasy zgodne z nmapem, sprawdzane w CI.
 
-**Nie ma** skryptów i rozpoznawania systemu (`-O`). To one dzielą ten projekt
-od nmapa.
+**Nie ma** rozpoznawania systemu (`-O`) i śledzenia trasy. To ostatnie dwa
+składniki `-A`.
 
 | | Element | Koszt | Po co |
 |---|---|---|---|
-| 1 | [Skrypty](#1-skrypty-l) | L | tu Python ma przewagę nad C++ |
+| 1 | [Więcej skryptów](#1-więcej-skryptów-sm) | S–M | mamy 26, nmap ponad 600 |
 | 2 | [IPv6 w skanach surowych](#2-ipv6-w-skanach-surowych-m) | M | dziś IPv6 obsługują tylko `-sT` i `-sU` |
 | 3 | [Skany surowe na Windowsie i macOS](#3-skany-surowe-poza-linuksem-l) | L | dziś tylko Linux |
 | 4 | [System operacyjny](#4-system-operacyjny--o-xl) | XL | |
@@ -21,31 +21,23 @@ od nmapa.
 
 ---
 
-## 1. Skrypty **[L]**
+## 1. Więcej skryptów **[S–M]**
 
-nmap wbudowuje interpreter Lua i ok. 7500 linii kodu klejącego. Tu interpreter
-już jest. Minimalny skrypt mógłby wyglądać tak:
+Silnik jest gotowy ([`skrypty.md`](skrypty.md)), więc każdy następny to jeden plik.
+Najbardziej brakuje:
 
-```python
-# scripts/http_title.py
-CATEGORIES = ["default", "discovery", "safe"]
-PORTS = [80, 443, 8080]
+| Skrypt | Koszt | Co powie |
+|---|---|---|
+| `ssl-enum-ciphers` | M | słabe szyfry i stare wersje TLS; trzeba samemu układać ClientHello |
+| `rdp-ntlm-info` | M | nazwa, domena i wersja Windowsa z pulpitu zdalnego |
+| `snmp-info`, `snmp-interfaces` | S | wersja, interfejsy i adresy |
+| `modbus-discover` | S | sterowniki PLC i falowniki; kategoria `intrusive` |
+| `tasmota-info`, `wled-info`, `zigbee2mqtt-info` | S | trzeba sprawdzić na prawdziwym urządzeniu |
 
-def action(host, port, ctx):
-    body = ctx.http_get(host.ip, port.port, "/")
-    if m := re.search(rb"<title>(.*?)</title>", body, re.I | re.S):
-        return {"title": m[1].decode(errors="replace").strip()}
-```
-
-Do zrobienia: `--script`, `--script-args`, `-sC`, kategorie i wyniki w każdym
-formacie wyjścia. Dwie decyzje trzeba podjąć na początku:
-
-- **Izolacja.** Skrypt to dowolny kod. Minimum to osobny proces i limit czasu,
-  razem z uczciwą informacją, że to nie jest piaskownica.
-- **Co jest domyślne.** Kategorie `intrusive`, `dos` i `exploit` nie mogą być.
-
-Dobre pierwsze skrypty to te, które mówią więcej niż `-sV`: `ssl-cert`,
-`ssh-hostkey`, `http-title`, `snmp-info`, `mqtt-subscribe`, `modbus-discover`.
+W samym silniku nie ma zależności między skryptami (`dependencies` w nmapie),
+skryptów uruchamianych przed całym skanem (`prerule`) i po nim. Pierwsze przydałyby
+się do rozgłaszania: jedno pytanie mDNS do całej sieci zamiast pytania każdego
+hosta z osobna.
 
 ---
 
@@ -87,6 +79,7 @@ jeśli jest nmap. Tani krok pośredni **[S]**: zgadywanie z samego TTL i okna
 | Element | Koszt | Uwagi |
 |---|---|---|
 | `servicefp` w `-oX` | S | odcisk nieznanej usługi w formacie nmapa |
+| `--traceroute` | M | razem z `-O` uzupełniłoby `-A` |
 | `-sO` (protokoły IP) | S | tablica ICMP jest gotowa |
 | `-PO` | S | ping dowolnym protokołem IP |
 | `-e <interfejs>`, `--randomize-hosts` | S | |
