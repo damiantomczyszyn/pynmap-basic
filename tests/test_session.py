@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from pynmap import script_engine, service_scan, session
+from pynmap import script_engine, service_scan, session, traceroute
 from pynmap.constants import PortState, Protocol, Reason, ScanType
 from pynmap.engine import HostReport, ScanInterrupted, ScanOptions
 from pynmap.ports import PortList
@@ -337,3 +337,59 @@ def test_progress_follows_the_stages(two_scans, monkeypatch):
         ("Script Scan", 1, 3, 5),
     ]
     assert plan.progress.completed == 6
+
+
+# ---------------------------------------------------------------------------
+# --traceroute
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def stages(world, monkeypatch):
+    """Etapy po skanie portów, każdy trwa sekundę zegara, który sam przesuwa."""
+    now = [100.0]
+    monkeypatch.setattr(session, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    def stage(name):
+        def run_stage(reports, opts, _options):
+            world.append((name, [r.target.ip for r in reports], [r.elapsed_s for r in reports]))
+            now[0] += 1
+        return run_stage
+
+    monkeypatch.setattr(service_scan, "service_scan", stage("usługi"))
+    monkeypatch.setattr(traceroute, "traceroute", stage("trasa"))
+    monkeypatch.setattr(script_engine, "script_scan", stage("skrypty"))
+    return world
+
+
+def test_route_comes_between_services_and_scripts(stages):
+    """I nie zjada limitu z --host-timeout, bo zależy od całej grupy, a nie od hosta."""
+    _run("10.0.0.2", _plan(version=True, traceroute=True, scripts=True))
+    assert stages[-3:] == [
+        ("usługi", ["10.0.0.2"], [0]), ("trasa", ["10.0.0.2"], [1]), ("skrypty", ["10.0.0.2"], [1]),
+    ]
+
+
+def test_route_without_a_port_scan(stages):
+    assert _run("10.0.0.1-4", Plan(traceroute=True)) == [
+        ("10.0.0.1", False), ("10.0.0.3", False), ("10.0.0.2", True), ("10.0.0.4", True)
+    ]
+    assert [entry[0] for entry in stages] == ["ping", "dns", "trasa"]
+    assert stages[-1][1] == ["10.0.0.2", "10.0.0.4"]
+
+
+def test_routes_alone_come_in_small_groups(stages):
+    _run("10.0.0.0-99", Plan(traceroute=True))
+    assert [len(entry[1]) for entry in stages if entry[0] == "trasa"] == [16, 16, 16, 2]
+
+
+def test_interrupted_trace_does_not_lose_the_ports(world, monkeypatch):
+    def interrupted(*_args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(traceroute, "traceroute", interrupted)
+    seen = []
+    with pytest.raises(KeyboardInterrupt):
+        for report in run(iter_targets(["10.0.0.2"]), OPTS, _plan(traceroute=True)):
+            seen.append(report.target.ip)
+    assert seen == ["10.0.0.2"]

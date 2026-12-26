@@ -17,9 +17,11 @@ from pynmap.output import (
     split_results,
 )
 from pynmap.ports import PortList, ScriptResult
+from pynmap.route_probes import Question
 from pynmap.services import ServiceDB, ServiceInfo
 from pynmap.targets import Target
 from pynmap.timing import TimeoutInfo
+from pynmap.traceroute import Hop, Route
 
 SERVICES = ServiceDB(prefer_system=False)
 OPEN, CLOSED, FILTERED = PortState.OPEN, PortState.CLOSED, PortState.FILTERED
@@ -686,3 +688,167 @@ def test_json_output_with_scripts(scripts):
 def test_grepable_output_has_no_scripts(scripts):
     """Tak samo jest w nmapie: ten format opisuje każdy port jednym polem."""
     assert "ftp-anon" not in _text(GrepableFormat, report=scripts)
+
+
+# ---------------------------------------------------------------------------
+# --traceroute
+# ---------------------------------------------------------------------------
+
+
+CLOSED_PORT = Question("tcp", 81)
+
+
+def _route(*addresses, question=CLOSED_PORT, first_rtt=0.25, **fields):
+    """Trasa z adresów; None to router, który milczy. Druga część napisu to nazwa."""
+    hops = []
+    for ttl, address in enumerate(addresses, 1):
+        ip, _space, name = (address or "").partition(" ")
+        hops.append(Hop(ttl, ip or None, first_rtt * ttl if ip else None, name or None))
+    return Route(question, hops, **fields)
+
+
+def _table(text):
+    """Wiersze od TRACEROUTE do pustego, bez reszty raportu."""
+    lines = text.splitlines()
+    start = next(number for number, line in enumerate(lines) if line.startswith("TRACEROUTE"))
+    return lines[start:lines.index("", start)]
+
+
+PORT = {80: (OPEN, Reason.SYNACK)}
+
+
+def test_route_table():
+    route = _route("10.1.0.1 brama.lan", None, "10.3.0.1", None, None, None, "192.0.2.10")
+    text = _text(NormalFormat, _host(PORT, route=route), verbose=1)
+    assert _table(text) == [
+        "TRACEROUTE (using port 81/tcp)",
+        "HOP RTT     ADDRESS",
+        "1   0.25 ms brama.lan (10.1.0.1)",
+        "2   ...",
+        "3   0.75 ms 10.3.0.1",
+        "4   ... 6",
+        "7   1.75 ms 192.0.2.10",
+        "Sondy wysłane: 4, odpowiedzi: 3, czas: 1.25 s",
+    ]
+    assert "80/tcp open  http\n\nTRACEROUTE" in text
+
+
+@pytest.mark.parametrize("question, header", [
+    (Question("udp", 53), "TRACEROUTE (using port 53/udp)"),
+    (Question("icmp"), "TRACEROUTE (using proto 1/icmp)"), (None, "TRACEROUTE"),
+])
+def test_route_header_names_the_probe(question, header):
+    text = _text(NormalFormat, _host(route=_route("192.0.2.10", question=question)))
+    assert _table(text)[0] == header
+
+
+def test_route_without_measured_time():
+    host = _host(route=Route(None, [Hop(1, "192.0.2.10")]))
+    assert _table(_text(NormalFormat, host))[-1] == "1   --  192.0.2.10"
+    assert ET.fromstring(_text(XmlFormat, host)).find(".//hop").get("rtt") == "--"
+
+
+def test_shared_beginning_is_shown_once():
+    """Wiersz odnośnika nie rozpycha kolumny RTT, jak w nmapie."""
+    hosts = [
+        _host(PORT, ip="10.9.0.1", route=_route("10.1.0.1", "10.2.0.1", "10.3.0.1", "10.9.0.1")),
+        _host(PORT, ip="10.9.0.2", route=_route("10.1.0.1", "10.2.0.1", "10.3.0.1", "10.9.0.2")),
+        _host(PORT, ip="10.9.0.3", route=_route("10.1.0.1", "10.7.0.1", "10.3.0.1", "10.9.0.3")),
+        _host(PORT, ip="10.9.0.4", route=_route("10.8.0.1", "10.9.0.4")),
+    ]
+    first, *rest = _text(NormalFormat, *hosts).split("scan report for ")[1:]
+    assert "same as" not in first
+    second, third, fourth = (_table(text)[2:] for text in rest)
+    assert second == ["-   Hops 1-3 are the same as for 10.9.0.1", "4   1.00 ms 10.9.0.2"]
+    assert third == ["-   Hop 1 is the same as for 10.9.0.1", "2   0.50 ms 10.7.0.1",
+                     "3   0.75 ms 10.3.0.1", "4   1.00 ms 10.9.0.3"]
+    assert fourth == ["1   0.25 ms 10.8.0.1", "2   0.50 ms 10.9.0.4"]
+
+
+def test_reference_points_to_a_host_that_shows_the_hops():
+    """Milczenie nie dowodzi, że to ten sam router, ale przed znanym routerem musiał być ten sam."""
+    hosts = [
+        _host(PORT, ip="10.9.0.1", route=_route("10.1.0.1", None, "10.3.0.1", None, "10.9.0.1")),
+        _host(PORT, ip="10.9.0.2", route=_route("10.1.0.1", None, "10.3.0.1", None, "10.9.0.2")),
+        _host(PORT, ip="10.9.0.3", route=_route("10.1.0.1", None, "10.4.0.1", "10.9.0.3")),
+    ]
+    _first, second, third = _text(NormalFormat, *hosts).split("scan report for ")[1:]
+    assert _table(second)[2:] == ["-   Hops 1-3 are the same as for 10.9.0.1", "4   ...",
+                                  "5   1.25 ms 10.9.0.2"]
+    assert _table(third)[2:5] == ["-   Hop 1 is the same as for 10.9.0.1", "2   ...",
+                                  "3   0.75 ms 10.4.0.1"]
+
+
+def test_scanned_router_keeps_its_own_row():
+    """Cel, który jest zarazem routerem na trasie innego hosta, nie znika pod odnośnikiem."""
+    hosts = [_host(PORT, ip="10.9.0.1", route=_route("10.1.0.1", "10.2.0.1", "10.9.0.1")),
+             _host(PORT, ip="10.2.0.1", route=_route("10.1.0.1", "10.2.0.1"))]
+    text = _text(NormalFormat, *hosts)
+    assert _table(text.split("scan report for ")[2])[2:] == [
+        "-   Hop 1 is the same as for 10.9.0.1", "2   0.50 ms 10.2.0.1"]
+
+
+def test_debugging_shows_every_hop():
+    addresses = "10.1.0.1", None, None, "10.3.0.1"
+    hosts = [_host(PORT, ip=ip, route=_route(*addresses, ip)) for ip in ("10.9.0.1", "10.9.0.2")]
+    second = _table(_text(NormalFormat, *hosts, debug=1).split("scan report for ")[2])
+    assert second[2:] == ["1   0.25 ms 10.1.0.1", "2   ...", "3   ...", "4   1.00 ms 10.3.0.1",
+                          "5   1.25 ms 10.9.0.2"]
+
+
+def test_refused_route_says_why():
+    host = _host(PORT, route=_route("10.1.0.1", "10.2.0.1", stopped_by=Reason.HOSTUNREACH))
+    text = _text(NormalFormat, host)
+    assert _table(text)[-1] == "Dalej nie ma drogi: 10.2.0.1 odpowiada host-unreach."
+    assert json.loads(_text(JsonFormat, host))["hosts"][0]["trace"]["stopped_by"] == "host-unreach"
+
+
+def test_host_without_a_route_has_no_table():
+    text = _text(NormalFormat, _host(PORT, route=Route(None, [])))
+    assert "TRACEROUTE" not in text
+    assert "<trace" not in _text(XmlFormat, _host(PORT, route=Route(None, [])))
+
+
+def test_ping_scan_with_routes_separates_hosts():
+    hosts = [_host(ip=ip, route=_route(ip, question=None)) for ip in ("10.9.0.1", "10.9.0.2")]
+    assert "\n\npynmap-basic scan report for 10.9.0.2" in _text(NormalFormat, *hosts)
+
+
+def test_route_in_xml():
+    """Kolejność z nmap.dtd: skrypty hosta, trasa, czasy. Milczących routerów w XML-u nie ma."""
+    host = _host(PORT, route=_route("10.1.0.1 brama.lan", None, "192.0.2.10"),
+                 scripts=(ScriptResult.of("smb-coś", "wynik"),))
+    text = _text(XmlFormat, host)
+    node = ET.fromstring(text).find("host")
+    assert [child.tag for child in node][-3:] == ["hostscript", "trace", "times"]
+    trace = node.find("trace")
+    assert trace.attrib == {"port": "81", "proto": "tcp"}
+    assert [hop.attrib for hop in trace] == [
+        {"ttl": "1", "ipaddr": "10.1.0.1", "rtt": "0.25", "host": "brama.lan"},
+        {"ttl": "3", "ipaddr": "192.0.2.10", "rtt": "0.75"},
+    ]
+    assert "<trace port=\"81\" proto=\"tcp\">\n<hop ttl=" in text
+
+
+@pytest.mark.parametrize("question, attributes", [(None, {}), (Question("icmp"), {"proto": "icmp"})])
+def test_xml_route_attributes(question, attributes):
+    host = _host(route=_route("192.0.2.10", question=question))
+    assert ET.fromstring(_text(XmlFormat, host)).find(".//trace").attrib == attributes
+
+
+def test_route_in_json():
+    host = _host(PORT, route=_route("10.1.0.1 brama.lan", None, "192.0.2.10"))
+    assert json.loads(_text(JsonFormat, host))["hosts"][0]["trace"] == {
+        "protocol": "tcp", "port": 81, "stopped_by": None,
+        "hops": [
+            {"ttl": 1, "ip": "10.1.0.1", "name": "brama.lan", "rtt_ms": 0.25},
+            {"ttl": 2, "ip": None, "name": None, "rtt_ms": None},
+            {"ttl": 3, "ip": "192.0.2.10", "name": None, "rtt_ms": 0.75},
+        ],
+    }
+    assert "trace" not in json.loads(_text(JsonFormat, _host(PORT)))["hosts"][0]
+
+
+def test_grepable_does_not_show_routes():
+    """W nmapie też nie: to format jednego wiersza na host."""
+    assert "TRACEROUTE" not in _text(GrepableFormat, _host(PORT, route=_route("192.0.2.10")))

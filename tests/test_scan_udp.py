@@ -233,14 +233,14 @@ def test_wrapper(udp_server):
     (errno.EPERM, (PortState.FILTERED, Reason.ADMINPROHIBITED)),
     (errno.ENETRESET, (PortState.FILTERED, Reason.TIMEEXCEEDED)),
 ])
-@pytest.mark.parametrize("reported_by", ["_send", "_read_datagram"])
+@pytest.mark.parametrize("reported_by", ["_send", "read_datagram"])
 def test_socket_errors(udp_server, monkeypatch, reported_by, code, expected):
     port = udp_server().port
-    monkeypatch.setattr(scan_udp, "_read_icmp_error", lambda _sock: None)
+    monkeypatch.setattr(scan_udp, "read_icmp_error", lambda _sock: None)
     if reported_by == "_send":
         monkeypatch.setattr(scan_udp, "_send", lambda _sock, _payload: code)
     else:
-        monkeypatch.setattr(scan_udp, "_read_datagram", lambda _sock: (code, None, b""))
+        monkeypatch.setattr(scan_udp, "read_datagram", lambda _sock: (code, None, b""))
     assert _verdicts(_scan(port)) == {port: expected}
 
 
@@ -250,7 +250,7 @@ def test_unknown_error_is_not_an_answer(udp_server, monkeypatch):
         sock.recv(100)
         return 12345, None, b""
 
-    monkeypatch.setattr(scan_udp, "_read_datagram", failing)
+    monkeypatch.setattr(scan_udp, "read_datagram", failing)
     port = udp_server().port
     assert _verdicts(_scan(port)) == {port: SILENT}
 
@@ -322,16 +322,16 @@ def _icmp6(kind, code, sender, ttl=61):
     (_icmp6(1, 1, "2001:db8::ff"), Reason.ADMINPROHIBITED, "2001:db8::ff"),
 ])
 def test_icmp_error_details(message, reason, sender):
-    assert scan_udp._read_icmp_error(_ErrorQueue(message)) == (reason, sender, 61)
+    assert scan_udp.read_icmp_error(_ErrorQueue(message)) == (reason, sender, 61)
 
 
 @linux_only
 def test_errors_that_do_not_concern_the_port_are_skipped():
     """"Zwolnij" (typ 4) i błędy lokalne, np. za duży pakiet, nic nie mówią o porcie."""
     quench, local = _icmp4(4, 0, "192.0.2.1"), _icmp4(3, 3, "192.0.2.1", origin=1)
-    assert scan_udp._read_icmp_error(_ErrorQueue(quench, local)) is None
+    assert scan_udp.read_icmp_error(_ErrorQueue(quench, local)) is None
     refusal = _icmp4(3, 3, "192.0.2.1")
-    found = scan_udp._read_icmp_error(_ErrorQueue(quench, local, refusal))
+    found = scan_udp.read_icmp_error(_ErrorQueue(quench, local, refusal))
     assert found == (Reason.PORTUNREACH, "192.0.2.1", 61)
 
 

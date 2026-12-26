@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from .bpf import accept_only_icmp_types, accept_only_ports
 from .constants import PROBE_MSS, PROBE_WINDOW, PortState, Reason, ScanType, TcpFlags
 from .engine import (
+    NO_ROUTE,
     HostReport,
     HostScanStats,
     Launch,
@@ -120,7 +121,7 @@ _SEND_BUSY = {errno.ENOBUFS, errno.EAGAIN, errno.EWOULDBLOCK}
 
 # Porty, na które RST często wysyła nie cel, lecz urządzenie po drodze
 # (blokady SMTP, ident, SMB u operatorów). Słabo mierzą drogę do celu.
-_OFTEN_SPOOFED = frozenset({25, 113, 135, 139, 445})
+OFTEN_SPOOFED = frozenset({25, 113, 135, 139, 445})
 
 
 class RawSocketError(RuntimeError):
@@ -256,7 +257,7 @@ class RawScanner(UltraScan):
 
         host.source_ip = self.opts.source_ip or get_source_address(target.ip)
         if host.source_ip is None:
-            self._skip_host(host, "brak trasy do tego adresu")
+            self._skip_host(host, NO_ROUTE)
             return host
 
         self._hosts[target.ip] = host
@@ -463,7 +464,7 @@ class RawScanner(UltraScan):
             return 20 if self.default_state is PortState.OPEN_FILTERED else 0
         if state is PortState.OPEN and self.flags & TcpFlags.SYN:
             return 30
-        return 50 if port in _OFTEN_SPOOFED else 60
+        return 50 if port in OFTEN_SPOOFED else 60
 
 
 def check_raw_access(scan_type: ScanType) -> None:

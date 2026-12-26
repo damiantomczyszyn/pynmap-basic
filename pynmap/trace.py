@@ -64,7 +64,8 @@ class PacketTrace:
         write: Callable[[str], None] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ):
-        self._write = write or (lambda text: print(text, file=sys.stderr))
+        # Jedno write() zamiast print(): wiersze z różnych wątków nie mogą się skleić
+        self._write = write or (lambda text: sys.stderr.write(f"{text}\n"))
         self._clock = clock
         self._started = clock()
 

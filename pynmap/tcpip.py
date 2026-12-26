@@ -17,10 +17,12 @@ from dataclasses import dataclass
 from .constants import Reason, TcpFlags
 
 IPPROTO_TCP = socket.IPPROTO_TCP
+IPPROTO_UDP = socket.IPPROTO_UDP
 IPPROTO_ICMP = socket.IPPROTO_ICMP
 
 IP_HEADER_LEN = 20
 TCP_HEADER_LEN = 20
+UDP_HEADER_LEN = 8
 ICMP_HEADER_LEN = 8
 
 # Linux oczekuje total_length w kolejności sieciowej przy IP_HDRINCL,
@@ -187,19 +189,37 @@ def build_tcp_probe(
     return build_ip_header(src_ip, dst_ip, len(tcp), IPPROTO_TCP, ttl=ttl, ip_id=ip_id) + tcp
 
 
-def build_icmp_query(
-    src_ip: str, dst_ip: str, icmp_type: int, ident: int, ttl: int = 64
+def build_udp_probe(
+    src_ip: str, dst_ip: str, sport: int, dport: int, payload: bytes = b"", ttl: int = 64
 ) -> bytes:
+    """Gotowa sonda UDP: nagłówek IP + UDP + treść."""
+    length = UDP_HEADER_LEN + len(payload)
+    pseudo = struct.pack(
+        "!4s4sBBH", socket.inet_aton(src_ip), socket.inet_aton(dst_ip), 0, IPPROTO_UDP, length
+    )
+    # Zero znaczy w UDP "sumy nie policzono", więc policzone zero zapisuje się jako 0xFFFF
+    csum = checksum(pseudo + struct.pack("!4H", sport, dport, length, 0) + payload) or 0xFFFF
+    datagram = struct.pack("!4H", sport, dport, length, csum) + payload
+    return build_ip_header(src_ip, dst_ip, length, IPPROTO_UDP, ttl=ttl) + datagram
+
+
+def build_icmp_message(icmp_type: int, ident: int, seq: int = 0) -> bytes:
     """
-    Zapytanie ICMP: 8 = echo ("ping"), 13 = timestamp.
+    Zapytanie ICMP bez nagłówka IP: 8 = echo ("ping"), 13 = timestamp.
 
     Timestamp niesie trzy pola czasu po 4 bajty; zera są poprawne, a zegar
     celu i tak nas nie interesuje, tylko to, czy odpowie.
     """
     body = b"\x00" * 12 if icmp_type == 13 else b""
-    header = struct.pack("!BBHHH", icmp_type, 0, 0, ident, 0)
-    csum = checksum(header + body)
-    icmp = struct.pack("!BBHHH", icmp_type, 0, csum, ident, 0) + body
+    csum = checksum(struct.pack("!BBHHH", icmp_type, 0, 0, ident, seq) + body)
+    return struct.pack("!BBHHH", icmp_type, 0, csum, ident, seq) + body
+
+
+def build_icmp_query(
+    src_ip: str, dst_ip: str, icmp_type: int, ident: int, ttl: int = 64, seq: int = 0
+) -> bytes:
+    """Gotowe zapytanie ICMP: nagłówek IP + build_icmp_message()."""
+    icmp = build_icmp_message(icmp_type, ident, seq)
     return build_ip_header(src_ip, dst_ip, len(icmp), IPPROTO_ICMP, ttl=ttl) + icmp
 
 
@@ -356,6 +376,11 @@ class IcmpQuote:
     def icmp_ident(self) -> int:
         """Identyfikator dla zapytań ICMP."""
         return struct.unpack("!H", self.payload[4:6])[0]
+
+    @property
+    def icmp_seq(self) -> int:
+        """Numer zapytania ICMP."""
+        return struct.unpack("!H", self.payload[6:8])[0]
 
 
 def parse_icmp_quote(payload: bytes) -> IcmpQuote | None:

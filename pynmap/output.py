@@ -16,14 +16,17 @@ import json
 import math
 import time
 from collections import Counter, defaultdict
-from itertools import compress
-from typing import NamedTuple
+from itertools import compress, groupby
+from typing import TYPE_CHECKING, NamedTuple
 
 from .constants import PortState, Protocol, Reason
 from .engine import HostReport, ScanReport
 from .ports import PortResult, ScriptResult, as_text, format_port_ranges
 from .services import ServiceDB, ServiceInfo
 from .vendors import mac_vendor
+
+if TYPE_CHECKING:
+    from .traceroute import Hop, Route
 
 VERSION = "0.5.0"
 TOOL = "pynmap-basic"
@@ -197,6 +200,11 @@ class _Format:
 
 
 class NormalFormat(_Format):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # początek trasy (kolejne adresy) -> host, przy którym już ją pokazaliśmy
+        self._shown_routes: dict[tuple[str | None, ...], str] = {}
+
     def begin(self, report: ScanReport) -> str:
         started = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(report.started_at))
         return f"Starting {TOOL} {VERSION} ( {PROJECT_URL} ) at {started}\n"
@@ -232,12 +240,14 @@ class NormalFormat(_Format):
         lines.extend(self._service_info(host))
         if host.scripts:
             lines += ["", "Host script results:", *_script_lines(host.scripts)]
-        if host.portlists:
-            if self.verbose:
-                lines.append(
-                    f"Sondy wysłane: {host.probes_sent}, odpowiedzi: "
-                    f"{host.replies_received}, czas: {host.elapsed_s:.2f} s"
-                )
+        if host.route and host.route.hops:
+            lines += self._route(host.route, host.target.ip)
+        if host.portlists and self.verbose:
+            lines.append(
+                f"Sondy wysłane: {host.probes_sent}, odpowiedzi: "
+                f"{host.replies_received}, czas: {host.elapsed_s:.2f} s"
+            )
+        if host.portlists or host.route:
             lines.append("")
         return "\n".join(lines) + "\n"
 
@@ -303,6 +313,48 @@ class NormalFormat(_Format):
             lines.append(f"  ... i {len(found) - MAX_UNKNOWN_REPLIES} dalszych")
         return lines
 
+    def _route(self, route: Route, ip: str) -> list[str]:
+        """Tabela skoków. Początek wspólny z hostem pokazanym wcześniej zastępuje odnośnik."""
+        hops, rows = route.hops, [["HOP", "RTT", "ADDRESS"]]
+        shared, other = self._shared_hops(hops, ip)
+        if self.debug:
+            shared = 0
+        for silent, run in groupby(hops[shared:], key=lambda hop: hop.address is None):
+            run = list(run)
+            if silent and not self.debug:
+                rows.append([str(run[0].ttl), f"... {run[-1].ttl}" if run[1:] else "...", ""])
+                continue
+            for hop in run:
+                name = f"{hop.name} ({hop.address})" if hop.name else hop.address or ""
+                rows.append([str(hop.ttl), "..." if silent else _rtt(hop, " ms"), name])
+
+        question = route.question
+        using = ""
+        if question:
+            using = f" (using port {question.port}/{question.protocol})" if question.port \
+                else " (using proto 1/icmp)"
+        header, *table = _table(rows)
+        lines = ["", f"TRACEROUTE{using}", header]
+        if shared:
+            what = f"Hops 1-{shared} are" if shared > 1 else "Hop 1 is"
+            lines.append(f"-   {what} the same as for {other}")
+        lines += table
+        if route.stopped_by:
+            lines.append(f"Dalej nie ma drogi: {hops[-1].address} odpowiada {route.stopped_by}.")
+        return lines
+
+    def _shared_hops(self, hops: list[Hop], ip: str) -> tuple[int, str]:
+        """Ile pierwszych skoków jest takich samych jak u kogoś wyżej w raporcie i u kogo."""
+        addresses = tuple(hop.address for hop in hops)
+        shared, other = 0, ""
+        for length, address in enumerate(addresses, 1):
+            if address in (None, ip):
+                continue                         # milczenie niczego nie mówi, a cel ma swój wiersz
+            first = self._shown_routes.setdefault(addresses[:length], ip)
+            if first != ip:
+                shared, other = length, first
+        return shared, other
+
     @staticmethod
     def _service_info(host: HostReport) -> list[str]:
         """Co usługi zdradziły o całej maszynie."""
@@ -334,6 +386,10 @@ class NormalFormat(_Format):
                 "ping probes, try -Pn\n"
             )
         return f"{text}{TOOL} done: {_summary(report)}\n"
+
+
+def _rtt(hop: Hop, unit: str = "") -> str:
+    return "--" if hop.rtt_ms is None else f"{hop.rtt_ms:.2f}{unit}"
 
 
 def _as_pattern(reply: bytes) -> str:
@@ -540,6 +596,8 @@ class XmlFormat(_Format):
             parts.append(self._ports(host))
         if host.scripts:
             parts.append(_element("hostscript", "".join(map(_script_element, host.scripts))))
+        if host.route and host.route.hops:
+            parts.append(self._route(host.route))
         if host.rtt is not None and host.rtt.srtt >= 0:
             parts.append(_element("times", srtt=host.rtt.srtt, rttvar=host.rtt.rttvar,
                                   to=host.rtt.timeout))
@@ -549,6 +607,15 @@ class XmlFormat(_Format):
             endtime=int(host.started_at + host.elapsed_s) if host.started_at else None,
             timedout="true" if host.timed_out else None,
         ) + "\n"
+
+    @staticmethod
+    def _route(route: Route) -> str:
+        hops = "".join(
+            "\n" + _element("hop", ttl=hop.ttl, ipaddr=hop.address, rtt=_rtt(hop), host=hop.name)
+            for hop in route.hops if hop.address
+        )
+        return _element("trace", hops + "\n", port=route.question and route.question.port,
+                        proto=route.question and route.question.protocol)
 
     def _ports(self, host: HostReport) -> str:
         shown, hidden = self._split(host)
@@ -641,6 +708,7 @@ class JsonFormat(_Format):
             ],
             "summary": dict(Counter(str(result.state) for result in host.results)),
             **_scripts_json(host.scripts),
+            **_route_json(host.route),
         })
         return ""
 
@@ -688,6 +756,22 @@ def _scripts_json(scripts: tuple[ScriptResult, ...]) -> dict:
     """Klucz "scripts", ale tylko wtedy, gdy jest co pokazać."""
     found = [{"id": result.id, "output": result.output, "data": result.data} for result in scripts]
     return {"scripts": found} if found else {}
+
+
+def _route_json(route: Route | None) -> dict:
+    """Klucz "trace", ale tylko po --traceroute."""
+    if route is None:
+        return {}
+    return {"trace": {
+        "protocol": route.question and route.question.protocol,
+        "port": route.question and route.question.port,
+        "stopped_by": route.stopped_by and route.stopped_by.value,
+        "hops": [
+            {"ttl": hop.ttl, "ip": hop.address, "name": hop.name,
+             "rtt_ms": None if hop.rtt_ms is None else round(hop.rtt_ms, 3)}
+            for hop in route.hops
+        ],
+    }}
 
 
 def render(fmt: _Format, report: ScanReport) -> str:

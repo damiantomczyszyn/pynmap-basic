@@ -11,6 +11,8 @@ import socket
 import struct
 import sys
 
+from .constants import Reason
+
 # mstcpip.h: ustawia RTT i liczbę ponowień SYN dla jednego gniazda
 _SIO_TCP_INITIAL_RTO = 0x98000011
 _KEEP_DEFAULT_RTT = 0xFFFF
@@ -98,3 +100,61 @@ def arp_lookup(ip: str) -> str | None:
     if status != 0 or length.value != 6:
         return None
     return ":".join(f"{byte:02X}" for byte in mac[:6])
+
+
+# ipexport.h: status odpowiedzi na echo. Reszta kodów nie mówi nic o trasie.
+_ECHO_STATUS = {
+    0: Reason.ECHOREPLY,
+    11002: Reason.NETUNREACH,
+    11003: Reason.HOSTUNREACH,
+    11004: Reason.PROTOUNREACH,
+    11005: Reason.PORTUNREACH,
+    11013: Reason.TIMEEXCEEDED,
+}
+
+
+def icmp_echo(ip: str, ttl: int, timeout_s: float) -> tuple[Reason, str, int] | None:
+    """
+    Ping z wybranym TTL: (co, od kogo, TTL odpowiedzi); None, gdy cisza.
+
+    IcmpSendEcho() nie wymaga ani uprawnień, ani Npcapa. Tak działa tracert.
+    Czeka na odpowiedź, więc przy wielu pytaniach naraz potrzeba wątków.
+    """
+    if sys.platform != "win32":
+        return None
+
+    import ctypes
+
+    class Options(ctypes.Structure):             # IP_OPTION_INFORMATION
+        _fields_ = [("ttl", ctypes.c_ubyte), ("tos", ctypes.c_ubyte), ("flags", ctypes.c_ubyte),
+                    ("size", ctypes.c_ubyte), ("data", ctypes.c_void_p)]
+
+    class Reply(ctypes.Structure):               # ICMP_ECHO_REPLY
+        _fields_ = [("address", ctypes.c_ulong), ("status", ctypes.c_ulong),
+                    ("rtt_ms", ctypes.c_ulong), ("size", ctypes.c_ushort),
+                    ("reserved", ctypes.c_ushort), ("data", ctypes.c_void_p),
+                    ("options", Options)]
+
+    api = ctypes.WinDLL("iphlpapi")              # własna kopia, bo ustawiamy jej typy
+    api.IcmpCreateFile.restype = ctypes.c_void_p
+    api.IcmpCloseHandle.argtypes = [ctypes.c_void_p]
+    api.IcmpSendEcho.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ushort, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+    ]
+    handle = api.IcmpCreateFile()
+    if handle in (None, ctypes.c_void_p(-1).value):
+        return None
+    options = Options(ttl=ttl)
+    # Dokumentacja każe zostawić za strukturą miejsce na treść błędu ICMP
+    buffer = ctypes.create_string_buffer(ctypes.sizeof(Reply) + 64)
+    try:
+        api.IcmpSendEcho(handle, _in_addr(ip), None, 0, ctypes.byref(options),
+                         buffer, len(buffer), round(timeout_s * 1000))
+    finally:
+        api.IcmpCloseHandle(handle)
+    reply = Reply.from_buffer(buffer)
+    reason = _ECHO_STATUS.get(reply.status)
+    if reason is None or not reply.address:      # bufor bez odpowiedzi to same zera
+        return None
+    return reason, socket.inet_ntoa(struct.pack("=L", reply.address)), reply.options.ttl

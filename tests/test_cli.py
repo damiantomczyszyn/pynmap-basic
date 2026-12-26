@@ -34,7 +34,7 @@ from pynmap.cli import (
 )
 from pynmap.constants import Protocol, ScanType, TcpFlags
 from pynmap.discovery import PingKind, PingProbe
-from pynmap.engine import HostReport
+from pynmap.engine import HostReport, ScanOptions
 from pynmap.ports import PortSpecError
 from pynmap.services import ServiceDB
 from pynmap.targets import Target
@@ -764,11 +764,11 @@ def test_no_scripts_unless_asked():
     assert _scripts() is None and _scripts("-sV") is None
 
 
-def test_aggressive_scan_is_version_detection_and_scripts(capsys):
+def test_aggressive_scan_is_versions_scripts_and_route(capsys):
     plan = build_plan(_args(["-A", "10.0.0.1"]))
-    assert plan.version and plan.scripts
+    assert plan.version and plan.scripts and plan.traceroute
     assert main(["-A", "-sT", "-Pn", "-n", "-p", "1", "127.0.0.1"]) == 0
-    assert "wykrywania systemu (-O) i --traceroute jeszcze nie ma" in capsys.readouterr().err
+    assert "wykrywania systemu (-O) jeszcze nie ma" in capsys.readouterr().err
 
 
 def test_script_arguments(tmp_path):
@@ -881,3 +881,33 @@ def test_who_listens_to_the_keyboard(options, listens, monkeypatch):
     progress = build_progress(_args([*options, "10.0.0.1"]))
     assert bool(asked) is listens
     assert (progress.every_s, progress.verbose) == (0.0, False)
+
+
+# ---------------------------------------------------------------------------
+# --traceroute
+# ---------------------------------------------------------------------------
+
+
+def test_traceroute_knows_the_scans_and_the_dns_choice():
+    scans = (ScanOptions(ports=[80]),)
+    assert build_plan(_args(["10.0.0.1"]), scans).traceroute is None
+    options = build_plan(_args(["--traceroute", "-n", "10.0.0.1"]), scans).traceroute
+    assert options.scans == scans and options.resolve is False
+    assert build_plan(_args(["--traceroute", "10.0.0.1"]), scans).traceroute.resolve
+
+
+def test_traceroute_works_with_ping_scan_but_not_with_list_scan(capsys):
+    assert main(["-sn", "-Pn", "-n", "--traceroute", "127.0.0.1"]) == 0
+    assert "TRACEROUTE" not in capsys.readouterr().out         # to przecież ten sam komputer
+    assert main(["-sL", "--traceroute", "10.0.0.1"]) == 2
+    assert "-sL niczego nie wysyła" in capsys.readouterr().err
+
+
+def test_system_without_any_way_to_trace(monkeypatch, capsys):
+    """Zamówione wprost to błąd, a przy -A reszta skanu ma sens i bez trasy."""
+    monkeypatch.setattr("pynmap.route_probes.tracing_problem", lambda: "ten system nie umie")
+    with pytest.raises(UsageError, match="ten system nie umie"):
+        build_plan(_args(["--traceroute", "10.0.0.1"]))
+    plan = build_plan(_args(["-A", "10.0.0.1"]))
+    assert plan.traceroute is None and plan.scripts
+    assert "pomijam --traceroute: ten system nie umie" in capsys.readouterr().err

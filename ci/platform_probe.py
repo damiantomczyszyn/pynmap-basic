@@ -12,7 +12,7 @@ wprost, a na końcu skanuje porty, których stan sam ustawił.
 Nie wymaga uprawnień administratora. Poza localhost wysyła najwyżej jedno
 pytanie ARP do routera (tylko na Windowsie). Jako root na Linuksie sprawdza też
 -sS, a gdzie indziej to, czy -sS odmawia. Kod wyjścia 1 znaczy, że skaner podał
-nieprawdziwy stan portu.
+nieprawdziwy stan portu albo że nie działa echo, na którym opiera się --traceroute.
 """
 
 from __future__ import annotations
@@ -37,6 +37,7 @@ from pynmap.engine import (                                             # noqa: 
     max_sockets_allowed,
     raw_scan_available,
 )
+from pynmap.route_probes import ECHO, Probe, ask                       # noqa: E402
 from pynmap.scan_connect import connect_scan                           # noqa: E402
 from pynmap.scan_raw import RawSocketError, syn_scan                   # noqa: E402
 from pynmap.scan_udp import udp_scan                                   # noqa: E402
@@ -263,6 +264,25 @@ def show_raw_sockets() -> None:
             line(name, f"{errno.errorcode.get(exc.errno, exc.errno)}: {exc.strerror}")
 
 
+def check_echo() -> bool:
+    """Z echa ICMP z ustawionym TTL korzysta --traceroute, gdy nie ma surowych pakietów."""
+    section("echo ICMP bez uprawnień")
+    answered = True
+    for ttl in (1, 64):
+        started = time.perf_counter()
+        try:
+            answer = ask(Probe(Target(ip=LOCAL), (ECHO,), ttl), ECHO)
+        except OSError as exc:
+            line(f"TTL {ttl}", f"{errno.errorcode.get(exc.errno, exc.errno)}: {exc.strerror}")
+            answered = False
+            continue
+        took_ms = (time.perf_counter() - started) * 1000
+        line(f"TTL {ttl}", f"{answer.sender}, błąd: {answer.error}, TTL odpowiedzi: {answer.ttl}, "
+                           f"{answer.rtt_ms:.2f} ms" if answer else f"cisza po {took_ms:.0f} ms")
+        answered &= answer is not None and (answer.sender, answer.error) == (LOCAL, None)
+    return answered or sys.platform.startswith("linux")      # tam są jeszcze inne sposoby
+
+
 def show_system_arp() -> None:
     """Tak na Windowsie znajdujemy urządzenia, które nie odpowiadają na TCP."""
     section("ARP przez system")
@@ -327,6 +347,7 @@ def main() -> int:
     show_raw_sockets()
     if sys.platform == "win32":
         show_system_arp()
+    echo_works = check_echo()
 
     section("skaner kontra rzeczywistość")
     truthful = check_scanner("-sT", connect_scan)
@@ -345,7 +366,9 @@ def main() -> int:
 
     print("\nSkaner podaje prawdziwe stany portów." if truthful
           else "\nSKANER PODAJE NIEPRAWDZIWE STANY PORTÓW na tym systemie.")
-    return 0 if truthful else 1
+    if not echo_works:
+        print("ECHO ICMP NIE DZIAŁA, więc --traceroute nie pokaże routerów.")
+    return 0 if truthful and echo_works else 1
 
 
 if __name__ == "__main__":

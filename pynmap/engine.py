@@ -37,6 +37,7 @@ from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from typing import TYPE_CHECKING
 
 from .constants import (
     DEFAULT_MAX_SOCKETS,
@@ -58,6 +59,11 @@ from .timing import (
     UltraTimingVals,
 )
 from .trace import PacketTrace
+
+if TYPE_CHECKING:
+    from .traceroute import Route
+
+NO_ROUTE = "brak trasy do tego adresu"      # uwaga przy hoście w raporcie
 
 # getrlimit istnieje tylko na Uniksach; na Windowsie bierzemy stałą
 try:  # pragma: no cover - zależne od systemu
@@ -881,6 +887,7 @@ class HostReport:
     # ostrzeżenia, które osłabiają wiarygodność wyniku
     notes: list[str] = field(default_factory=list)
     scripts: tuple[ScriptResult, ...] = ()     # skrypty z hostrule
+    route: Route | None = None                 # --traceroute
     started_at: float | None = None      # czas zegarowy (time.time())
     listed: bool = False                 # -sL: tylko wypisany, o nic nie pytany
 

@@ -32,9 +32,11 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from enum import Enum
+from pathlib import Path
 
 from .constants import PortState, Reason, ScanType, TcpFlags
 from .engine import (
+    NO_ROUTE,
     HostScanStats,
     Launch,
     Probe,
@@ -96,7 +98,12 @@ class _StopAtFirstAnswer:
     def _answer(self, host, probe, state, reason, now, reason_ttl=None):
         super()._answer(host, probe, state, reason, now, reason_ttl=reason_ttl)
         if state is not PortState.FILTERED:
+            host.target.answered = host.target.answered or self._question(probe.port)
             host.abandon()
+
+    def _question(self, port) -> PingProbe | None:
+        """O co pytała sonda; --traceroute użyje tego samego pytania."""
+        return PingProbe(PingKind.SYN, port)
 
     def _host_done(self, host: HostScanStats) -> None:
         super()._host_done(host)
@@ -145,11 +152,17 @@ class UdpPing(_StopAtFirstAnswer, UdpScanner):
     def _icmp_verdict(self, reason: Reason, from_target: bool) -> PortState:
         return PortState.OPEN if from_target else PortState.FILTERED
 
+    def _question(self, port) -> PingProbe:
+        return PingProbe(PingKind.UDP, port)
+
 
 class RawPing(_StopAtFirstAnswer, RawScanner):
     """ICMP i TCP przez surowe sockety. Elementem kolejki jest PingProbe."""
 
     icmp_types = (0, 3, 11, 14)
+
+    def _question(self, port) -> PingProbe:
+        return port
 
     def _build_packet(self, host: HostScanStats, probe: Probe) -> bytes:
         question: PingProbe = probe.port
@@ -238,6 +251,9 @@ class ArpPing(_StopAtFirstAnswer, UltraScan):
 
     late_replies = True
 
+    def _question(self, port) -> None:
+        return None
+
     def __init__(self, opts: ScanOptions, interface: str):
         super().__init__(opts)
         # W sieci lokalnej ćwierć sekundy ciszy to już długo (nmap: RLD_TIME / 4)
@@ -259,7 +275,7 @@ class ArpPing(_StopAtFirstAnswer, UltraScan):
         host = super()._make_host(target)
         host.source_ip = self.opts.source_ip or get_source_address(target.ip)
         if host.source_ip is None:
-            self._skip_host(host, "brak trasy do tego adresu")
+            self._skip_host(host, NO_ROUTE)
         else:
             self._hosts[target.ip] = host
         return host
@@ -349,6 +365,32 @@ def local_interface(ip: str, routes: str | None = None) -> str | None:
         if best is None or candidate[:2] > best[:2]:
             best = candidate
     return best[2] if best and best[3] else None
+
+
+_ETHERNET, _NO_ARP = 1, 0x80             # /sys/class/net/<interfejs>/type i flags (IFF_NOARP)
+
+
+def crosses_no_router(target: Target) -> bool:
+    """
+    Czy pakiet dojdzie do celu bez routera po drodze.
+
+    Trasa bez bramy to za mało: tak samo wygląda tunel VPN, a za nim może być
+    i dziesięć routerów. Dlatego liczy się odpowiedź na ARP albo zwykła karta
+    sieciowa. False znaczy też "nie wiadomo".
+    """
+    if target.mac:
+        return True
+    interface = None if target.is_ipv6 else local_interface(target.ip)
+    if interface is None:
+        return False
+    try:
+        kind, flags = (
+            int(Path(f"/sys/class/net/{interface}/{name}").read_text(), 0)
+            for name in ("type", "flags")
+        )
+    except (OSError, ValueError):
+        return False
+    return kind == _ETHERNET and not flags & _NO_ARP
 
 
 # Ile pytań naraz zadajemy systemowi i ile najdłużej trwa jedno (SendARP)

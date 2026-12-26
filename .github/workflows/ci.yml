@@ -49,6 +49,9 @@ jobs:
       - name: Testy jako root (włącza testy -sS na raw socketach)
         run: sudo "$(which python)" -m pytest tests/ -q
 
+      - name: Trasa przez udawane routery, z rootem i bez
+        run: sudo "$(which python)" ci/tunnel_lab.py
+
       - name: Build wersji C (-Wall -Wextra -Wpedantic)
         run: |
           # pipefail jest konieczny: domyslna powloka to 'bash -e' BEZ pipefail,
@@ -92,6 +95,10 @@ jobs:
       - name: To samo jako root (-sS musi odmówić, a nie skłamać)
         if: runner.os == 'macOS'
         run: sudo "$(which python)" ci/platform_probe.py
+
+      - name: Trasa przez udawane routery (na Windowsie nie ma TUN)
+        if: runner.os == 'macOS'
+        run: sudo "$(which python)" ci/tunnel_lab.py
 
       - name: Testy
         run: |

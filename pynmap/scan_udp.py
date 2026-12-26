@@ -145,13 +145,7 @@ class UdpScanner(SocketScanner):
     def _configure_socket(self, sock: socket.socket, host: HostScanStats) -> None:
         # bez tego jądro odmawia wysłania na adres rozgłoszeniowy
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        if _DETAILED_ERRORS:
-            if host.target.is_ipv6:
-                sock.setsockopt(socket.IPPROTO_IPV6, _IPV6_RECVERR, 1)
-                sock.setsockopt(socket.IPPROTO_IPV6, _IPV6_RECVHOPLIMIT, 1)
-            else:
-                sock.setsockopt(socket.IPPROTO_IP, _IP_RECVERR, 1)
-                sock.setsockopt(socket.IPPROTO_IP, _IP_RECVTTL, 1)
+        want_icmp_details(sock)
         super()._configure_socket(sock, host)
 
     # -- odbiór -------------------------------------------------------------
@@ -159,13 +153,13 @@ class UdpScanner(SocketScanner):
     def _ready(self, host: HostScanStats, probe: Probe, now: float, code: int = 0) -> None:
         """Gniazdo ma odpowiedź. `code` to błąd, który już odebrało send()."""
         ttl = reply = None
-        icmp = _read_icmp_error(probe.sock)
+        icmp = read_icmp_error(probe.sock)
         if icmp is not None:
             reason, sender, ttl = icmp
             state = self._icmp_verdict(reason, sender == host.target.ip)
         else:
             if not code:
-                code, ttl, reply = _read_datagram(probe.sock)
+                code, ttl, reply = read_datagram(probe.sock)
             if code and code not in _SOCKET_ERRORS:
                 return                           # fałszywy alarm albo błąd nie o porcie
             state, reason = _SOCKET_ERRORS[code] if code else _OPEN
@@ -202,7 +196,19 @@ def _send(sock: socket.socket, payload: bytes) -> int:
     return 0
 
 
-def _read_datagram(sock: socket.socket) -> tuple[int, int | None, bytes]:
+def want_icmp_details(sock: socket.socket) -> None:
+    """Prosi jądro o TTL odpowiedzi i o treść błędów ICMP. Poza Linuksem nic nie robi."""
+    if not _DETAILED_ERRORS:
+        return
+    if sock.family == socket.AF_INET6:
+        sock.setsockopt(socket.IPPROTO_IPV6, _IPV6_RECVERR, 1)
+        sock.setsockopt(socket.IPPROTO_IPV6, _IPV6_RECVHOPLIMIT, 1)
+    else:
+        sock.setsockopt(socket.IPPROTO_IP, _IP_RECVERR, 1)
+        sock.setsockopt(socket.IPPROTO_IP, _IP_RECVTTL, 1)
+
+
+def read_datagram(sock: socket.socket) -> tuple[int, int | None, bytes]:
     """Odbiera odpowiedź usługi: (0, TTL, treść) albo (błąd gniazda, None, nic)."""
     try:
         if not _DETAILED_ERRORS:
@@ -213,7 +219,7 @@ def _read_datagram(sock: socket.socket) -> tuple[int, int | None, bytes]:
         return exc.errno or errno.EAGAIN, None, b""
 
 
-def _read_icmp_error(sock: socket.socket) -> tuple[Reason, str, int | None] | None:
+def read_icmp_error(sock: socket.socket) -> tuple[Reason, str, int | None] | None:
     """Błąd ICMP z kolejki gniazda: (powód, nadawca, TTL). Tylko Linux."""
     while _DETAILED_ERRORS:
         try:

@@ -26,9 +26,13 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from itertools import product
+from typing import TYPE_CHECKING
 
 from .constants import Reason
 from .timing import TimeoutInfo
+
+if TYPE_CHECKING:
+    from .discovery import PingProbe
 
 
 class TargetSpecError(ValueError):
@@ -40,7 +44,7 @@ class Target:
     """
     Jeden cel skanowania — odpowiednik klasy Target z Target.cc.
 
-    nmapowy Target trzyma też trasę, interfejs i wyniki detekcji systemu;
+    nmapowy Target trzyma też interfejs, porty, trasę i wyniki detekcji systemu;
     tu wystarczą adres, nazwa i to, co ustaliło wykrywanie hostów.
     """
 
@@ -52,6 +56,7 @@ class Target:
     up: bool | None = None
     up_reason: Reason = Reason.NORESPONSE
     up_reason_ttl: int | None = None
+    answered: PingProbe | None = None    # pytanie, na które odpowiedział
     rtt: TimeoutInfo | None = field(default=None, repr=False)
     # ile już trwały skany portów tego hosta; --host-timeout liczy je łącznie
     scan_time_s: float = 0.0

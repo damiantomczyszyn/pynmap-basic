@@ -46,6 +46,7 @@ from .trace import PacketTrace
 if TYPE_CHECKING:
     from .script_engine import ScriptOptions
     from .service_scan import VersionOptions
+    from .traceroute import TraceOptions
 
 DEFAULT_TOP_PORTS = 1000
 DEFAULT_INTENSITY = 7            # -sV; --version-light to 2, --version-all to 9
@@ -67,7 +68,6 @@ _UNSUPPORTED = {
     "-f": "fragmentacja",
     "-e": "wybór interfejsu",
     "-iR": "losowe cele z internetu",
-    "--traceroute": "śledzenie trasy",
     "--script-updatedb": "niepotrzebne: katalog ze skryptami jest czytany za każdym razem",
 }
 
@@ -253,6 +253,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="tylko sprawdź, które hosty żyją")
     disc.add_argument("-Pn", dest="skip_ping", action="store_true",
                       help="nie sprawdzaj, skanuj każdy adres")
+    disc.add_argument("--traceroute", action="store_true",
+                      help="pokaż routery na drodze do każdego żywego hosta")
     disc.add_argument("-PE", dest="ping_probes", action="append_const",
                       const=[PingProbe(PingKind.ECHO)], help="pytaj przez ICMP echo")
     disc.add_argument("-PP", dest="ping_probes", action="append_const",
@@ -336,7 +338,7 @@ def build_parser() -> argparse.ArgumentParser:
     scripts.add_argument("--script-help", metavar="WYBÓR",
                          help="opisz wybrane skrypty (all = wszystkie) i zakończ")
     scripts.add_argument("-A", dest="aggressive", action="store_true",
-                         help="to samo co -sV -sC")
+                         help="to samo co -sV -sC --traceroute")
 
     timing = parser.add_argument_group("tempo (czas: 500ms, 30s, 5m, 2h)")
     timing.add_argument("-T", dest="timing_level", type=_timing_level, metavar="0-5", default=3,
@@ -608,6 +610,23 @@ def build_version_options(args: argparse.Namespace) -> VersionOptions | None:
     )
 
 
+def build_trace_options(
+    args: argparse.Namespace, scans: tuple[ScanOptions, ...]
+) -> TraceOptions | None:
+    if not (args.traceroute or args.aggressive):
+        return None
+    from .route_probes import tracing_problem
+    from .traceroute import TraceOptions
+
+    problem = tracing_problem()
+    if problem and args.traceroute:
+        raise UsageError(f"--traceroute: {problem}")
+    if problem:
+        print(f"pynmap: pomijam --traceroute: {problem}", file=sys.stderr)
+        return None
+    return TraceOptions(scans=scans, resolve=args.resolve_dns)
+
+
 def script_rules(args: argparse.Namespace) -> str:
     """Wszystko, co wybrano, w postaci jednej wartości --script."""
     default = ["default"] if args.default_scripts or args.aggressive else []
@@ -665,6 +684,7 @@ def build_plan(
         list_only=args.list_only,
         scans=scans,
         version=build_version_options(args),
+        traceroute=build_trace_options(args, scans),
         scripts=build_script_options(args, services or ServiceDB(prefer_system=False)),
         ping=not (args.skip_ping or args.list_only),
         ping_probes=tuple(chain.from_iterable(args.ping_probes or ())),
@@ -693,6 +713,8 @@ def check_no_port_options(args: argparse.Namespace) -> None:
                           ("--top-ports", args.top_ports is not None)):
         if given:
             raise UsageError(f"{option} nie ma sensu z {stage}, bo nie będzie skanu portów")
+    if args.traceroute and args.list_only:
+        raise UsageError("--traceroute nie ma sensu z -sL, bo -sL niczego nie wysyła")
 
 
 def collect_targets(args: argparse.Namespace):
@@ -840,7 +862,7 @@ def _main(argv: list[str]) -> int:
         print(describe_scripts(args.script_help))
         return 0
     if args.aggressive:
-        print("pynmap: -A uruchamia -sV i -sC; wykrywania systemu (-O) i --traceroute jeszcze nie ma",
+        print("pynmap: -A uruchamia -sV, -sC i --traceroute; wykrywania systemu (-O) jeszcze nie ma",
               file=sys.stderr)
     services = ServiceDB(services_path=args.services)
     opts = build_options(args)
