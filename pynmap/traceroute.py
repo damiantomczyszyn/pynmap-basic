@@ -13,7 +13,7 @@ wspólny początek trasy:
     r1 ─ r2     └ B       B            4 3         r3 znamy, więc i drogę do niego
           └─ r4 ─ C       C            4 3 2       r2 znamy
 
-Przy 64 hostach za tymi samymi dziesięcioma routerami to ok. 140 pakietów
+Przy 64 hostach za tymi samymi dziesięcioma routerami to ok. 150 pakietów
 zamiast 700. Ważniejsze jest jednak to, że typowy router odpowiada w ten sposób
 najwyżej raz na sekundę i odpytywany o każdy host z osobna głównie by milczał.
 """

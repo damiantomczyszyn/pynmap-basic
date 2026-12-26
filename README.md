@@ -82,7 +82,7 @@ Można też zainstalować polecenie `pynmap` przez `pip install -e .`
 
 ### Uprawnienia
 
-Bez uprawnień działają `-sT`, `-sU` i wykrywanie hostów przez `connect()`.
+Bez uprawnień działają `-sT`, `-sU`, `--traceroute` i wykrywanie hostów przez `connect()`.
 Skany surowymi pakietami i ARP wymagają Linuksa oraz `CAP_NET_RAW`, czyli
 `sudo` albo polecenia poniżej. Bez podanego typu skanu program sam wybiera:
 `-sS` z uprawnieniami, `-sT` bez nich.
@@ -97,11 +97,11 @@ będzie mógł otwierać surowe sockety. Na maszynie współdzielonej lepsze jes
 
 ### Windows i macOS
 
-| | `-sT` i `-sU` | wykrywanie hostów | skany surowe (`-sS`, `-sA`, …) |
-|---|---|---|---|
-| Linux | działają | ARP, ICMP i TCP; bez uprawnień `connect()` | z `CAP_NET_RAW` |
-| Windows | działają | ARP w sieci lokalnej, dalej `connect()` | **niedostępne** |
-| macOS | działają | `connect()` | **niedostępne** |
+| | `-sT` i `-sU` | `--traceroute` | wykrywanie hostów | skany surowe (`-sS`, `-sA`, …) |
+|---|---|---|---|---|
+| Linux | działają | działa | ARP, ICMP i TCP; bez uprawnień `connect()` | z `CAP_NET_RAW` |
+| Windows | działają | tylko IPv4 | ARP w sieci lokalnej, dalej `connect()` | **niedostępne** |
+| macOS | działają | tylko IPv4 | `connect()` | **niedostępne** |
 
 Poza Linuksem skany surowe od razu odmawiają, z podaniem powodu. Uprawnienia
 administratora nic tu nie zmieniają: Windows blokuje wysyłanie segmentów TCP
@@ -120,8 +120,8 @@ tyle nie czeka i zamknięty port wychodziłby jako `filtered`. Wymaga to Windows
 10 1709 lub nowszego; na starszym zamknięte porty mogą wyglądać na filtrowane.
 
 CI sprawdza to na prawdziwym Windowsie i macOS. Jeśli u Ciebie wynik się nie
-zgadza, uruchom diagnostykę. Mierzy, co system zgłasza dla `connect()` i UDP,
-i skanuje na `localhost` porty, których stan sama ustawiła:
+zgadza, uruchom diagnostykę. Mierzy, co system zgłasza dla `connect()`, UDP i echa
+ICMP, i skanuje na `localhost` porty, których stan sama ustawiła:
 
 ```bash
 python3 ci/platform_probe.py
@@ -157,6 +157,9 @@ python3 -m pynmap -sT -sC --open -T4 -p 22,80,443,445,1883,6053,8080,8123 192.16
 # usługi UDP: DNS, SNMP, mDNS, CoAP, KNX, żarówki i gniazdka Wi-Fi
 python3 -m pynmap -sU -F 192.168.1.10
 
+# którędy idą pakiety do serwera
+python3 -m pynmap -sT -F --traceroute scanme.nmap.org
+
 # delikatnie: urządzenie IoT, które gubi się przy szybkim skanie
 python3 -m pynmap -sT -F --max-rate 20 192.168.1.42
 
@@ -177,7 +180,8 @@ sudo python3 -m pynmap -sS -oA raport 192.168.1.10
 | Typ skanu | `-sS`, `-sT`, `-sU`, `-sA`, `-sW`, `-sF`, `-sN`, `-sX`, `-sM`, `--scanflags`; `-sU` można łączyć z jednym skanem TCP |
 | Porty | `-p 22,80-90`, `-p T:22,U:53`, `-p ssh,http*`, `-F`, `--top-ports`, `--exclude-ports`, `-r` |
 | Usługi i wersje | `-sV`, `--version-intensity`, `--version-light`, `--version-all`, `--version-trace`, `--allports`, `--versiondb`, `--versiondb-add` |
-| Skrypty | `-sC`, `--script`, `--script-args`, `--script-args-file`, `--script-help`, `--script-timeout`, `--script-trace`, `-A` |
+| Skrypty | `-sC`, `--script`, `--script-args`, `--script-args-file`, `--script-help`, `--script-timeout`, `--script-trace` |
+| Trasa | `--traceroute`; `-A` to razem `-sV -sC --traceroute` |
 | Tempo | `-T0`…`-T5`, `--min-rate`, `--max-rate`, `--max-retries`, `--host-timeout`, `--scan-delay`, `--max-scan-delay`, `--{initial,min,max}-rtt-timeout`, `--{min,max}-parallelism`, `--{min,max}-hostgroup`, `--defeat-icmp-ratelimit` |
 | Pakiety | `-g`, `-S`, `--ttl` |
 | Podgląd | Enter w trakcie skanu, `--stats-every`, `--noninteractive`, `--packet-trace` |
@@ -249,6 +253,54 @@ Lista skryptów, wybieranie i pisanie własnych krok po kroku:
 
 ---
 
+## Trasa do hosta
+
+`--traceroute` pokazuje routery po drodze. Nie wymaga uprawnień, także na Windowsie
+i macOS (nmap potrzebuje roota albo Npcapa).
+
+```
+$ python3 -m pynmap -n -p 80 --traceroute 198.18.83.2 198.18.85.2
+pynmap-basic scan report for 198.18.83.2
+Host is up (0.00038s latency).
+PORT   STATE SERVICE
+80/tcp open  http
+
+TRACEROUTE (using port 80/tcp)
+HOP RTT     ADDRESS
+1   0.78 ms 198.18.80.2
+2   0.76 ms 198.18.81.2
+3   0.73 ms 198.18.82.2
+4   0.91 ms 198.18.83.2
+
+pynmap-basic scan report for 198.18.85.2
+Host is up (0.00017s latency).
+PORT   STATE  SERVICE
+80/tcp closed http
+
+TRACEROUTE (using port 80/tcp)
+HOP RTT     ADDRESS
+-   Hops 1-2 are the same as for 198.18.83.2
+3   ...
+4   1.30 ms 198.18.85.2
+```
+
+**Czym pyta.** Pakietem, na który host już raz odpowiedział, tutaj na port 80.
+Zapora, która przepuściła skan, przepuści więc i to pytanie, a zwykły `traceroute`
+często się na niej zatrzymuje. Windows i macOS pozwalają zwykłym programom tylko na echo
+ICMP (jak w `tracert`), dlatego cel, który na nie milczy, program znajduje tam przez
+`connect()`.
+
+**`...`** to router, który pakiety przesyła, ale sam się nie odzywa. Bywa też, że
+odpowiada najwyżej raz na sekundę, więc drugi skan pokaże więcej.
+
+**Wiele hostów naraz.** O wspólny początek trasy program pyta raz. 64 hosty za tymi
+samymi dziesięcioma routerami to ok. 150 pakietów zamiast 700.
+
+**Gdy router odmówi**, trasa się na nim kończy, a pod tabelą jest powód:
+`Dalej nie ma drogi: 198.18.82.2 odpowiada admin-prohibited.`
+
+---
+
 ## Skan UDP
 
 W TCP za zamknięty i otwarty port odpowiada jądro. W UDP jest inaczej, i stąd
@@ -290,10 +342,11 @@ REJECT), uruchamia nmapa i pynmap **tymi samymi poleceniami** i porównuje wynik
 `-oX`: stan i powód każdego portu, wykryte hosty, rozwinięte cele i listy portów
 oraz czas. Drugi host udaje 250 usług, dla których porównywane jest wszystko, co
 `-sV` o nich mówi. Trzeci rozmawia ze skryptami, a ich wyniki mają się zgadzać co
-do znaku. Test sprawdza też ślad pakietów i nasz XML ze schematem nmapa
+do znaku. Kolejne leżą za czterema routerami, z których jeden milczy, i tam
+porównywane są trasy. Test sprawdza też ślad pakietów i nasz XML ze schematem nmapa
 (`nmap.dtd`).
 
-**55 z 55 scenariuszy zgodnych**, zarówno z nmapem 7.94, jak i 7.98. Test chodzi
+**65 z 65 scenariuszy zgodnych**, zarówno z nmapem 7.94, jak i 7.98. Test chodzi
 w CI, a skan wyraźnie wolniejszy niż w nmapie też go oblewa.
 
 | Skan (czas w sekundach) | nmap | pynmap |
@@ -305,6 +358,7 @@ w CI, a skan wyraźnie wolniejszy niż w nmapie też go oblewa.
 | `-sU -T4`, 140 portów, cel bez limitu ICMP | 1,4 | 1,8 |
 | `-sV -T5`, 218 usług | 16,2 | 17,6 |
 | `--script`, 18 skryptów na 13 portach | 17,4 | 2,3 |
+| `--traceroute` do hosta, który milczy | 9,1 | 3,3 |
 
 Świadome różnice:
 
@@ -313,6 +367,8 @@ w CI, a skan wyraźnie wolniejszy niż w nmapie też go oblewa.
   ([pełna lista](docs/wykrywanie-wersji.md#różnice-względem-nmapa)),
 - skrypty są w Pythonie, nie w Lua, i mają limit czasu
   ([pełna lista](docs/skrypty.md#różnice-względem-nmapa)),
+- `--traceroute` kończy trasę na routerze, który odmówił, i podaje powód; nmap
+  powtarza jego adres do trzydziestego skoku,
 - na `-PU` każdy błąd ICMP od samego celu dowodzi, że host żyje; nmap uznaje
   tylko dwa kody,
 - na odpowiedź czekamy co najmniej 10 ms dłużej, niż wynosi RTT; nmap na bardzo
@@ -343,8 +399,8 @@ Dlaczego nie zwykły hosting: [`docs/darmowy-hosting.md`](docs/darmowy-hosting.m
 ## Jak to działa
 
 ```
-cele ─> wykrywanie hostów ─> odwrotny DNS ─> skan portów ─> usługi ─> skrypty ─> raport hosta
-        ARP / ICMP / TCP     tylko żywe      grupami        -sV       -sC
+cele ─> wykrywanie hostów ─> odwrotny DNS ─> skan portów ─> usługi ─> trasa ─> skrypty ─> raport
+        ARP / ICMP / TCP     tylko żywe      grupami        -sV                -sC
 ```
 
 Jeden silnik (`engine.py`) kolejkuje sondy, ponawia je i steruje tempem.
@@ -368,6 +424,8 @@ pynmap/
   service_scan.py  -sV: rozmowa z usługą                       <- service_scan.cc
   service_probes.py  -sV: czytnik bazy pytań i wzorców         <- service_scan.cc
   service-probes   -sV: wbudowana baza
+  traceroute.py    --traceroute: o co i kiedy pytać             <- traceroute.cc
+  route_probes.py  --traceroute: jak wysłać jedną sondę         <- traceroute.cc
   script_engine.py -sC: wczytywanie, wybór i uruchamianie      <- nse_main.lua
   scripting.py     -sC: to, z czego korzysta autor skryptu     <- nselib/
   scripts/         -sC: wbudowane skrypty                      <- scripts/
@@ -380,7 +438,7 @@ pynmap/
   scan_socket.py ports.py services.py vendors.py constants.py winsock.py
 
 c_reference/       silnik -sT w C11, do porównania
-ci/                porównanie z nmapem, skan kontenerów, diagnostyka systemu
+ci/                porównanie z nmapem, sztuczne routery, skan kontenerów, diagnostyka
 docs/              architektura nmapa, stany portów, wersje usług, skrypty, C a Python, plany
 tests/             testy (pytest); simnet.py to symulowana sieć z wirtualnym zegarem
 ```
@@ -422,17 +480,18 @@ sudo python3 ci/nmap_diff.py
 ```
 
 Na każdy push CI uruchamia testy na Linuksie (Python 3.10 i 3.13, zwykły
-użytkownik i root), Windowsie i macOS, porównanie z nmapem, skan prawdziwych
-usług w kontenerach oraz kompilację wersji C z AddressSanitizerem.
+użytkownik i root), Windowsie i macOS, porównanie z nmapem, trasy przez sztuczne
+routery (Linux i macOS), skan prawdziwych usług w kontenerach oraz kompilację
+wersji C z AddressSanitizerem.
 
 ---
 
 ## Czego tu nie ma
 
-- wykrywania systemu (`-O`) i `--traceroute`,
+- wykrywania systemu (`-O`),
 - skryptów NSE w Lua (są [własne, w Pythonie](docs/skrypty.md)),
 - skanu SCTP i protokołów IP, idle scanu,
-- IPv6 w skanach surowych (`-sT` i `-sU` obsługują oba protokoły),
+- IPv6 w skanach surowych (`-sT` i `-sU` obsługują oba protokoły, `--traceroute` na Linuksie),
 - skanów surowych poza Linuksem,
 - fragmentacji, wabików i innych technik unikania wykrycia.
 

@@ -35,20 +35,49 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 NMAP_DATA = Path("/usr/share/nmap")
 
-NETNS = "pynmap-lab"
-OUTSIDE, INSIDE = "pynmap-lab0", "pynmap-lab1"
-SCANNER, TARGET, NETWORK = "198.18.99.1", "198.18.99.2", "198.18.99.0"   # RFC 2544
+# Każdy host to przestrzeń nazw pynmap-<nazwa>. W sieci numer N (RFC 2544) skaner ma
+# adres 198.18.N.1, a cel 198.18.N.2.
+SCANNER, TARGET, NETWORK = "198.18.99.1", "198.18.99.2", "198.18.99.0"
 BROADCAST = "198.18.99.255"
-# Drugi host, z domyślnym w Linuksie limitem: jeden błąd ICMP na sekundę
-LIMITED_NETNS, LIMITED_OUTSIDE, LIMITED_INSIDE = "pynmap-lim", "pynmap-lim0", "pynmap-lim1"
-LIMITED_SCANNER, LIMITED = "198.18.97.1", "198.18.97.2"
-# Trzeci udaje kilkaset usług: na każdym porcie inna odpowiedź z tests/service_samples.py
-SERVICE_NETNS, SERVICE_OUTSIDE, SERVICE_INSIDE = "pynmap-srv", "pynmap-srv0", "pynmap-srv1"
-SERVICE_SCANNER, SERVICE_HOST = "198.18.96.1", "198.18.96.2"
+LIMITED = "198.18.97.2"                 # z domyślnym w Linuksie limitem: jeden błąd ICMP na sekundę
+SERVICE_HOST = "198.18.96.2"            # na każdym porcie inna odpowiedź z tests/service_samples.py
+SCRIPT_HOST = "198.18.95.2"             # rozmawia ze skryptami: ci/script_host.py
 SILENT_PORT, FIRST_SERVICE_PORT = 30000, 30001
-# Czwarty rozmawia ze skryptami: ci/script_host.py
-SCRIPT_NETNS, SCRIPT_OUTSIDE, SCRIPT_INSIDE = "pynmap-skr", "pynmap-skr0", "pynmap-skr1"
-SCRIPT_SCANNER, SCRIPT_HOST = "198.18.95.1", "198.18.95.2"
+
+# Sieć do --traceroute. Host 83.4 odpowiada tylko na echo, 83.5 na nic, a router r4 nie
+# przyznaje się, że wyrzucił pakiet. W IPv6 sieć numer N to fd00:N::/64.
+#
+#     skaner ─80─ r1 ─81─ r2 ─82─ r3 ─83─ lan3 (83.2 do 83.5)
+#                         └──84─ r4 ─85─ lan4 (85.2 i 85.3)
+CABLES = (("", 80, "r1"), ("r1", 81, "r2"), ("r2", 82, "r3"), ("r3", 83, "lan3"),
+          ("r2", 84, "r4"), ("r4", 85, "lan4"))
+ROUTES = (                              # kto, do jakiej sieci (None: wszędzie), przez jaki adres
+    *(("", net, "80.2") for net in range(81, 86)),
+    ("r1", None, "81.2"), ("r2", 80, "81.1"), ("r2", 83, "82.2"), ("r2", 85, "84.2"),
+    ("r3", None, "82.1"), ("r4", None, "84.1"), ("lan3", None, "83.1"), ("lan4", None, "85.1"),
+)
+MORE_ADDRESSES = (("lan3", "83.3"), ("lan3", "83.4"), ("lan3", "83.5"), ("lan4", "85.3"))
+HOSTS = ("lab", "lim", "srv", "skr", *(right for _left, _net, right in CABLES))
+HAS_IPV6 = Path("/proc/net/if_inet6").exists()
+SILENT_HOSTS = """
+table inet lab {
+  chain input {
+    type filter hook input priority 0; policy accept;
+    ip daddr 198.18.83.4 icmp type != echo-request drop
+    ip daddr 198.18.83.4 meta l4proto != icmp drop
+    ip daddr 198.18.83.5 drop
+  }
+}
+"""
+SILENT_ROUTER = """
+table inet lab {
+  chain output {
+    type filter hook output priority 0; policy accept;
+    icmp type time-exceeded drop
+    icmpv6 type time-exceeded drop
+  }
+}
+"""
 
 # Najdłuższy scenariusz trwa w obu programach kilkanaście sekund
 TIME_LIMIT_S = 60
@@ -188,46 +217,86 @@ def sh(*command: str, **kwargs) -> subprocess.CompletedProcess:
     return subprocess.run(command, check=True, capture_output=True, text=True, **kwargs)
 
 
-def add_host(netns: str, outside: str, inside: str, scanner: str, target: str, limit: int):
-    """Host w osobnej przestrzeni nazw, połączony z nami kablem veth."""
-    run_inside = ("ip", "netns", "exec", netns)
-    sh("ip", "netns", "add", netns)
-    sh("ip", "link", "add", outside, "type", "veth", "peer", "name", inside, "netns", netns)
-    sh("ip", "addr", "add", f"{scanner}/24", "dev", outside)
-    sh("ip", "link", "set", outside, "up")
-    sh(*run_inside, "ip", "addr", "add", f"{target}/24", "dev", inside)
-    sh(*run_inside, "ip", "link", "set", inside, "up")
-    sh(*run_inside, "ip", "link", "set", "lo", "up")
-    sh(*run_inside, "sysctl", "-qw", f"net.ipv4.icmp_ratelimit={limit}")
-    if not limit:
-        # Jest jeszcze limit wspólny dla wszystkich odbiorców, a scenariusze
-        # idą równolegle. Osobny w każdej przestrzeni nazw od Linuksa 6.12;
-        # starszego nie ruszamy, bo dotyczyłby całej maszyny.
-        for name in ("icmp_msgs_per_sec", "icmp_msgs_burst"):
-            subprocess.run([*run_inside, "sysctl", "-qw", f"net.ipv4.{name}=100000"],
-                           capture_output=True)
-    return run_inside
+def inside(name: str) -> tuple[str, ...]:
+    """Początek polecenia, które ma się wykonać na danym hoście; "" to my."""
+    return ("ip", "netns", "exec", f"pynmap-{name}") if name else ()
+
+
+def add_host(name: str, icmp_limit_ms: int = 0) -> None:
+    """
+    Nowa przestrzeń nazw. Bez limitu błędów ICMP powody są powtarzalne.
+
+    Z limitem część portów odpowiadałaby raz "admin-prohibited", a raz wcale.
+    """
+    sh("ip", "netns", "add", f"pynmap-{name}")
+    sh(*inside(name), "ip", "link", "set", "lo", "up")
+    limit = f"icmp_ratelimit={icmp_limit_ms}" if icmp_limit_ms else "icmp_ratemask=0"
+    sh(*inside(name), "sysctl", "-qw", f"net.ipv4.{limit}")
+
+
+def cable(left: str, net: int, right: str) -> None:
+    """Łączy dwa hosty kablem veth i nadaje końcom adresy .1 i .2."""
+    ours, theirs = f"pynmap-{right}", f"pynmap-{left or 'my'}"
+    sh(*inside(left), "ip", "link", "add", ours, "type", "veth",
+       "peer", "name", theirs, "netns", f"pynmap-{right}")
+    for name, interface, address in ((left, ours, f"{net}.1"), (right, theirs, f"{net}.2")):
+        sh(*inside(name), "ip", "link", "set", interface, "up")
+        add_address(name, interface, address)
+
+
+def add_address(name: str, interface: str, address: str) -> None:
+    sh(*inside(name), "ip", "addr", "add", f"198.18.{address}/24", "dev", interface)
+    if HAS_IPV6:
+        sh(*inside(name), "ip", "addr", "add", f"{ipv6(address)}/64", "dev", interface, "nodad")
+
+
+def ipv6(address: str) -> str:
+    net, _, host = address.partition(".")
+    return f"fd00:{net}::{host}"
+
+
+def add_routers() -> None:
+    for _left, _net, name in CABLES:
+        add_host(name)
+        sh(*inside(name), "sysctl", "-qw", "net.ipv4.ip_forward=1")
+        if HAS_IPV6:
+            sh(*inside(name), "sysctl", "-qw", "net.ipv6.conf.all.forwarding=1",
+               "net.ipv6.icmp.ratelimit=0")
+    for ends in CABLES:
+        cable(*ends)
+    for name, address in MORE_ADDRESSES:
+        add_address(name, f"pynmap-r{name[-1]}", address)
+    for name, net, via in ROUTES:
+        sh(*inside(name), "ip", "route", "add", f"198.18.{net}.0/24" if net else "default",
+           "via", f"198.18.{via}")
+        if HAS_IPV6:
+            sh(*inside(name), "ip", "-6", "route", "add", f"fd00:{net}::/64" if net else "default",
+               "via", ipv6(via))
+    sh(*inside("lan3"), "nft", "-f", "-", input=SILENT_HOSTS)
+    sh(*inside("r4"), "nft", "-f", "-", input=SILENT_ROUTER)
 
 
 @contextlib.contextmanager
 def lab(directory: Path):
     """Izolowana sieć; sprząta po sobie także po błędzie."""
     servers = []
+
+    def serve(name: str, *script: str, **kwargs) -> subprocess.Popen:
+        servers.append(subprocess.Popen(
+            [*inside(name), sys.executable, *script], stdout=subprocess.PIPE, text=True, **kwargs))
+        return servers[-1]
+
     remove_lab()     # pozostałość po przebiegu zabitym przez SIGKILL
     try:
-        # Bez limitu błędów ICMP powody są powtarzalne. Z limitem część portów
-        # odpowiadałaby raz "admin-prohibited", a raz wcale.
-        inside = add_host(NETNS, OUTSIDE, INSIDE, SCANNER, TARGET, limit=0)
-        add_host(LIMITED_NETNS, LIMITED_OUTSIDE, LIMITED_INSIDE, LIMITED_SCANNER, LIMITED,
-                 limit=1000)
-        sh(*inside, "nft", "-f", "-", input=FIREWALL)
-        ports = json.dumps([LISTENING, UDP_ECHO, UDP_EMPTY, UDP_SILENT])
-        servers.append(subprocess.Popen(
-            [*inside, sys.executable, "-I", "-c", SERVER, ports],
-            stdout=subprocess.PIPE, text=True,
-        ))
-        inside = add_host(SERVICE_NETNS, SERVICE_OUTSIDE, SERVICE_INSIDE, SERVICE_SCANNER,
-                          SERVICE_HOST, limit=0)
+        add_host("lab")
+        cable("", 99, "lab")
+        sh(*inside("lab"), "nft", "-f", "-", input=FIREWALL)
+        serve("lab", "-I", "-c", SERVER, json.dumps([LISTENING, UDP_ECHO, UDP_EMPTY, UDP_SILENT]))
+        add_host("lim", icmp_limit_ms=1000)
+        cable("", 97, "lim")
+        add_routers()
+        serve("lan3", "-I", "-c", SERVER, json.dumps([[80], [53], [], []]))
+
         certificate = directory / "cert.pem"
         sh("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
            "-subj", "/C=PL/ST=Mazowieckie/O=Laboratorium/CN=lab.example",
@@ -235,19 +304,15 @@ def lab(directory: Path):
            "-keyout", str(directory / "key.pem"), "-out", str(certificate))
         with certificate.open("a") as file:
             file.write((directory / "key.pem").read_text())
-        servers.append(subprocess.Popen(
-            [*inside, sys.executable, "-I", "-c", SERVICES, str(certificate)],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-        ))
+        add_host("srv")
+        cable("", 96, "srv")
+        services = serve("srv", "-I", "-c", SERVICES, str(certificate), stdin=subprocess.PIPE)
         json.dump([[*service, base64.b64encode(data).decode()]
-                   for *service, data in FAKE_SERVICES], servers[-1].stdin)
-        servers[-1].stdin.close()
-        inside = add_host(SCRIPT_NETNS, SCRIPT_OUTSIDE, SCRIPT_INSIDE, SCRIPT_SCANNER, SCRIPT_HOST,
-                          limit=0)
-        servers.append(subprocess.Popen(
-            [*inside, sys.executable, str(ROOT / "ci/script_host.py"), str(certificate), SCRIPT_HOST],
-            stdout=subprocess.PIPE, text=True,
-        ))
+                   for *service, data in FAKE_SERVICES], services.stdin)
+        services.stdin.close()
+        add_host("skr")
+        cable("", 95, "skr")
+        serve("skr", str(ROOT / "ci/script_host.py"), str(certificate), SCRIPT_HOST)
         for server in servers:
             server.stdout.readline()
         yield
@@ -275,10 +340,9 @@ def nmap_without_scripts(directory: Path) -> Path:
 
 
 def remove_lab() -> None:
-    for interface, netns in ((OUTSIDE, NETNS), (LIMITED_OUTSIDE, LIMITED_NETNS),
-                             (SERVICE_OUTSIDE, SERVICE_NETNS), (SCRIPT_OUTSIDE, SCRIPT_NETNS)):
-        subprocess.run(["ip", "link", "del", interface], capture_output=True)
-        subprocess.run(["ip", "netns", "del", netns], capture_output=True)
+    for name in HOSTS:
+        subprocess.run(["ip", "link", "del", f"pynmap-{name}"], capture_output=True)
+        subprocess.run(["ip", "netns", "del", f"pynmap-{name}"], capture_output=True)
 
 
 # ---------------------------------------------------------------------------
@@ -305,6 +369,7 @@ def read_report(path: Path, what: str) -> dict:
           "services" {port/protokół: wszystko, co wiadomo o usłudze}
           "scripts"  {port/protokół albo "host": {skrypt: {"tekst": ..., "dane": ...}}}
           "trace"    {wiersz z --packet-trace: "tak"}
+          "route"    {adres: {"pytanie": ..., numer skoku: adres}}
     """
     root = ET.parse(path).getroot()
     if what == "scanned":
@@ -331,6 +396,8 @@ def read_report(path: Path, what: str) -> dict:
             result[address] = "cel"
         elif what == "hosts":
             result[address] = (status.get("state"), status.get("reason"))
+        elif what == "route":
+            result[address] = _route(host.find("trace"), ":" in address)
         else:
             ports = {}
             for extra in host.iterfind("ports/extraports"):
@@ -364,6 +431,14 @@ def trace_lines(output: str) -> dict:
             line = re.sub(r"^(SENT.*ttl=)\d+", r"\1?", line)
             lines[" ".join(line.split())] = "tak"
     return lines
+
+
+def _route(trace: ET.Element | None, is_ipv6: bool) -> dict:
+    if trace is None:
+        return {}
+    # W IPv6 nie budujemy pakietów sami, więc pytać możemy inaczej. Droga ma być ta sama.
+    question = {} if is_ipv6 else {"pytanie": (trace.get("proto"), trace.get("port"))}
+    return question | {hop.get("ttl"): hop.get("ipaddr") for hop in trace}
 
 
 def _service(port: ET.Element) -> dict:
@@ -565,6 +640,18 @@ SCENARIOS = [
                             f"{SCRIPT_HOST}", "scripts"),
     Scenario("ślad pakietów", f"-sS -T4 -p 22,81,100,200-206 --packet-trace {TARGET}", "trace"),
     Scenario("ślad połączeń", f"-sT -T4 -Pn -p 22,81,201 --packet-trace {TARGET}", "trace"),
+    # Najlepszy jest zamknięty port, potem otwarty, a gdy żaden nie odpowiedział, to ping
+    Scenario("trasa", "-sS -p 80,81 --traceroute 198.18.83.2", "route"),
+    Scenario("trasa, port otwarty", "-sS -p 80 --traceroute 198.18.83.2", "route"),
+    Scenario("trasa po pingu", "-sn --traceroute 198.18.83.2", "route"),
+    Scenario("trasa connect", "-sT -p 80,81 --traceroute 198.18.83.2", "route"),
+    Scenario("trasa ack", "-sA -p 80 --traceroute 198.18.83.2", "route"),
+    Scenario("trasa udp", "-sU -p 53,54 --traceroute 198.18.83.2", "route"),
+    Scenario("trasa udp otwarty", "-sU -p 53 --traceroute 198.18.83.2", "route"),
+    Scenario("trasy wspólne", "-sS -p 80 --traceroute 198.18.83.2-4 198.18.85.2-3", "route"),
+    Scenario("trasa donikąd", "-sn -Pn --traceroute 198.18.83.4-5", "route"),
+    Scenario("trasy do routerów", f"-sn --traceroute 198.18.80-82.1-2 {TARGET} 127.0.0.1",
+             "route"),
     Scenario("lista celów", f"-sL {NETWORK}/28 198.18.98-99.7,30-32 --exclude {NETWORK}/30",
              "targets"),
     Scenario("porty domyślne", "-sS 127.0.0.1", "scanned"),
@@ -576,6 +663,9 @@ SCENARIOS = [
     Scenario("porty -F udp", "-sU -sS -F 127.0.0.1", "scanned"),
     Scenario("porty obu protokołów", "-sS -sU -p domain,T:http*,U:-5,snmp* 127.0.0.1", "scanned"),
 ]
+if HAS_IPV6:
+    SCENARIOS.append(Scenario(
+        "trasa ipv6", "-6 -sn -Pn --traceroute fd00:83::2 fd00:83::3 fd00:85::2", "route"))
 
 
 def main() -> int:

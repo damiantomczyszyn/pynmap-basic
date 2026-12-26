@@ -28,7 +28,7 @@ from .vendors import mac_vendor
 if TYPE_CHECKING:
     from .traceroute import Hop, Route
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 TOOL = "pynmap-basic"
 PROJECT_URL = "https://github.com/damiantomczyszyn/pynmap-basic"
 
@@ -331,8 +331,9 @@ class NormalFormat(_Format):
         question = route.question
         using = ""
         if question:
+            icmp = "58/ipv6-icmp" if ":" in ip else "1/icmp"
             using = f" (using port {question.port}/{question.protocol})" if question.port \
-                else " (using proto 1/icmp)"
+                else f" (using proto {icmp})"
         header, *table = _table(rows)
         lines = ["", f"TRACEROUTE{using}", header]
         if shared:

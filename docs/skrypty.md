@@ -64,7 +64,7 @@ Porty są wypisane, bo listy nmapa (`-F`, a także domyślny tysiąc) nie obejmu
 | `--script moj.py`, `--script katalog/` | własne pliki |
 | `-sC --script banner` | domyślne i jeszcze jeden |
 | `--script +banner` | plus: na wszystkich otwartych portach, bez patrzenia na numer |
-| `-A` | `-sV` i `-sC` razem |
+| `-A` | `-sV`, `-sC` i `--traceroute` razem |
 
 Skrypt sam wybiera porty. Bez `-sV` zgaduje po numerze, więc strony WWW na porcie
 7777 nie zauważy. Z `-sV` liczy się to, co usługa sama o sobie powiedziała.

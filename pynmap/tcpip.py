@@ -1,5 +1,5 @@
 """
-Budowanie i parsowanie nagłówków IPv4/TCP/ICMP — odpowiednik tcpip.cc
+Budowanie i parsowanie nagłówków IPv4, TCP, UDP i ICMP — odpowiednik tcpip.cc
 oraz libnetutil (build_tcp_raw(), readip_pcap(), ip_checksum()).
 
 W nmapie to kilka tysięcy linii C z własnymi strukturami i rzutowaniem

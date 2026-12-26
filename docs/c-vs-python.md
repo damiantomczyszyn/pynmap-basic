@@ -7,17 +7,17 @@ więc różnice w kodzie wynikają z języka, a nie z projektu.
 
 | Implementacja | Język | Linie kodu* | Zakres |
 |---|---|---|---|
-| **nmap** (oryginał) | C++ | ~17 000 w plikach o podobnym zakresie, ~59 000 w głównym katalogu | wszystko |
+| **nmap** (oryginał) | C++ | ~35 000 w plikach o podobnym zakresie, ~59 000 w głównym katalogu | wszystko |
 | **`c_reference/connect_scan.c`** | C11 | 731 | `-sT`, jeden host, IPv4 |
-| **`pynmap/`** | Python 3.10+ | 7 062 w 35 modułach, 940 w 26 skryptach | [README](../README.md#użycie) |
-| z tego silnik `-sT` | | 1 632 | `engine`, `scan_connect`, `scan_socket`, `timing`, `ports`, `constants` |
+| **`pynmap/`** | Python 3.10+ | 7 885 w 37 modułach, 940 w 26 skryptach | [README](../README.md#użycie) |
+| z tego silnik `-sT` | | 1 637 | `engine`, `scan_connect`, `scan_socket`, `timing`, `ports`, `constants` |
 
 \* dla C i Pythona bez komentarzy, pustych linii i docstringów; dla nmapa
 wszystkie linie.
 
 Wersji w Pythonie nie należy czytać jako „dwa razy dłuższa niż C". Obsługuje
-grupy hostów, IPv6, Windows, pingi czasowe, UDP, skany surowe, wykrywanie usług
-i skrypty, a wersja w C żadnej z tych rzeczy.
+grupy hostów, IPv6, Windows, pingi czasowe, UDP, skany surowe, wykrywanie usług,
+trasy i skrypty, a wersja w C żadnej z tych rzeczy.
 
 ---
 

@@ -742,6 +742,11 @@ def test_route_header_names_the_probe(question, header):
     assert _table(text)[0] == header
 
 
+def test_route_header_for_ipv6():
+    host = _host(ip="2001:db8::1", route=_route("2001:db8::1", question=Question("icmp")))
+    assert _table(_text(NormalFormat, host))[0] == "TRACEROUTE (using proto 58/ipv6-icmp)"
+
+
 def test_route_without_measured_time():
     host = _host(route=Route(None, [Hop(1, "192.0.2.10")]))
     assert _table(_text(NormalFormat, host))[-1] == "1   --  192.0.2.10"

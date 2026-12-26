@@ -1,15 +1,15 @@
 # Plan rozwoju
 
-Stan na grudzień 2026, wersja 0.5. Oznaczenia: **[S]** dzień–dwa, **[M]**
+Stan na grudzień 2026, wersja 0.6. Oznaczenia: **[S]** dzień–dwa, **[M]**
 tydzień, **[L]** kilka tygodni, **[XL]** osobny projekt.
 
 **Jest:** 9 z 14 typów skanu portów (`-sS -sT -sU -sA -sW -sF -sN -sX -sM`)
 i `--scanflags`, wykrywanie hostów (ARP, ICMP, TCP, UDP), wersje usług (`-sV`),
-skrypty (`-sC`, `--script`), skanowanie grupami, limity tempa,
-`-oN`/`-oG`/`-oX`/`-oJ`. Wyniki i czasy zgodne z nmapem, sprawdzane w CI.
+skrypty (`-sC`, `--script`), śledzenie trasy (`--traceroute`), skanowanie grupami,
+limity tempa, `-oN`/`-oG`/`-oX`/`-oJ`. Wyniki i czasy zgodne z nmapem, sprawdzane
+w CI.
 
-**Nie ma** rozpoznawania systemu (`-O`) i śledzenia trasy. To ostatnie dwa
-składniki `-A`.
+**Nie ma** rozpoznawania systemu (`-O`), ostatniego brakującego składnika `-A`.
 
 | | Element | Koszt | Po co |
 |---|---|---|---|
@@ -79,7 +79,7 @@ jeśli jest nmap. Tani krok pośredni **[S]**: zgadywanie z samego TTL i okna
 | Element | Koszt | Uwagi |
 |---|---|---|
 | `servicefp` w `-oX` | S | odcisk nieznanej usługi w formacie nmapa |
-| `--traceroute` | M | razem z `-O` uzupełniłoby `-A` |
+| `--traceroute` dla IPv6 na Windowsie i macOS | S | `Icmp6SendEcho2` i gniazdo ICMPv6; dziś tylko Linux |
 | `-sO` (protokoły IP) | S | tablica ICMP jest gotowa |
 | `-PO` | S | ping dowolnym protokołem IP |
 | `-e <interfejs>`, `--randomize-hosts` | S | |
