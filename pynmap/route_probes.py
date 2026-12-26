@@ -226,7 +226,7 @@ class RawTransport:
 class ThreadTransport:
     """Każde pytanie to wywołanie, które czeka na odpowiedź, więc ma własny wątek."""
 
-    max_waiting = 100                    # tyle wątków i gniazd naraz
+    max_waiting = 100                    # każda sonda zajmuje wątek i gniazdo
 
     def __init__(self, opts: ScanOptions):
         self._trace = opts.trace

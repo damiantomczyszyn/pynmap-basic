@@ -52,7 +52,7 @@ FIRST_TTL = 10                           # od tego zaczynamy, gdy nic nie wiemy 
 
 # Tyle świeżych sond może być w drodze, na całą grupę hostów. nmap liczy każdą, dopóki
 # nie minie jej sekunda, więc na trasie bez odpowiedzi stoi. Tu miejsce zwalnia się po
-# czterech najdłuższych czasach odpowiedzi, a na samą odpowiedź czekamy dalej.
+# czterokrotności najdłuższego czasu odpowiedzi, a na samą odpowiedź czekamy dalej.
 MAX_IN_FLIGHT = 10
 MIN_PATIENCE_S = 0.1
 

@@ -346,8 +346,8 @@ do znaku. Kolejne leżą za czterema routerami, z których jeden milczy, i tam
 porównywane są trasy. Test sprawdza też ślad pakietów i nasz XML ze schematem nmapa
 (`nmap.dtd`).
 
-**65 z 65 scenariuszy zgodnych**, zarówno z nmapem 7.94, jak i 7.98. Test chodzi
-w CI, a skan wyraźnie wolniejszy niż w nmapie też go oblewa.
+**66 z 66 scenariuszy zgodnych** z nmapem 7.94, a poza trasą IPv6 sprawdzone też
+z 7.98. Test chodzi w CI, a skan wyraźnie wolniejszy niż w nmapie też go oblewa.
 
 | Skan (czas w sekundach) | nmap | pynmap |
 |---|---|---|
