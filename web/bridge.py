@@ -6,7 +6,7 @@ Każda funkcja zwraca strukturę serializowalną do JSON — żadnych obiektów
 Pythona nie przekazujemy przez granicę.
 
 Co tu NIE działa i dlaczego: przeglądarka nie daje dostępu do socketów,
-więc moduły scan_connect i scan_syn nie są importowane. Uruchamiamy
+więc moduły scan_connect i scan_raw nie są importowane. Uruchamiamy
 wyłącznie warstwę algorytmiczną: parsowanie, estymator RTT, okno
 zatłoczenia i budowanie pakietów. To jest uczciwa granica tego demo —
 realny skan robi GitHub Actions i jego wynik wczytujemy jako dane.
@@ -17,6 +17,7 @@ from __future__ import annotations
 import ipaddress
 import sys
 
+from pynmap.constants import Protocol
 from pynmap.ports import PortSpecError, parse_port_spec
 from pynmap.services import ServiceDB
 from pynmap.targets import (
@@ -50,8 +51,8 @@ _IS_WASM = sys.platform == "emscripten"
 
 def _needs_dns(spec: str) -> bool:
     """Czy rozwinięcie tej specyfikacji wymagałoby zapytania DNS."""
-    spec = spec.strip()
-    if not spec or "/" in spec or _looks_like_octet_spec(spec):
+    spec = spec.strip().partition("/")[0]      # nazwa.pl/24 też wymaga DNS
+    if not spec or _looks_like_octet_spec(spec):
         return False
     try:
         ipaddress.ip_address(spec)
@@ -236,12 +237,18 @@ def cwnd_trace(events: str, template: int = 3) -> dict:
     """
     Symuluje okno zatłoczenia dla ciągu zdarzeń.
 
-    events to napis z liter: 'a' = przyszła odpowiedź (ack),
-    'd' = timeout per-host (drop), 'g' = timeout grupowy (drop_group).
+    events to napis z liter:
+      'a' = przyszła odpowiedź (ack),
+      't' = cisza: timeout portu, który nigdy nie odpowiedział,
+      'd' = wykryta strata pakietu, reakcja hosta (drop),
+      'g' = ta sama strata widziana przez grupę hostów (drop_group).
+
+    Cisza nie rusza okna, bo skaner nie odróżni jej od firewalla. Zmienia
+    tylko proporcję odpowiedzi do sond, więc następne 'a' rosną szybciej.
     """
     tmpl = TIMING_TEMPLATES.get(int(template), TIMING_TEMPLATES[3])
     perf = ScanPerformanceVars.from_template(tmpl)
-    timing = UltraTimingVals.init_for(perf, group=False, now=0.0)
+    timing = UltraTimingVals.init_for(perf, group=False)
 
     steps = [
         {
@@ -255,7 +262,7 @@ def cwnd_trace(events: str, template: int = 3) -> dict:
 
     in_flight = int(timing.cwnd)
     for idx, ch in enumerate(str(events).lower()):
-        if ch not in "adg":
+        if ch not in "atdg":
             continue
 
         phase_before = "slow start" if timing.cwnd < timing.ssthresh else "congestion avoidance"
@@ -264,13 +271,16 @@ def cwnd_trace(events: str, template: int = 3) -> dict:
             timing.num_replies_expected += 1
             timing.ack(perf)
             label = "ack"
+        elif ch == "t":
+            timing.num_replies_expected += 1
+            label = "cisza"
         elif ch == "d":
             in_flight = max(1, int(timing.cwnd))
-            timing.drop(in_flight, perf, now=float(idx))
+            timing.drop(in_flight, perf, now=float(idx), sent_at=float(idx))
             label = "drop (host)"
         else:
             in_flight = max(1, int(timing.cwnd))
-            timing.drop_group(in_flight, perf, now=float(idx))
+            timing.drop_group(in_flight, perf, now=float(idx), sent_at=float(idx))
             label = "drop (grupa)"
 
         steps.append(
@@ -307,7 +317,7 @@ def cwnd_trace(events: str, template: int = 3) -> dict:
 def parse_ports(spec: str) -> dict:
     """Parsuje specyfikację -p. Komunikaty błędów są te same co w CLI."""
     try:
-        ports = parse_port_spec(str(spec), service_lookup=_SERVICES.port_for_name)
+        ports = parse_port_spec(str(spec), _SERVICES.ports_for_name)[Protocol.TCP]
     except PortSpecError as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -342,7 +352,7 @@ def parse_targets(spec: str) -> dict:
 
     try:
         targets = []
-        for target in expand_spec(spec, resolve=False):
+        for target in expand_spec(spec):
             targets.append(target.ip)
             if len(targets) > MAX_LISTED + 1:
                 break
@@ -368,7 +378,7 @@ def parse_targets(spec: str) -> dict:
 
 def top_ports(count: int = 20) -> dict:
     """Lista najczęstszych portów z wbudowanej bazy."""
-    n = max(1, min(int(count), _SERVICES.available_top_ports))
+    n = max(1, int(count))
     return {
         "ok": True,
         "source": _SERVICES.source,
@@ -395,6 +405,6 @@ def environment() -> dict:
         "python": sys.version.split()[0],
         "platform": sys.platform,
         "services_source": _SERVICES.source,
-        "builtin_ports": _SERVICES.available_top_ports,
+        "builtin_ports": _SERVICES.available_top_ports(),
         "modules": probes,
     }

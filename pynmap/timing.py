@@ -14,6 +14,7 @@ Jednostki: wszystko wewnętrznie w mikrosekundach (jak w nmapie).
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from .constants import (
@@ -21,6 +22,7 @@ from .constants import (
     MAX_RETRANSMISSIONS,
     MAX_RTT_TIMEOUT_MS,
     MAX_TCP_SCAN_DELAY_MS,
+    MAX_UDP_SCAN_DELAY_MS,
     MIN_RTT_TIMEOUT_MS,
 )
 
@@ -51,6 +53,7 @@ class TimingTemplate:
     max_retries: int = MAX_RETRANSMISSIONS
     scan_delay_ms: int = 0
     max_scan_delay_ms: int = MAX_TCP_SCAN_DELAY_MS
+    max_udp_scan_delay_ms: int = MAX_UDP_SCAN_DELAY_MS
     max_parallelism: int = 0          # 0 = bez limitu (dynamiczny cwnd)
     host_timeout_ms: int = 0          # 0 = brak limitu
 
@@ -91,6 +94,9 @@ TIMING_TEMPLATES: dict[int, TimingTemplate] = {
 # ---------------------------------------------------------------------------
 
 
+MIN_RTT_SLACK_US = 10_000
+
+
 @dataclass
 class TimeoutInfo:
     """
@@ -105,15 +111,21 @@ class TimeoutInfo:
     timeout: int = INITIAL_RTT_TIMEOUT_MS * 1000
     min_timeout: int = MIN_RTT_TIMEOUT_MS * 1000
     max_timeout: int = MAX_RTT_TIMEOUT_MS * 1000
+    # --scan-delay jest twardą podłogą: skoro kolejna sonda i tak pójdzie
+    # dopiero po tej przerwie, krótszy timeout nic nie przyspieszy, a tylko
+    # odrzuci odpowiedzi, na które mamy czas zaczekać.
+    floor: int = 0
 
     @classmethod
-    def from_template(cls, tmpl: TimingTemplate) -> TimeoutInfo:
+    def from_template(cls, tmpl: TimingTemplate, scan_delay_s: float = 0.0) -> TimeoutInfo:
+        floor = int(scan_delay_s * 1_000_000)
         return cls(
             srtt=-1,
             rttvar=-1,
-            timeout=tmpl.initial_rtt_timeout_ms * 1000,
+            timeout=max(tmpl.initial_rtt_timeout_ms * 1000, floor),
             min_timeout=tmpl.min_rtt_timeout_ms * 1000,
             max_timeout=tmpl.max_rtt_timeout_ms * 1000,
+            floor=floor,
         )
 
     def adjust(self, rtt_us: int) -> None:
@@ -156,10 +168,20 @@ class TimeoutInfo:
             self.rttvar = 2_000_000
 
         self.timeout = int(_box(self.min_timeout, self.max_timeout, float(self.timeout)))
+        self.timeout = max(self.timeout, self.floor)
 
     @property
     def timeout_s(self) -> float:
-        return self.timeout / 1_000_000.0
+        """
+        Ile czekać na odpowiedź: `timeout`, ale co najmniej 10 ms ponad RTT.
+
+        nmap tego zapasu nie ma. Na równym łączu rttvar spada prawie do zera,
+        timeout zrównuje się z RTT i byle drgnienie udaje stratę, a w -sT, gdzie
+        spóźniona odpowiedź przepada, robi z otwartego portu `filtered`. TCP
+        chroni się tak samo (RFC 6298, składnik G).
+        """
+        with_slack = min(self.srtt + MIN_RTT_SLACK_US, self.max_timeout)
+        return max(self.timeout, with_slack) / 1_000_000.0
 
 
 # ---------------------------------------------------------------------------
@@ -236,8 +258,14 @@ class UltraTimingVals:
     Okno zatłoczenia w stylu TCP (slow start + congestion avoidance).
 
     To jest serce nmapowego sterowania tempem: cwnd mówi, ile sond może być
-    jednocześnie "w powietrzu". Reakcja na odpowiedź = ack(), na timeout =
-    drop() / drop_group().
+    jednocześnie "w powietrzu". Odpowiedź = ack(), wykryta strata pakietu =
+    drop() (host) i drop_group() (cała grupa).
+
+    Brak odpowiedzi to NIE jest jeszcze strata. Skaner portów różni się tym od
+    TCP: port za firewallem milczy zawsze i nie znaczy to, że sieć nie nadąża.
+    O stracie świadczy dopiero odpowiedź na PONOWIONĄ sondę (pierwsza musiała
+    zginąć) albo cisza na ping czasowy, czyli na port, który wcześniej
+    odpowiadał. Rozstrzyga to HostScanStats w engine.py.
     """
 
     cwnd: float = 10.0
@@ -245,34 +273,34 @@ class UltraTimingVals:
     num_replies_expected: int = 0
     num_replies_received: int = 0
     num_updates: int = 0
-    # -inf znaczy "jeszcze nigdy nie zmniejszaliśmy okna". 0.0 nie nadaje się
-    # na ten sentinel, bo jest poprawnym punktem na skali time.monotonic()
-    # (patrz ten sam błąd przy last_probe_sent) — a wartość `now` z chwili
-    # startu skanu sprawiała, że bramka _already_dropped() blokowała PIERWSZĄ
+    # -inf znaczy "jeszcze nigdy nie zmniejszaliśmy okna". Każda konkretna
+    # liczba byłaby tu punktem na skali zegara i mogłaby wyciszyć pierwszą
     # reakcję na straty, czyli dokładnie tę, która ma zadziałać.
     last_drop: float = float("-inf")
 
     @classmethod
-    def init_for(
-        cls, perf: ScanPerformanceVars, group: bool, now: float | None = None
-    ) -> UltraTimingVals:
+    def init_for(cls, perf: ScanPerformanceVars, group: bool) -> UltraTimingVals:
         """Odpowiednik init_ultra_timing_vals() z scan_engine.cc."""
         cwnd = perf.group_initial_cwnd if group else perf.host_initial_cwnd
         return cls(
             cwnd=float(cwnd),
             ssthresh=perf.initial_ssthresh,
-            # NIE `now`: na starcie skanu nie było jeszcze żadnej straty,
-            # a zapisanie tu bieżącej chwili znaczyłoby "właśnie zmniejszono
-            # okno" i wyciszyłoby pierwszą reakcję.
-            last_drop=float("-inf"),
         )
+
+    def room_for(self, in_flight: int) -> bool:
+        """Czy do okna zmieści się jeszcze jedna sonda (z zaokrągleniem jak w nmapie)."""
+        return self.cwnd >= in_flight + 0.5
 
     def cc_scale(self, perf: ScanPerformanceVars) -> float:
         """
-        Port ultra_timing_vals::cc_scale().
+        Odpowiednik ultra_timing_vals::cc_scale().
 
-        Skaluje wzrost cwnd przez stosunek oczekiwanych do otrzymanych
-        odpowiedzi — po serii strat okno rośnie wolniej.
+        Skaluje wzrost cwnd stosunkiem oczekiwanych odpowiedzi do otrzymanych.
+        W TCP potwierdzany jest każdy segment; w skanie większość sond może
+        nie dostać odpowiedzi nigdy (porty za firewallem). Jedna odpowiedź
+        musi więc nadrobić za te, których nie będzie: przy 10% odpowiadających
+        portów okno rośnie za każdą z nich 10 razy szybciej, najwyżej
+        cc_scale_max razy.
         """
         if self.num_replies_received <= 0:
             return 1.0
@@ -296,47 +324,49 @@ class UltraTimingVals:
         if self.cwnd > perf.max_cwnd:
             self.cwnd = float(perf.max_cwnd)
 
-    def _already_dropped(self, now: float, window: float) -> bool:
-        """
-        Czy od ostatniego zmniejszenia okna minęło mniej niż `window`.
-
-        Pole last_drop było ZAPISYWANE przez drop()/drop_group(), ale w całym
-        repo nie było ani jednego jego odczytu. Tymczasem pętla timeoutów woła
-        drop_group osobno dla KAŻDEJ wygasłej sondy, a sondy wysłane w jednym
-        oknie wygasają w tej samej iteracji — jedna fala strat zwijała więc
-        okno wielokrotnie (10 wywołań: cwnd 10 -> 5 -> 2,5 -> 1,25 -> 1).
-        W TCP i w nmapie jedna fala to JEDNA reakcja; po to właśnie nmap
-        trzyma last_drop.
-
-        window <= 0 wyłącza bramkę, żeby istniejące wywołania i testy
-        zachowały dotychczasowe zachowanie.
-        """
-        return window > 0 and (now - self.last_drop) < window
-
     def drop(
-        self,
-        in_flight: int,
-        perf: ScanPerformanceVars,
-        now: float,
-        window: float = 0.0,
-    ) -> None:
-        """Port ultra_timing_vals::drop() — timeout per-host, ostra reakcja."""
-        if self._already_dropped(now, window):
-            return
+        self, in_flight: int, perf: ScanPerformanceVars, now: float, *, sent_at: float
+    ) -> bool:
+        """
+        Odpowiednik ultra_timing_vals::drop() — ostra reakcja na poziomie hosta.
+
+        sent_at to chwila wysłania sondy, która przepadła. Straty przychodzą
+        falami: sondy z jednego okna giną razem, a informacja o nich spływa
+        jedna po drugiej. Dlatego sonda wysłana PRZED ostatnim zmniejszeniem
+        okna mówi o tym samym zatorze, na który już zareagowaliśmy.
+
+        Zwraca True, jeśli okno faktycznie zostało zmniejszone.
+        """
+        if sent_at <= self.last_drop:
+            return False
         self.cwnd = float(perf.low_cwnd)
         self.ssthresh = int(max(in_flight / perf.host_drop_ssthresh_divisor, 2))
         self.last_drop = now
+        return True
 
     def drop_group(
-        self,
-        in_flight: int,
-        perf: ScanPerformanceVars,
-        now: float,
-        window: float = 0.0,
-    ) -> None:
-        """Port ultra_timing_vals::drop_group() — łagodniejsza reakcja grupowa."""
-        if self._already_dropped(now, window):
-            return
+        self, in_flight: int, perf: ScanPerformanceVars, now: float, *, sent_at: float
+    ) -> bool:
+        """
+        Odpowiednik ultra_timing_vals::drop_group() — łagodniejsza reakcja grupy.
+
+        Strata u jednego hosta nie powinna zatrzymywać skanu pozostałych,
+        więc okno grupy maleje o połowę zamiast do minimum.
+        """
+        if sent_at <= self.last_drop:
+            return False
         self.cwnd = max(float(perf.low_cwnd), self.cwnd / perf.group_drop_cwnd_divisor)
         self.ssthresh = int(max(in_flight / perf.group_drop_ssthresh_divisor, 2))
         self.last_drop = now
+        return True
+
+
+_DURATION = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m|h)?", re.IGNORECASE)
+
+
+def seconds(text: str) -> float:
+    """Czas w zapisie nmapa: 500ms, 30s, 5m, 2h; sama liczba to sekundy."""
+    match = _DURATION.fullmatch(text.strip())
+    if not match:
+        raise ValueError(f"Niepoprawny czas: '{text}' (użyj np. 500ms, 30s, 5m, 2h)")
+    return float(match[1]) * {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}[(match[2] or "s").lower()]

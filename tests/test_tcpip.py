@@ -9,13 +9,17 @@ sieciowy po odebraniu pakietu.
 import socket
 import struct
 
+import pytest
+
 from pynmap.constants import TcpFlags
 from pynmap.tcpip import (
     IP_HEADER_LEN,
+    build_icmp_query,
     build_ip_header,
     build_mss_option,
     build_syn_probe,
     build_tcp_header,
+    build_tcp_probe,
     checksum,
     get_source_address,
     parse_icmp_header,
@@ -67,6 +71,14 @@ def test_ip_header_length_and_roundtrip():
     assert ip.dst == "10.0.0.2"
     assert ip.ttl == 64
     assert ip.proto == socket.IPPROTO_TCP
+
+
+@pytest.mark.parametrize("bsd, byte_order", [(False, "!H"), (True, "=H")])
+def test_total_length_is_written_the_way_the_kernel_expects(monkeypatch, bsd, byte_order):
+    """macOS i BSD chcą tego pola w kolejności bajtów maszyny, a nie sieciowej."""
+    monkeypatch.setattr("pynmap.tcpip._BSD_LENGTH_QUIRK", bsd)
+    raw = build_ip_header("10.0.0.1", "10.0.0.2", payload_len=20)
+    assert struct.unpack_from(byte_order, raw, 2)[0] == 40
 
 
 def test_ip_header_checksum_is_valid():
@@ -213,12 +225,34 @@ def test_parse_icmp_quote_recovers_ports():
     quote = parse_icmp_quote(inner_ip + inner_tcp_8b)
     assert quote is not None
 
-    ip, tcp = quote
-    assert ip.src == "10.0.0.1"
-    assert ip.dst == "10.0.0.2"
-    assert tcp.sport == 40000
-    assert tcp.dport == 22
-    assert tcp.seq == 999
+    assert (quote.ip.src, quote.ip.dst) == ("10.0.0.1", "10.0.0.2")
+    assert quote.ports == (40000, 22)
+    assert quote.seq == 999
+
+
+@pytest.mark.parametrize("icmp_type, length", [(8, 8), (13, 20)])
+def test_icmp_query_is_well_formed(icmp_type, length):
+    """Suma kontrolna ICMP nad całym komunikatem (z sumą) musi dać zero."""
+    packet = build_icmp_query("10.0.0.1", "10.0.0.2", icmp_type, ident=0xBEEF, ttl=33)
+    ip = parse_ip_header(packet)
+    icmp = packet[ip.header_len:]
+    assert (ip.proto, ip.ttl, len(icmp)) == (socket.IPPROTO_ICMP, 33, length)
+    assert checksum(icmp) == 0
+    assert icmp[0] == icmp_type
+
+    # cel odsyła w błędzie początek naszego pakietu; po nim poznajemy sondę
+    quote = parse_icmp_quote(packet[:ip.header_len + 8])
+    assert quote.icmp_ident == 0xBEEF
+
+
+def test_tcp_probe_carries_flags_ack_and_optional_mss():
+    ack_probe = build_tcp_probe("10.0.0.1", "10.0.0.2", 1, 2, 3, TcpFlags.ACK, ack=7)
+    tcp = parse_tcp_header(ack_probe[20:])
+    assert (tcp.flags, tcp.ack, tcp.header_len, len(ack_probe)) == (TcpFlags.ACK, 7, 20, 40)
+
+    null_probe = build_tcp_probe("10.0.0.1", "10.0.0.2", 1, 2, 3, 0, mss=1460)
+    tcp = parse_tcp_header(null_probe[20:])
+    assert (tcp.flags, tcp.header_len) == (0, 24)
 
 
 def test_parse_icmp_quote_rejects_truncated():
@@ -233,6 +267,14 @@ def test_parse_icmp_quote_rejects_truncated():
 
 def test_get_source_address_for_loopback():
     assert get_source_address("127.0.0.1") == "127.0.0.1"
+
+
+def test_get_source_address_for_broadcast():
+    """
+    Każde /24 kończy się adresem rozgłoszeniowym. Bez SO_BROADCAST connect()
+    odmawia, co wyglądało jak brak trasy i wywracało skan całej sieci.
+    """
+    assert get_source_address("127.255.255.255") == "127.0.0.1"
 
 
 def test_random_seq_in_range_and_varies():

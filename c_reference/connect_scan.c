@@ -1,10 +1,14 @@
 /*
  * connect_scan.c — referencyjny TCP connect scan w C.
  *
- * Cel: dać punkt odniesienia do porównania z pynmap/scan_connect.py.
- * Ten sam algorytm, te same stałe, ta sama tabela errno -> stan portu,
- * ten sam estymator RTT (Jacobson/Karels) i to samo okno zatłoczenia.
- * Różni się tylko język.
+ * Cel: dać punkt odniesienia do porównania z pynmap/engine.py
+ * i pynmap/scan_connect.py. Te same stałe, ta sama tabela errno -> stan
+ * portu, ten sam estymator RTT (Jacobson/Karels), to samo okno zatłoczenia
+ * i te same zasady retransmisji.
+ *
+ * Skanuje jeden host, więc nie ma okna grupy. Pominięte są też dwa dodatki
+ * z wersji w Pythonie: pingi czasowe i samoczynne wydłużanie przerw między
+ * sondami.
  *
  * To NIE jest kod nmapa — jest napisany od zera na potrzeby porównania.
  * Oryginał (scan_engine_connect.cc) jest znacznie bardziej rozbudowany:
@@ -24,13 +28,13 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/socket.h>
-#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -41,7 +45,11 @@
 #define MIN_RTT_TIMEOUT_US      100000L     /* 100 ms  */
 #define MAX_RTT_TIMEOUT_US    10000000L     /* 10 s    */
 #define INITIAL_RTT_TIMEOUT_US 1000000L     /* 1 s     */
-#define MAX_RETRANSMISSIONS         10
+#define MIN_RTT_SLACK_US         10000L     /* 10 ms   */
+#define MAX_RETRANSMISSIONS         10     /* sufit, nie cel: patrz tryno_limit() */
+#define RATE_LIMIT_WAIT_US     1000000L     /* pauza przed pierwszą retransmisją */
+#define MAX_WAIT_US            1000000L     /* najdłuższy pojedynczy sen pętli   */
+#define MAX_BURST                   50     /* sondy między kolejnymi select()   */
 
 #define LOW_CWND                     1
 #define MAX_CWND                   300
@@ -103,17 +111,17 @@ static const char *reason_str(reason_t r)
 }
 
 /*
- * Tabela errno -> (stan, powód). Przepisana z handleConnectResult()
- * w nmap/scan_engine_connect.cc. W Pythonie to jeden słownik; tutaj
- * musi być funkcja ze switchem, bo C nie ma literałów map.
+ * Tabela errno -> (stan, powód), ta sama co w scan_connect.py i w
+ * docs/port-states.md. W Pythonie to jeden słownik; tutaj musi być
+ * funkcja ze switchem, bo C nie ma literałów map.
  */
 static void classify_errno(int code, port_state_t *state, reason_t *reason)
 {
     switch (code) {
     case 0:
     case EISCONN:
-        *state = PORT_OPEN;      *reason = ER_CONACCEPT;       break;
-    case EAGAIN:                 /* quirk pętli lokalnej w Linuksie */
+    case ECONNRESET:             /* połączenie powstało i zostało zerwane, */
+    case EPIPE:                  /* więc ktoś je przyjął                   */
         *state = PORT_OPEN;      *reason = ER_CONACCEPT;       break;
     case ECONNREFUSED:
         *state = PORT_CLOSED;    *reason = ER_CONREFUSED;      break;
@@ -194,6 +202,19 @@ static void timeout_adjust(struct timeout_info *to, long delta)
     to->timeout = box_l(MIN_RTT_TIMEOUT_US, MAX_RTT_TIMEOUT_US, to->timeout);
 }
 
+/*
+ * Ile czekać na odpowiedź: co najmniej 10 ms ponad RTT. Na równym łączu
+ * wariancja spada prawie do zera i bez zapasu byle drgnienie udaje stratę.
+ */
+static long probe_timeout(const struct timeout_info *to)
+{
+    long with_slack = to->srtt + MIN_RTT_SLACK_US;
+
+    if (with_slack > MAX_RTT_TIMEOUT_US)
+        with_slack = MAX_RTT_TIMEOUT_US;
+    return to->timeout > with_slack ? to->timeout : with_slack;
+}
+
 /* ------------------------------------------------------------------ */
 /* Okno zatłoczenia — odpowiednik ultra_timing_vals                    */
 /* ------------------------------------------------------------------ */
@@ -203,6 +224,7 @@ struct timing_vals {
     int    ssthresh;
     long   replies_expected;
     long   replies_received;
+    int64_t last_drop;      /* kiedy ostatnio zmniejszono okno [µs] */
 };
 
 static void timing_init(struct timing_vals *t)
@@ -211,6 +233,7 @@ static void timing_init(struct timing_vals *t)
     t->ssthresh = INITIAL_SSTHRESH;
     t->replies_expected = 0;
     t->replies_received = 0;
+    t->last_drop = INT64_MIN;
 }
 
 static double cc_scale(const struct timing_vals *t)
@@ -243,13 +266,23 @@ static void timing_ack(struct timing_vals *t)
         t->cwnd = MAX_CWND;
 }
 
-static void timing_drop(struct timing_vals *t, int in_flight)
+/*
+ * Reakcja na wykrytą stratę pakietu. Straty przychodzą falami: sonda wysłana
+ * przed ostatnim zmniejszeniem okna mówi o zatorze, na który już
+ * zareagowaliśmy.
+ */
+static void timing_drop(struct timing_vals *t, int in_flight,
+                        int64_t now, int64_t sent_at)
 {
     int new_ssthresh;
+
+    if (sent_at <= t->last_drop)
+        return;
 
     t->cwnd = LOW_CWND;
     new_ssthresh = (int)(in_flight / DROP_SSTHRESH_DIVISOR);
     t->ssthresh = new_ssthresh > 2 ? new_ssthresh : 2;
+    t->last_drop = now;
 }
 
 /* ------------------------------------------------------------------ */
@@ -257,12 +290,10 @@ static void timing_drop(struct timing_vals *t, int in_flight)
 /* ------------------------------------------------------------------ */
 
 struct probe {
-    int            fd;
-    int            port;
-    int            tryno;
-    struct timeval sent_at;
-    struct timeval expires_at;
-    bool           active;
+    int     fd;             /* -1 = wolne miejsce w tablicy */
+    int     port;
+    int     tryno;
+    int64_t sent_at;
 };
 
 struct port_result {
@@ -272,23 +303,42 @@ struct port_result {
     long         rtt_us;
 };
 
-/* ------------------------------------------------------------------ */
-/* Narzędzia czasowe                                                   */
-/* ------------------------------------------------------------------ */
+/* Port, którego ostatnia sonda nie doczekała się odpowiedzi */
+struct retry {
+    int port;
+    int tryno;
+};
 
-static long tv_diff_us(const struct timeval *a, const struct timeval *b)
+/*
+ * Stos portów do ponowienia. Najpierw idą te, które zamilkły ostatnio, jak
+ * w nmapie: gdy cel limituje odpowiedzi, lepiej drążyć kilka portów, niż każdemu
+ * po kolei zmarnować próbę. Miejsca wystarcza, bo port jest na nim najwyżej raz.
+ */
+struct retry_stack {
+    struct retry *items;
+    int           count;
+};
+
+static void push_retry(struct retry_stack *stack, struct retry item)
 {
-    return (a->tv_sec - b->tv_sec) * 1000000L + (a->tv_usec - b->tv_usec);
+    stack->items[stack->count++] = item;
 }
 
-static void tv_add_us(struct timeval *tv, long usec)
+/* ------------------------------------------------------------------ */
+/* Zegar                                                               */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Mikrosekundy z zegara monotonicznego. gettimeofday() cofa się i skacze,
+ * gdy NTP albo administrator poprawi czas, a wtedy sondy wygasają od razu
+ * albo wcale.
+ */
+static int64_t now_us(void)
 {
-    tv->tv_sec  += usec / 1000000L;
-    tv->tv_usec += usec % 1000000L;
-    if (tv->tv_usec >= 1000000L) {
-        tv->tv_sec++;
-        tv->tv_usec -= 1000000L;
-    }
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
 }
 
 /* ------------------------------------------------------------------ */
@@ -401,6 +451,33 @@ static void shuffle_ports(int *ports, int count)
     }
 }
 
+/*
+ * Przesuwa popularne porty na początek (po tasowaniu, więc między sobą są
+ * nadal w losowej kolejności). Do pierwszej odpowiedzi nie znamy RTT i każda
+ * dziesiątka cichych portów kosztuje pełne timeouty. Lista ta sama co
+ * POPULAR_TCP_PORTS w pynmap/services.py.
+ */
+static void popular_ports_first(int *ports, int count)
+{
+    static const int popular[] = {
+        80, 443, 22, 21, 25, 3389, 110, 445, 139, 143, 53, 135, 3306,
+        8080, 23, 993, 995, 5432, 1723, 111, 5900, 587, 8443, 8888, 1433
+    };
+    int front = 0;
+
+    for (int i = 0; i < count; i++) {
+        for (size_t k = 0; k < sizeof(popular) / sizeof(popular[0]); k++) {
+            if (ports[i] == popular[k]) {
+                int tmp = ports[front];
+
+                ports[front++] = ports[i];
+                ports[i] = tmp;
+                break;
+            }
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* Limit deskryptorów                                                  */
 /* ------------------------------------------------------------------ */
@@ -409,14 +486,15 @@ static int max_sockets_allowed(void)
 {
     struct rlimit rl;
 
-    if (getrlimit(RLIMIT_NOFILE, &rl) != 0)
-        return 1024;
-    if (rl.rlim_cur == RLIM_INFINITY)
-        return 1024;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0 || rl.rlim_cur == RLIM_INFINITY)
+        return FD_SETSIZE - 32;
     if (rl.rlim_cur < 40)
         return 8;
 
-    return (int)(rl.rlim_cur - 32) > 1024 ? 1024 : (int)(rl.rlim_cur - 32);
+    /* fd_set mieści tylko deskryptory mniejsze od FD_SETSIZE; FD_SET()
+     * na większym pisze poza tablicę */
+    return rl.rlim_cur - 32 > FD_SETSIZE - 32 ? FD_SETSIZE - 32
+                                              : (int)(rl.rlim_cur - 32);
 }
 
 /* ------------------------------------------------------------------ */
@@ -428,36 +506,47 @@ struct scanner {
     socklen_t               target_len;
     int                     family;
 
-    int                *ports;
+    int                *ports;          /* kolejność wysyłania (potasowana) */
     int                 port_count;
     int                 next_port_idx;
 
-    int                *retry_stack;
-    int                 retry_count;
-    bool                aborted;
-    int                *tryno;          /* indeksowane numerem portu */
+    struct port_result *results;
+    int                *result_index;   /* numer portu -> indeks w results */
 
     struct probe       *probes;
     int                 probe_capacity;
     int                 in_flight;
-    /* Ile razy pod rzad socket() zawiodl, nie majac ani jednej sondy w locie.
-     * Bez takiego licznika nie ma kto zwolnic deskryptora: port wracal na
-     * retry_stack bez podniesienia tryno, launch_probe() zwracal false,
-     * wait_for_responses() mialo maxfd < 0 i tylko spalo 1 ms, work_left()
-     * bylo nadal prawdziwe — i petla glowna krecila sie bez konca, nie
-     * wypisujac nic i nie konczac sie. Wersja w Pythonie wychodzi w tej
-     * sytuacji z czytelnym komunikatem (patrz docs/c-vs-python.md). */
-    int                 fd_failures;
 
-    struct port_result *results;
+    struct retry_stack  waiting;        /* przysługuje im kolejna próba */
+    struct retry_stack  bench;          /* próby wyczerpane, chyba że limit wzrośnie */
+    int                 max_retries;
+    int                 max_successful_tryno;
+    int                 max_tryno_sent;
+    int64_t             hold_until;     /* pauza przed retransmisją */
+
+    int                 burst;          /* sondy od ostatniego select() */
+    int                 fd_failures;    /* porażki socket() pod rząd, bez sond w locie */
+    bool                aborted;
 
     struct timeout_info to;
     struct timing_vals  timing;
 
-    int                 max_retries;
     long                probes_sent;
     long                replies;
 };
+
+/*
+ * Najwyższy dozwolony numer próby — odpowiednik allowedTryno() z nmapa.
+ *
+ * Cichy port dostaje jedną retransmisję. Każda odpowiedź na wyższą próbę
+ * dowodzi, że pakiety giną, i podnosi limit o jeden, aż do max_retries.
+ */
+static int tryno_limit(const struct scanner *sc)
+{
+    int limit = sc->max_successful_tryno + 1;
+
+    return limit < sc->max_retries ? limit : sc->max_retries;
+}
 
 static void set_target_port(struct scanner *sc, int port)
 {
@@ -467,86 +556,153 @@ static void set_target_port(struct scanner *sc, int port)
         ((struct sockaddr_in *)&sc->target)->sin_port = htons((uint16_t)port);
 }
 
-static int next_port(struct scanner *sc)
-{
-    if (sc->retry_count > 0)
-        return sc->retry_stack[--sc->retry_count];
-    if (sc->next_port_idx < sc->port_count)
-        return sc->ports[sc->next_port_idx++];
-    return -1;
-}
-
 static struct probe *free_probe_slot(struct scanner *sc)
 {
     for (int i = 0; i < sc->probe_capacity; i++)
-        if (!sc->probes[i].active)
+        if (sc->probes[i].fd < 0)
             return &sc->probes[i];
     return NULL;
 }
 
-static void record_result(struct scanner *sc, int port, port_state_t state,
-                          reason_t reason, long rtt_us)
-{
-    for (int i = 0; i < sc->port_count; i++) {
-        if (sc->results[i].port == port) {
-            sc->results[i].state  = state;
-            sc->results[i].reason = reason;
-            sc->results[i].rtt_us = rtt_us;
-            return;
-        }
-    }
-}
-
 static void close_probe(struct scanner *sc, struct probe *p)
 {
-    if (p->fd >= 0)
-        close(p->fd);
+    close(p->fd);
     p->fd = -1;
-    p->active = false;
     sc->in_flight--;
 }
 
 /*
- * Wysyła jedną sondę: tworzy nieblokujący socket i woła connect().
- * Odpowiednik _launch_probe() w Pythonie.
+ * Wynik nieblokującego connect(): errno, 0 dla połączenia albo -1, gdy
+ * gniazdo nie mówi nic użytecznego. Odpowiednik read_connect_result().
  */
-static bool launch_probe(struct scanner *sc, int port, const struct timeval *now)
+static int read_connect_result(int fd)
 {
-    struct probe *p;
-    int fd, flags, rc;
-    struct linger lg = { 1, 0 };
+    struct sockaddr_storage peer;
+    socklen_t peer_len = sizeof(peer);
 
-    p = free_probe_slot(sc);
+    /* Drugi obrót: RST potrafi przyjść między odczytem SO_ERROR
+     * a getpeername(), i wtedy błąd czeka w SO_ERROR dopiero teraz. */
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int code = 0;
+        socklen_t len = sizeof(code);
+
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &code, &len) != 0)
+            return errno;
+        if (code != 0)
+            return code;
+        if (getpeername(fd, (struct sockaddr *)&peer, &peer_len) == 0)
+            return 0;
+    }
+    return -1;
+}
+
+/*
+ * Czy gniazdo połączyło się samo ze sobą: przy skanowaniu localhosta jądro
+ * może wybrać na port źródłowy właśnie ten port, który badamy.
+ */
+static bool is_self_connected(int fd)
+{
+    struct sockaddr_storage local, peer;
+    socklen_t local_len = sizeof(local), peer_len = sizeof(peer);
+
+    memset(&local, 0, sizeof(local));
+    memset(&peer, 0, sizeof(peer));
+    return getsockname(fd, (struct sockaddr *)&local, &local_len) == 0 &&
+           getpeername(fd, (struct sockaddr *)&peer, &peer_len) == 0 &&
+           local_len == peer_len && memcmp(&local, &peer, local_len) == 0;
+}
+
+/* Sonda bez odpowiedzi. Okna nie ruszamy: cisza to zwykle firewall. */
+static void handle_silence(struct scanner *sc, struct probe *p)
+{
+    struct retry item = { p->port, p->tryno };
+
+    sc->timing.replies_expected++;
+    push_retry(p->tryno < tryno_limit(sc) ? &sc->waiting : &sc->bench, item);
+    close_probe(sc, p);
+}
+
+/* Odpowiedziała dopiero dalsza próba, więc ciche porty dostają kolejną szansę */
+static void raise_tryno_limit(struct scanner *sc, int tryno)
+{
+    int benched = sc->bench.count;
+
+    sc->max_successful_tryno = tryno;
+    sc->bench.count = 0;
+    for (int i = 0; i < benched; i++) {
+        struct retry item = sc->bench.items[i];
+
+        push_retry(item.tryno < tryno_limit(sc) ? &sc->waiting : &sc->bench, item);
+    }
+}
+
+/* Odpowiednik ConnectScanner._handle_result() i HostScanStats.register_reply() */
+static void handle_result(struct scanner *sc, struct probe *p, int code, int64_t now)
+{
+    port_state_t state = PORT_UNKNOWN;
+    reason_t reason = ER_UNKNOWN;
+    struct port_result *result = &sc->results[sc->result_index[p->port]];
+    bool retransmitted = p->tryno > 0;
+
+    if (code >= 0 && !(code == 0 && is_self_connected(p->fd)))
+        classify_errno(code, &state, &reason);
+    if (state == PORT_UNKNOWN) {
+        handle_silence(sc, p);
+        return;
+    }
+
+    result->state  = state;
+    result->reason = reason;
+    result->rtt_us = (long)(now - p->sent_at);
+    timeout_adjust(&sc->to, result->rtt_us);
+    sc->replies++;
+
+    /* Błędy ICMP są limitowane w jądrze celu, więc "filtered" dopiero na
+     * ponowienie nie świadczy o stratach w sieci. */
+    if (!(state == PORT_FILTERED && retransmitted)) {
+        sc->timing.replies_expected++;
+        if (retransmitted)
+            timing_drop(&sc->timing, sc->in_flight, now, p->sent_at);
+        timing_ack(&sc->timing);
+        if (p->tryno > sc->max_successful_tryno)
+            raise_tryno_limit(sc, p->tryno);
+    }
+    close_probe(sc, p);
+}
+
+/*
+ * Wysyła jedną sondę: tworzy nieblokujący socket i woła connect().
+ * Odpowiednik ConnectScanner._launch(). Zwraca false, gdy sonda nie wyszła;
+ * port zostaje wtedy w kolejce, z której pochodził.
+ */
+static bool launch_probe(struct scanner *sc, int port, int tryno)
+{
+    struct probe *p = free_probe_slot(sc);
+    struct linger lg = { 1, 0 };
+    int fd, flags;
+
     if (p == NULL)
         return false;
 
     fd = socket(sc->family, SOCK_STREAM, 0);
     if (fd < 0) {
-        if (errno == EMFILE || errno == ENFILE) {
-            /* brak deskryptorów — port wraca do kolejki */
-            sc->retry_stack[sc->retry_count++] = port;
-            if (sc->in_flight > 0) {
-                /* cos leci i zwolni deskryptor — warto poczekac */
-                return false;
-            }
-            if (++sc->fd_failures >= FD_FAILURE_LIMIT) {
-                fprintf(stderr,
-                        "connect_scan: brak wolnych deskryptorow (%s) — "
-                        "zwieksz ulimit -n\n", strerror(errno));
-                sc->aborted = true;
-            }
+        /* Gdy coś leci, zwolni deskryptor i warto poczekać. Gdy nie leci nic,
+         * nie ma na co: bez tego licznika pętla kręciłaby się bez końca. */
+        if ((errno == EMFILE || errno == ENFILE) &&
+            (sc->in_flight > 0 || ++sc->fd_failures < FD_FAILURE_LIMIT))
             return false;
-        }
-        perror("socket");
+        fprintf(stderr, "connect_scan: socket(): %s%s\n", strerror(errno),
+                errno == EMFILE || errno == ENFILE ? " (zwiększ ulimit -n)" : "");
+        sc->aborted = true;
         return false;
     }
-
     sc->fd_failures = 0;
 
     flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
         perror("fcntl");
         close(fd);
+        sc->aborted = true;
         return false;
     }
 
@@ -554,165 +710,167 @@ static bool launch_probe(struct scanner *sc, int port, const struct timeval *now
     setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
 
     set_target_port(sc, port);
-
-    p->fd         = fd;
-    p->port       = port;
-    p->tryno      = sc->tryno[port];
-    p->sent_at    = *now;
-    p->expires_at = *now;
-    p->active     = true;
-    tv_add_us(&p->expires_at, sc->to.timeout);
-
+    p->fd      = fd;
+    p->port    = port;
+    p->tryno   = tryno;
+    p->sent_at = now_us();
     sc->in_flight++;
     sc->probes_sent++;
-    sc->timing.replies_expected++;
 
-    rc = connect(fd, (struct sockaddr *)&sc->target, sc->target_len);
-
-    if (rc == 0) {
-        /* natychmiastowy sukces (typowe dla localhost) */
-        record_result(sc, port, PORT_OPEN, ER_CONACCEPT, 0);
-        sc->replies++;
-        close_probe(sc, p);
-        return true;
-    }
-
-    if (errno != EINPROGRESS && errno != EALREADY) {
-        port_state_t state;
-        reason_t reason;
-
-        classify_errno(errno, &state, &reason);
-        if (state == PORT_UNKNOWN) {
-            state = PORT_FILTERED;
-            reason = ER_NORESPONSE;
-        }
-        record_result(sc, port, state, reason, 0);
-        sc->replies++;
-        close_probe(sc, p);
-        return true;
-    }
-
-    /* EINPROGRESS: czekamy w select() */
+    if (connect(fd, (struct sockaddr *)&sc->target, sc->target_len) == 0)
+        handle_result(sc, p, 0, now_us());          /* typowe dla localhost */
+    else if (errno != EINPROGRESS && errno != EALREADY && errno != EAGAIN)
+        handle_result(sc, p, errno, now_us());
     return true;
 }
 
-/* Odpowiednik doAnyOutstandingRetransmits() */
-static void handle_timeouts(struct scanner *sc, const struct timeval *now)
+/*
+ * Wysyła, dopóki pozwala okno zatłoczenia. Odpowiednik trzech faz z
+ * UltraScan._run(), ale dla jednego hosta. Zwraca true, jeśli po select()
+ * od razu jest co robić.
+ */
+static bool send_probes(struct scanner *sc)
 {
-    for (int i = 0; i < sc->probe_capacity; i++) {
-        struct probe *p = &sc->probes[i];
+    while (sc->timing.cwnd >= sc->in_flight + 0.5 && !sc->aborted) {
+        if (sc->burst++ >= MAX_BURST)
+            return true;                            /* czas posłuchać */
 
-        if (!p->active)
-            continue;
-        if (tv_diff_us(now, &p->expires_at) < 0)
-            continue;
+        if (now_us() < sc->hold_until)
+            return false;
 
-        timing_drop(&sc->timing, sc->in_flight);
+        if (sc->waiting.count > 0) {
+            struct retry item = sc->waiting.items[sc->waiting.count - 1];
 
-        if (p->tryno < sc->max_retries) {
-            sc->tryno[p->port] = p->tryno + 1;
-            sc->retry_stack[sc->retry_count++] = p->port;
+            /* Pierwsza sonda o nowym numerze próby czeka sekundę: cel, który
+             * limituje odpowiedzi, odzyska w tym czasie prawo do kolejnej. */
+            if (item.tryno + 1 > sc->max_tryno_sent && sc->port_count > 1) {
+                sc->max_tryno_sent = item.tryno + 1;
+                sc->hold_until = now_us() + RATE_LIMIT_WAIT_US;
+                return false;
+            }
+            /* Zdejmujemy PRZED wysłaniem, bo sonda może od razu wrócić na stos */
+            sc->waiting.count--;
+            if (!launch_probe(sc, item.port, item.tryno + 1)) {
+                sc->waiting.count++;
+                return false;
+            }
+        } else if (sc->next_port_idx < sc->port_count) {
+            if (!launch_probe(sc, sc->ports[sc->next_port_idx], 0))
+                return false;
+            sc->next_port_idx++;
         } else {
-            record_result(sc, p->port, PORT_FILTERED, ER_NORESPONSE, 0);
+            return false;
         }
-        close_probe(sc, p);
     }
+    return false;
+}
+
+/* Odpowiednik UltraScan._next_event_at(): kiedy pętla będzie miała co robić */
+static int64_t next_event_at(const struct scanner *sc, int64_t now)
+{
+    int64_t wake = now + MAX_WAIT_US;
+
+    if (sc->hold_until > now && sc->hold_until < wake)
+        wake = sc->hold_until;
+    for (int i = 0; i < sc->probe_capacity; i++)
+        if (sc->probes[i].fd >= 0 && sc->probes[i].sent_at + probe_timeout(&sc->to) < wake)
+            wake = sc->probes[i].sent_at + probe_timeout(&sc->to);
+    return wake > now ? wake : now;
 }
 
 /* Odpowiednik do_one_select_round() */
-static void wait_for_responses(struct scanner *sc)
+static void wait_for_replies(struct scanner *sc, bool more_to_send)
 {
     fd_set wfds;
-    struct timeval tv, now, soonest;
+    struct timeval tv;
     int maxfd = -1;
-    bool have_soonest = false;
-    int ready;
+    int64_t now = now_us();
+    int64_t wait = more_to_send ? 0 : next_event_at(sc, now) - now;
 
     FD_ZERO(&wfds);
+    for (int i = 0; i < sc->probe_capacity; i++) {
+        if (sc->probes[i].fd < 0)
+            continue;
+        FD_SET(sc->probes[i].fd, &wfds);
+        if (sc->probes[i].fd > maxfd)
+            maxfd = sc->probes[i].fd;
+    }
 
+    tv.tv_sec  = wait / 1000000;
+    tv.tv_usec = wait % 1000000;
+    sc->burst = 0;
+    if (select(maxfd + 1, NULL, &wfds, NULL, &tv) <= 0)
+        return;
+
+    now = now_us();
     for (int i = 0; i < sc->probe_capacity; i++) {
         struct probe *p = &sc->probes[i];
 
-        if (!p->active || p->fd < 0)
-            continue;
-
-        FD_SET(p->fd, &wfds);
-        if (p->fd > maxfd)
-            maxfd = p->fd;
-
-        if (!have_soonest || tv_diff_us(&p->expires_at, &soonest) < 0) {
-            soonest = p->expires_at;
-            have_soonest = true;
-        }
-    }
-
-    if (maxfd < 0) {
-        tv.tv_sec = 0;
-        tv.tv_usec = 1000;
-        select(0, NULL, NULL, NULL, &tv);
-        return;
-    }
-
-    gettimeofday(&now, NULL);
-    {
-        long wait_us = have_soonest ? tv_diff_us(&soonest, &now) : 100000L;
-
-        if (wait_us < 0)
-            wait_us = 0;
-        if (wait_us > 100000L)
-            wait_us = 100000L;       /* nie śpimy dłużej niż 100 ms */
-
-        tv.tv_sec  = wait_us / 1000000L;
-        tv.tv_usec = wait_us % 1000000L;
-    }
-
-    ready = select(maxfd + 1, NULL, &wfds, NULL, &tv);
-    if (ready <= 0)
-        return;
-
-    gettimeofday(&now, NULL);
-
-    for (int i = 0; i < sc->probe_capacity; i++) {
-        struct probe *p = &sc->probes[i];
-        int so_error = 0;
-        socklen_t len = sizeof(so_error);
-        port_state_t state;
-        reason_t reason;
-        long rtt;
-
-        if (!p->active || p->fd < 0 || !FD_ISSET(p->fd, &wfds))
-            continue;
-
-        if (getsockopt(p->fd, SOL_SOCKET, SO_ERROR, &so_error, &len) != 0)
-            so_error = ETIMEDOUT;
-
-        classify_errno(so_error, &state, &reason);
-        if (state == PORT_UNKNOWN) {
-            state = PORT_FILTERED;
-            reason = ER_NORESPONSE;
-        }
-
-        rtt = tv_diff_us(&now, &p->sent_at);
-
-        /* nmap nie uczy się RTT z retransmisji */
-        if (p->tryno == 0)
-            timeout_adjust(&sc->to, rtt);
-
-        timing_ack(&sc->timing);
-        record_result(sc, p->port, state, reason, rtt);
-        sc->replies++;
-        close_probe(sc, p);
+        if (p->fd >= 0 && FD_ISSET(p->fd, &wfds))
+            handle_result(sc, p, read_connect_result(p->fd), now);
     }
 }
 
+/* Timeout liczymy z bieżącej estymaty RTT, a nie z tej z chwili wysłania */
+static void expire_probes(struct scanner *sc)
+{
+    int64_t now = now_us();
+
+    for (int i = 0; i < sc->probe_capacity; i++)
+        if (sc->probes[i].fd >= 0 && sc->probes[i].sent_at + probe_timeout(&sc->to) <= now)
+            handle_silence(sc, &sc->probes[i]);
+}
+
+/* Porty na ławce nie liczą się jako praca: zostaje im stan domyślny */
 static bool work_left(const struct scanner *sc)
 {
-    if (sc->aborted)
-        return false;   /* nie ma jak zrobic postepu — patrz fd_failures */
+    return !sc->aborted && (sc->in_flight > 0 || sc->waiting.count > 0 ||
+                            sc->next_port_idx < sc->port_count);
+}
 
-    return sc->next_port_idx < sc->port_count ||
-           sc->retry_count > 0 ||
-           sc->in_flight > 0;
+static void scanner_free(struct scanner *sc)
+{
+    for (int i = 0; sc->probes != NULL && i < sc->probe_capacity; i++)
+        if (sc->probes[i].fd >= 0)
+            close(sc->probes[i].fd);
+    free(sc->probes);
+    free(sc->waiting.items);
+    free(sc->bench.items);
+    free(sc->result_index);
+    free(sc->results);
+    free(sc->ports);
+}
+
+/* Porty są już wczytane. Zwraca false, gdy zabrakło pamięci. */
+static bool scanner_init(struct scanner *sc)
+{
+    const size_t n = (size_t)sc->port_count;
+    int max_sockets = max_sockets_allowed();
+
+    sc->probe_capacity = max_sockets < sc->port_count ? max_sockets : sc->port_count;
+    sc->probes = calloc((size_t)sc->probe_capacity, sizeof(*sc->probes));
+    sc->waiting.items = calloc(n, sizeof(*sc->waiting.items));
+    sc->bench.items = calloc(n, sizeof(*sc->bench.items));
+    sc->results = calloc(n, sizeof(*sc->results));
+    sc->result_index = calloc(MAX_PORTS + 1, sizeof(*sc->result_index));
+    if (sc->probes == NULL || sc->waiting.items == NULL || sc->bench.items == NULL ||
+        sc->results == NULL || sc->result_index == NULL)
+        return false;
+
+    for (int i = 0; i < sc->probe_capacity; i++)
+        sc->probes[i].fd = -1;
+    for (int i = 0; i < sc->port_count; i++) {
+        sc->results[i].port   = sc->ports[i];
+        sc->results[i].state  = PORT_FILTERED;      /* stan domyślny */
+        sc->results[i].reason = ER_NORESPONSE;
+        sc->results[i].rtt_us = -1;
+        sc->result_index[sc->ports[i]] = i;
+    }
+
+    timeout_init(&sc->to);
+    timing_init(&sc->timing);
+    sc->max_retries = MAX_RETRANSMISSIONS;
+    return true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -734,9 +892,9 @@ int main(int argc, char **argv)
 {
     struct scanner sc;
     struct addrinfo hints, *res;
-    struct timeval start, end, now;
+    int64_t start, end;
     bool show_reason = false, only_open = false, randomize = true;
-    int rc, max_sockets;
+    int rc;
     const char *host, *portspec;
     char addrbuf[INET6_ADDRSTRLEN] = "?";
 
@@ -788,80 +946,45 @@ int main(int argc, char **argv)
 
     /* --- porty --------------------------------------------------- */
     sc.ports = calloc(MAX_PORTS, sizeof(int));
-    sc.retry_stack = calloc(MAX_PORTS, sizeof(int));
-    sc.tryno = calloc(MAX_PORTS + 1, sizeof(int));
-    if (sc.ports == NULL || sc.retry_stack == NULL || sc.tryno == NULL) {
+    if (sc.ports == NULL) {
         perror("calloc");
-        free(sc.ports); free(sc.retry_stack); free(sc.tryno);
         return 1;
     }
 
     sc.port_count = parse_ports(portspec, sc.ports, MAX_PORTS);
     if (sc.port_count <= 0) {
-        free(sc.ports); free(sc.retry_stack); free(sc.tryno);
+        scanner_free(&sc);
         return 2;
     }
-
-    sc.results = calloc((size_t)sc.port_count, sizeof(struct port_result));
-    if (sc.results == NULL) {
+    if (!scanner_init(&sc)) {
         perror("calloc");
-        free(sc.ports); free(sc.retry_stack); free(sc.tryno);
+        scanner_free(&sc);
         return 1;
-    }
-    for (int i = 0; i < sc.port_count; i++) {
-        sc.results[i].port   = sc.ports[i];
-        sc.results[i].state  = PORT_FILTERED;   /* stan domyślny */
-        sc.results[i].reason = ER_NORESPONSE;
-        sc.results[i].rtt_us = -1;
     }
 
     srand((unsigned)time(NULL));
-    if (randomize)
+    if (randomize) {
         shuffle_ports(sc.ports, sc.port_count);
-
-    /* --- stan silnika -------------------------------------------- */
-    max_sockets = max_sockets_allowed();
-    sc.probe_capacity = max_sockets < sc.port_count ? max_sockets : sc.port_count;
-    sc.probes = calloc((size_t)sc.probe_capacity, sizeof(struct probe));
-    if (sc.probes == NULL) {
-        perror("calloc");
-        free(sc.ports); free(sc.retry_stack); free(sc.tryno); free(sc.results);
-        return 1;
+        popular_ports_first(sc.ports, sc.port_count);
     }
-    for (int i = 0; i < sc.probe_capacity; i++)
-        sc.probes[i].fd = -1;
-
-    timeout_init(&sc.to);
-    timing_init(&sc.timing);
-    sc.max_retries = MAX_RETRANSMISSIONS;
 
     printf("Starting connect_scan (C reference) against %s [%d portów]\n",
            addrbuf, sc.port_count);
 
-    gettimeofday(&start, NULL);
+    start = now_us();
 
-    /* --- pętla główna: ta sama kolejność faz co w Pythonie ------- */
+    /* --- pętla główna: ta sama kolejność faz co w UltraScan._run() */
     while (work_left(&sc)) {
-        gettimeofday(&now, NULL);
+        bool more_to_send = send_probes(&sc);
 
-        handle_timeouts(&sc, &now);
-
-        /* wysyłaj, dopóki pozwala okno zatłoczenia i limit deskryptorów */
-        while (sc.in_flight < (int)sc.timing.cwnd &&
-               sc.in_flight < sc.probe_capacity) {
-            int port = next_port(&sc);
-
-            if (port < 0)
-                break;
-            gettimeofday(&now, NULL);
-            if (!launch_probe(&sc, port, &now))
-                break;
-        }
-
-        wait_for_responses(&sc);
+        wait_for_replies(&sc, more_to_send);
+        expire_probes(&sc);
     }
 
-    gettimeofday(&end, NULL);
+    end = now_us();
+    if (sc.bench.count > 0 && sc.max_successful_tryno + 1 > sc.max_retries)
+        fprintf(stderr, "Uwaga: sieć gubi pakiety, a limit retransmisji (%d) "
+                "się skończył\n", sc.max_retries);
 
     /* --- raport --------------------------------------------------- */
     {
@@ -901,20 +1024,10 @@ int main(int argc, char **argv)
                open_count, closed_count, filtered_count);
         printf("Sondy wysłane: %ld, odpowiedzi: %ld\n", sc.probes_sent, sc.replies);
         printf("Czas: %.3f s (srtt=%ld µs, timeout=%ld µs, cwnd=%.1f)\n",
-               tv_diff_us(&end, &start) / 1000000.0,
+               (double)(end - start) / 1000000.0,
                sc.to.srtt, sc.to.timeout, sc.timing.cwnd);
     }
 
-    /* --- sprzątanie: w Pythonie zrobiłby to GC ------------------- */
-    for (int i = 0; i < sc.probe_capacity; i++)
-        if (sc.probes[i].fd >= 0)
-            close(sc.probes[i].fd);
-
-    free(sc.probes);
-    free(sc.results);
-    free(sc.tryno);
-    free(sc.retry_stack);
-    free(sc.ports);
-
+    scanner_free(&sc);          /* w Pythonie zrobiłby to GC */
     return 0;
 }

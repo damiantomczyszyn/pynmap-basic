@@ -49,15 +49,29 @@ class Reason(str, Enum):
     CONACCEPT = "syn-ack"               # ER_CONACCEPT  - connect() się udał
     CONREFUSED = "conn-refused"         # ER_CONREFUSED - ECONNREFUSED
     SYNACK = "syn-ack"                  # ER_SYNACK     - przyszedł SYN/ACK
+    SYN = "split-handshake-syn"         # ER_SYN        - SYN w odpowiedzi na SYN
     RESETPEER = "reset"                 # ER_RESETPEER
+    UDPRESPONSE = "udp-response"        # ER_UDPRESPONSE - przyszedł datagram
+    TCPRESPONSE = "tcp-response"        # ER_TCPRESPONSE - -sV połączyło się z open|filtered
     ADMINPROHIBITED = "admin-prohibited"
+    HOSTPROHIBITED = "host-prohibited"
+    NETPROHIBITED = "net-prohibited"
     HOSTUNREACH = "host-unreach"
     NETUNREACH = "net-unreach"
     PROTOUNREACH = "proto-unreach"
     PORTUNREACH = "port-unreach"
     DESTUNREACH = "dest-unreach"
     TIMEEXCEEDED = "time-exceeded"
+    NOROUTE = "no-route"                # te trzy tylko w ICMPv6
+    BEYONDSCOPE = "beyond-scope"
+    REJECTROUTE = "reject-route"
     NORESPONSE = "no-response"
+    # powody stanu hosta (wykrywanie hostów)
+    ARPRESPONSE = "arp-response"
+    ECHOREPLY = "echo-reply"
+    TIMESTAMPREPLY = "timestamp-reply"
+    LOCALHOST = "localhost-response"    # własny adres tej maszyny
+    USERSET = "user-set"                # -Pn, -sL: nikt nie pytał hosta
     UNKNOWN = "unknown"
 
     def __str__(self) -> str:  # pragma: no cover - trywialne
@@ -99,15 +113,55 @@ class TcpFlags(IntFlag):
 # ---------------------------------------------------------------------------
 
 
-class ScanType(str, Enum):
-    CONNECT = "connect"   # -sT  (CONNECT_SCAN)
-    SYN = "syn"           # -sS  (SYN_SCAN)
+class Protocol(str, Enum):
+    """Protokół portu. Port 53/tcp i 53/udp to dwie różne rzeczy."""
 
-    def to_label(self) -> str:
-        return {
-            ScanType.CONNECT: "Connect Scan",
-            ScanType.SYN: "SYN Stealth Scan",
-        }[self]
+    TCP = "tcp"
+    UDP = "udp"
+
+    def __str__(self) -> str:  # pragma: no cover - trywialne
+        return self.value
+
+
+class ScanType(str, Enum):
+    """Wartości takie jak w atrybucie `type` elementu <scaninfo> w XML nmapa."""
+
+    CONNECT = "connect"   # -sT
+    SYN = "syn"           # -sS
+    ACK = "ack"           # -sA
+    WINDOW = "window"     # -sW
+    FIN = "fin"           # -sF
+    NULL = "null"         # -sN
+    XMAS = "xmas"         # -sX
+    MAIMON = "maimon"     # -sM
+    UDP = "udp"           # -sU
+
+    @property
+    def option(self) -> str:
+        """Opcja wiersza poleceń, np. '-sS'."""
+        return _SCAN_OPTIONS[self]
+
+    @property
+    def protocol(self) -> Protocol:
+        return Protocol.UDP if self is ScanType.UDP else Protocol.TCP
+
+    @property
+    def is_raw(self) -> bool:
+        """Czy wymaga surowych pakietów (Linux i CAP_NET_RAW)."""
+        return self not in (ScanType.CONNECT, ScanType.UDP)
+
+
+_SCAN_OPTIONS = {
+    ScanType.CONNECT: "-sT",
+    ScanType.SYN: "-sS",
+    ScanType.ACK: "-sA",
+    ScanType.WINDOW: "-sW",
+    ScanType.FIN: "-sF",
+    ScanType.NULL: "-sN",
+    ScanType.XMAS: "-sX",
+    ScanType.MAIMON: "-sM",
+    ScanType.UDP: "-sU",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -119,6 +173,7 @@ MAX_RTT_TIMEOUT_MS = 10_000     # nmap.h: MAX_RTT_TIMEOUT
 INITIAL_RTT_TIMEOUT_MS = 1_000  # nmap.h: INITIAL_RTT_TIMEOUT
 MAX_RETRANSMISSIONS = 10        # nmap.h: MAX_RETRANSMISSIONS (11 prób łącznie)
 MAX_TCP_SCAN_DELAY_MS = 1_000   # nmap.h: MAX_TCP_SCAN_DELAY
+MAX_UDP_SCAN_DELAY_MS = 1_000   # nmap.h: MAX_UDP_SCAN_DELAY; szablony -T go nie skracają
 
 # Ile deskryptorów trzymamy równolegle w connect scanie.
 # nmap wylicza to z getrlimit(RLIMIT_NOFILE); my robimy to samo w engine.py.
@@ -130,9 +185,9 @@ DEFAULT_MAX_SOCKETS = 1_024
 # select()") w środku skanu. Zostawiamy zapas na gniazda spoza skanu.
 WINDOWS_MAX_SOCKETS = 500
 
-# Rozmiar okna w wysyłanym SYN-ie. nmap używa 1024 dla SYN scan.
-SYN_PROBE_WINDOW = 1024
-SYN_PROBE_MSS = 1460
+# Okno i MSS w wysyłanych sondach TCP (MSS tylko w SYN), jak w nmapie.
+PROBE_WINDOW = 1024
+PROBE_MSS = 1460
 
 MIN_EPHEMERAL_PORT = 33_000
 MAX_EPHEMERAL_PORT = 61_000

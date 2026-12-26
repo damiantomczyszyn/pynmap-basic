@@ -1,301 +1,780 @@
 """
-Formatowanie wyników — odpowiednik output.cc i NmapOutputTable.cc.
+Formaty wyników — odpowiednik output.cc.
 
-Trzy formaty:
-  normal    (-oN)  - tabela czytelna dla człowieka, układ jak w nmapie
-  grepable  (-oG)  - jedna linia na host, do przetwarzania w awk/grep
-  json      (-oJ)  - własne rozszerzenie (nmap ma XML, -oX)
+    ekran i -oN   tabela dla człowieka, układ jak w nmapie
+    -oG           jedna linia na fakt, do grep/awk
+    -oX           XML nmapa: czytają go ndiff, Metasploit, python-libnmap
+    -oJ           JSON (własne rozszerzenie)
+
+Każdy format ma trzy metody: begin(), host() i end(). Wyniki zapisujemy
+w miarę, jak hosty się kończą, więc przerwany skan zostawia to, co już wie.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import time
 from collections import Counter, defaultdict
+from itertools import compress, groupby
+from typing import TYPE_CHECKING, NamedTuple
 
-from .constants import PortState
+from .constants import PortState, Protocol, Reason
 from .engine import HostReport, ScanReport
-from .ports import PortResult
-from .services import ServiceDB
+from .ports import PortResult, ScriptResult, as_text, format_port_ranges
+from .services import ServiceDB, ServiceInfo
+from .vendors import mac_vendor
 
-VERSION = "0.1.0"
+if TYPE_CHECKING:
+    from .traceroute import Hop, Route
+
+VERSION = "0.6.0"
+TOOL = "pynmap-basic"
 PROJECT_URL = "https://github.com/damiantomczyszyn/pynmap-basic"
 
-# Ile portów w jednym stanie wystarcza, by nmap zwinął je do jednej linii
-# "Not shown: ...". Bez tego `-p -` wypisywał 65535 wierszy, czyli coś,
-# czego nikt nie czyta, a czego nmap nigdy nie pokazuje.
-# -v wyłącza zwijanie (tak jak w nmapie).
+# Ile portów w jednym stanie wystarcza, by nmap zwinął je do "Not shown: ...".
+# Każde -v podnosi próg o tyle samo, a -d o dwadzieścia razy tyle.
 IGNORE_STATE_THRESHOLD = 25
 
-_INTERESTING = (PortState.OPEN, PortState.OPEN_FILTERED)
+# -sV: ile nierozpoznanych odpowiedzi pokazać i ile znaków każdej (-v: więcej)
+MAX_UNKNOWN_REPLIES = 8
+UNKNOWN_REPLY_CHARS = 100
+
+# Stany, które --open zostawia: port jest otwarty albo może być otwarty
+POSSIBLY_OPEN = frozenset(
+    {PortState.OPEN, PortState.OPEN_FILTERED, PortState.UNFILTERED}
+)
 
 
-def _fmt_latency(report: HostReport) -> str:
-    rtts = [
-        r.rtt_us for r in report.portlist.results.values() if r.rtt_us is not None
-    ]
-    if not rtts:
-        return ""
-    avg_s = sum(rtts) / len(rtts) / 1_000_000.0
-    return f" ({avg_s:.4f}s latency)"
+class Hidden(NamedTuple):
+    """Zwinięte porty o tym samym stanie, powodzie i protokole."""
 
-
-def _port_label(port: int) -> str:
-    return f"{port}/tcp"
-
-
-def _partial_scan_note(host: HostReport) -> str:
-    """
-    Jedna linia mówiąca, że wynik hosta jest NIEPEŁNY.
-
-    Bez tego częściowy raport wyglądałby jak kompletny — a to gorsze niż
-    brak raportu, bo nie da się odróżnić "port zamknięty" od "nie zdążyliśmy
-    go zbadać".
-    """
-    measured = len(host.portlist.results)
-    asked = len(host.scanned_ports)
-
-    if host.timed_out:
-        return f"Host timeout; zmierzono {measured} z {asked} portów."
-    if not host.host_up:
-        reason = host.skip_reason or "host pominięty"
-        return f"Skan przerwany ({reason}); zmierzono {measured} z {asked} portów."
-    return ""
-
-
-def _summarize_hidden(
-    hidden: list[PortResult],
-) -> list[tuple[PortState, int, object | None]]:
-    """Dla każdego ukrytego stanu: ile portów i jaki powód dominuje."""
-    by_state: Counter = Counter()
-    by_reason: dict[PortState, Counter] = defaultdict(Counter)
-    for entry in hidden:
-        by_state[entry.state] += 1
-        by_reason[entry.state][entry.reason] += 1
-
-    summary = []
-    for state, count in by_state.most_common():
-        top = by_reason[state].most_common(1)
-        summary.append((state, count, top[0][0] if top else None))
-    return summary
+    state: PortState
+    reason: Reason
+    protocol: Protocol
+    ports: list[int]
 
 
 def split_results(
     results: list[PortResult],
     only_open: bool = False,
-    verbose: int = 0,
     threshold: int = IGNORE_STATE_THRESHOLD,
-) -> tuple[list[PortResult], list[tuple[PortState, int, object | None]]]:
+) -> tuple[list[PortResult], list[Hidden]]:
     """
-    Dzieli wyniki na pokazywane i zwinięte — odpowiednik decyzji
-    o "ignored states" z printportoutput() w output.cc.
+    Dzieli porty na pokazywane i zwinięte — odpowiednik isIgnoredState().
 
-    Liniowo względem liczby portów. Poprzednia wersja liczyła
-    `[r for r in results if r not in shown]`, czyli O(n^2) po dataclassach:
-    dla `-p -` samo formatowanie zajmowało ~157 s po 1,3-sekundowym skanie,
-    i to żeby zbudować listę, która w tej gałęzi jest zawsze pusta.
+    Zwijamy stan, w którym jest więcej portów niż próg (TCP i UDP razem);
+    `open` nigdy. Z --open zwijamy też wszystko, co na pewno nie jest otwarte.
+
+    Zwinięte porty są pogrupowane, od najliczniejszych.
     """
-    if only_open:
-        shown = [r for r in results if r.state in _INTERESTING]
-        hidden = [r for r in results if r.state not in _INTERESTING]
-        return shown, _summarize_hidden(hidden)
-
-    # -v pokazuje wszystko, jak w nmapie
-    if verbose or threshold <= 0:
-        return list(results), []
-
-    counts = Counter(r.state for r in results)
+    counts = Counter(result.state for result in results)
     ignored = {
-        state
-        for state, count in counts.items()
-        if count > threshold and state not in _INTERESTING
+        state for state, count in counts.items()
+        if state is not PortState.OPEN
+        and (count > threshold or (only_open and state not in POSSIBLY_OPEN))
     }
-    if not ignored:
-        return list(results), []
+    shown = [result for result in results if result.state not in ignored]
 
-    shown = [r for r in results if r.state not in ignored]
-    hidden = [r for r in results if r.state in ignored]
-    return shown, _summarize_hidden(hidden)
+    groups: dict[tuple, list[int]] = defaultdict(list)
+    for result in results:
+        if result.state in ignored:
+            groups[result.state, result.reason, result.protocol].append(result.port)
+    hidden = [Hidden(*key, ports) for key, ports in groups.items()]
+    hidden.sort(key=lambda g: (-counts[g.state], str(g.state), -len(g.ports)))
+    return shown, hidden
 
 
-def format_normal(
-    report: ScanReport,
-    services: ServiceDB,
-    only_open: bool = False,
-    show_reason: bool = False,
-    verbose: int = 0,
-    threshold: int = IGNORE_STATE_THRESHOLD,
-) -> str:
-    lines: list[str] = []
-    started = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(report.started_at))
-    lines.append(f"Starting pynmap-basic {VERSION} ( {PROJECT_URL} ) at {started}")
+def has_possibly_open_port(host: HostReport) -> bool:
+    return any(
+        result.state in POSSIBLY_OPEN
+        for ports in host.portlists for result in ports.results.values()
+    )
 
-    hosts_up = 0
 
-    for host in report.hosts:
-        # Host przerwany albo pominięty, ale BEZ ani jednego wyniku: nie ma
-        # czego raportować, zostaje sama informacja o pominięciu.
-        if not host.host_up and not host.portlist.results:
-            lines.append("")
-            reason = host.skip_reason or "host pominięty"
-            lines.append(f"Skipping {host.target.display_name} ({reason})")
-            continue
+def _plural(count: int, word: str, suffix: str = "s") -> str:
+    return f"{count} {word}{'' if count == 1 else suffix}"
 
-        hosts_up += 1
-        lines.append("")
-        lines.append(f"pynmap-basic scan report for {host.target.display_name}")
-        lines.append(f"Host is up{_fmt_latency(host)}.")
 
-        # Wynik CZĘŚCIOWY: skan hosta przerwano, ale część portów zdążyła
-        # odpowiedzieć. Dotąd te pomiary przepadały — gałąź "Skipping"
-        # (albo "Skipping host due to host timeout") wychodziła z pętli
-        # przed tabelą portów, więc znaleziony port `open` nie trafiał ani
-        # do -oN, ani do -oG. To prawdziwe pomiary, nie domysły.
-        annotation = _partial_scan_note(host)
-        if annotation:
-            lines.append(annotation)
+def _summary(report: ScanReport) -> str:
+    return (
+        f"{_plural(report.hosts_total, 'IP address', 'es')} "
+        f"({_plural(report.hosts_up, 'host')} up) scanned in {report.elapsed_s:.2f} seconds"
+    )
 
-        results = host.portlist.sorted_results()
-        shown, hidden = split_results(
-            results, only_open=only_open, verbose=verbose, threshold=threshold
-        )
 
-        # "Not shown: N closed tcp ports (conn-refused)" — jak w nmapie
-        not_shown = ""
-        if hidden:
-            parts = [
-                f"{count} {state} tcp port{'s' if count != 1 else ''}"
-                + (f" ({reason})" if reason is not None else "")
-                for state, count, reason in hidden
-            ]
-            not_shown = "Not shown: " + ", ".join(parts)
+def _latency(host: HostReport) -> str:
+    """
+    Wygładzony RTT hosta (srtt), ten sam, z którego silnik liczy timeouty.
 
-        if not shown:
-            # układ jak w nmapie: najpierw zbiorcze "All ...", potem "Not shown"
+    Dwie cyfry znaczące, jak w nmapie: przy stałej liczbie miejsc po kropce
+    każdy host w sieci lokalnej miałby "0.0001s".
+    """
+    if not host.srtt_us:
+        return ""
+    seconds = host.srtt_us / 1_000_000.0
+    decimals = max(0, 1 - math.floor(math.log10(seconds)))
+    return f" ({seconds:.{decimals}f}s latency)"
+
+
+def _partial_scan_note(host: HostReport) -> str:
+    """
+    Zdanie mówiące, że wynik hosta jest NIEPEŁNY.
+
+    Bez tego częściowy raport wyglądałby jak kompletny — a to gorsze niż
+    brak raportu, bo nie da się odróżnić "port zamknięty" od "nie zdążyliśmy
+    go zbadać".
+    """
+    progress = f"zmierzono {_measured(host)} z {host.ports_requested} portów."
+    if host.timed_out:
+        return f"Host timeout; {progress}"
+    if host.skip_reason:
+        return f"Skan przerwany ({host.skip_reason}); {progress}"
+    return ""
+
+
+def _measured(host: HostReport) -> int:
+    return sum(len(ports.results) for ports in host.portlists)
+
+
+class _Format:
+    """Wspólne ustawienia. Metody zwracają tekst zakończony znakiem nowej linii."""
+
+    def __init__(
+        self,
+        services: ServiceDB,
+        only_open: bool = False,
+        show_reason: bool = False,
+        versions: bool = False,
+        verbose: int = 0,
+        debug: int = 0,
+    ):
+        self.services = services
+        self.only_open = only_open
+        self.show_reason = show_reason
+        self.versions = versions            # czy było -sV
+        self.verbose = verbose
+        self.debug = debug
+        self.threshold = IGNORE_STATE_THRESHOLD * (1 + verbose + 20 * debug)
+
+    def begin(self, report: ScanReport) -> str:
+        return ""
+
+    def host(self, host: HostReport) -> str:
+        raise NotImplementedError
+
+    def end(self, report: ScanReport) -> str:
+        return ""
+
+    def _split(self, host: HostReport) -> tuple[list[PortResult], list[Hidden]]:
+        return split_results(host.results, self.only_open, self.threshold)
+
+    def _service_name(self, result: PortResult) -> str | None:
+        """Nazwa od samej usługi, a gdy się nie przedstawiła, to z numeru portu."""
+        known = result.service.name if result.service else None
+        return known or self.services.lookup(result.port, result.protocol)
+
+    def _service_label(self, result: PortResult) -> str:
+        """Jak w nmapie: "ssh", "ssl/http", a "http?" znaczy, że zgadujemy z numeru portu."""
+        name = self._service_name(result) or "unknown"
+        info = result.service
+        if (
+            self.versions and result.state is PortState.OPEN and name != "unknown"
+            and not (info and info.recognised)
+        ):
+            name += "?"
+        return f"ssl/{name}" if info and info.tls else name
+
+    def _omit(self, host: HostReport) -> bool:
+        """Czy nmap w ogóle nie wspomniałby o tym hoście."""
+        if host.listed or host.skip_reason or host.timed_out:
+            return False
+        if not host.host_up:
+            return not self.verbose or self.only_open
+        return self.only_open and bool(host.portlists) and not has_possibly_open_port(host)
+
+
+# ---------------------------------------------------------------------------
+# Ekran i -oN
+# ---------------------------------------------------------------------------
+
+
+class NormalFormat(_Format):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # początek trasy (kolejne adresy) -> host, przy którym już ją pokazaliśmy
+        self._shown_routes: dict[tuple[str | None, ...], str] = {}
+
+    def begin(self, report: ScanReport) -> str:
+        started = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(report.started_at))
+        return f"Starting {TOOL} {VERSION} ( {PROJECT_URL} ) at {started}\n"
+
+    def host(self, host: HostReport) -> str:
+        if self._omit(host):
+            return ""
+        name = host.target.display_name
+        if host.listed:
+            return f"{TOOL} scan report for {name}\n"
+        if not host.host_up:
+            if host.skip_reason:
+                return f"Skipping {name} ({host.skip_reason})\n"
+            why = f", received {host.target.up_reason}" if self.show_reason else ""
+            return f"{TOOL} scan report for {name} [host down{why}]\n"
+
+        lines = [f"{TOOL} scan report for {name}", self._status_line(host)]
+        if host.target.other_addresses:
             lines.append(
-                f"All {len(results)} scanned ports on "
+                f"Other addresses for {host.target.hostname} (not scanned): "
+                + " ".join(host.target.other_addresses)
+            )
+        note = _partial_scan_note(host)
+        if note:
+            lines.append(note)
+        lines.extend(f"Uwaga: {note}." for note in host.notes)
+        if host.portlists:
+            lines.extend(self._ports(host))
+            lines.extend(self._unknown_replies(host))
+        if host.target.mac:
+            vendor = mac_vendor(host.target.mac) or "Unknown"
+            lines.append(f"MAC Address: {host.target.mac} ({vendor})")
+        lines.extend(self._service_info(host))
+        if host.scripts:
+            lines += ["", "Host script results:", *_script_lines(host.scripts)]
+        if host.route and host.route.hops:
+            lines += self._route(host.route, host.target.ip)
+        if host.portlists and self.verbose:
+            lines.append(
+                f"Sondy wysłane: {host.probes_sent}, odpowiedzi: "
+                f"{host.replies_received}, czas: {host.elapsed_s:.2f} s"
+            )
+        if host.portlists or host.route:
+            lines.append("")
+        return "\n".join(lines) + "\n"
+
+    def _status_line(self, host: HostReport) -> str:
+        reason = ""
+        if self.show_reason:
+            ttl = f" ttl {host.target.up_reason_ttl}" if host.target.up_reason_ttl else ""
+            reason = f", received {host.target.up_reason}{ttl}"
+        return f"Host is up{reason}{_latency(host)}."
+
+    def _ports(self, host: HostReport) -> list[str]:
+        shown, hidden = self._split(host)
+        lines = []
+        if not shown:
+            lines.append(
+                f"All {_measured(host)} scanned ports on "
                 f"{host.target.display_name} are in ignored states."
             )
-            if not_shown:
-                lines.append(not_shown)
-        else:
-            if not_shown:
-                lines.append(not_shown)
-            header = f"{'PORT':<10}{'STATE':<16}{'SERVICE':<18}"
-            if show_reason:
-                header += "REASON"
-            lines.append(header.rstrip())
+        if hidden:
+            totals = Counter()
+            for group in hidden:
+                totals[group.state] += len(group.ports)
+            lines.append("Not shown: " + ", ".join(
+                f"{len(group.ports)} {group.state} {group.protocol} "
+                f"port{'' if totals[group.state] == 1 else 's'} ({group.reason})"
+                for group in hidden
+            ))
+        if shown:
+            rows = [["PORT", "STATE", "SERVICE", "REASON", "VERSION"]]
+            for result in shown:
+                ttl = f" ttl {result.reason_ttl}" if result.reason_ttl else ""
+                rows.append([
+                    f"{result.port}/{result.protocol}", str(result.state),
+                    self._service_label(result), f"{result.reason}{ttl}",
+                    result.service.full_version() if result.service else "",
+                ])
+            wanted = [True, True, True, self.show_reason, self.versions]
+            header, *table = _table([list(compress(row, wanted)) for row in rows])
+            lines.append(header)
+            for line, result in zip(table, shown, strict=True):
+                lines += [line, *_script_lines(result.scripts)]
+        return lines
 
-            for entry in shown:
-                service = entry.service or services.service_name(entry.port)
-                row = (
-                    f"{_port_label(entry.port):<10}"
-                    f"{str(entry.state):<16}"
-                    f"{service:<18}"
-                )
-                if show_reason:
-                    ttl = f" ttl {entry.reason_ttl}" if entry.reason_ttl else ""
-                    row += f"{entry.reason}{ttl}"
-                lines.append(row.rstrip())
+    def _unknown_replies(self, host: HostReport) -> list[str]:
+        """
+        Co powiedziały usługi, których nikt nie rozpoznał.
 
-        if verbose:
-            lines.append(
-                f"  (sondy wysłane: {host.probes_sent}, "
-                f"odpowiedzi: {host.replies_received}, "
-                f"czas: {host.elapsed_s:.2f}s)"
+        nmap prosi w tym miejscu o przysłanie "odcisku". Tu odpowiedź jest zapisana
+        tak, żeby dało się z niej zrobić własny wzorzec dla --versiondb-add.
+        """
+        found = [
+            (result, *result.service.unknown_reply) for result in host.results
+            if result.service and result.service.unknown_reply
+        ]
+        if not found:
+            return []
+        lines = ["Odpowiedzi, których baza wzorców nie zna:"]
+        for result, probe, reply in found[:MAX_UNKNOWN_REPLIES]:
+            limit = UNKNOWN_REPLY_CHARS * (1 + 3 * self.verbose)
+            lines.append(f"  {result.port}/{result.protocol} na {probe}: "
+                         f"{_as_pattern(reply[:limit])}{'...' if len(reply) > limit else ''}")
+        if len(found) > MAX_UNKNOWN_REPLIES:
+            lines.append(f"  ... i {len(found) - MAX_UNKNOWN_REPLIES} dalszych")
+        return lines
+
+    def _route(self, route: Route, ip: str) -> list[str]:
+        """Tabela skoków. Początek wspólny z hostem pokazanym wcześniej zastępuje odnośnik."""
+        hops, rows = route.hops, [["HOP", "RTT", "ADDRESS"]]
+        shared, other = self._shared_hops(hops, ip)
+        if self.debug:
+            shared = 0
+        for silent, run in groupby(hops[shared:], key=lambda hop: hop.address is None):
+            run = list(run)
+            if silent and not self.debug:
+                rows.append([str(run[0].ttl), f"... {run[-1].ttl}" if run[1:] else "...", ""])
+                continue
+            for hop in run:
+                name = f"{hop.name} ({hop.address})" if hop.name else hop.address or ""
+                rows.append([str(hop.ttl), "..." if silent else _rtt(hop, " ms"), name])
+
+        question = route.question
+        using = ""
+        if question:
+            icmp = "58/ipv6-icmp" if ":" in ip else "1/icmp"
+            using = f" (using port {question.port}/{question.protocol})" if question.port \
+                else f" (using proto {icmp})"
+        header, *table = _table(rows)
+        lines = ["", f"TRACEROUTE{using}", header]
+        if shared:
+            what = f"Hops 1-{shared} are" if shared > 1 else "Hop 1 is"
+            lines.append(f"-   {what} the same as for {other}")
+        lines += table
+        if route.stopped_by:
+            lines.append(f"Dalej nie ma drogi: {hops[-1].address} odpowiada {route.stopped_by}.")
+        return lines
+
+    def _shared_hops(self, hops: list[Hop], ip: str) -> tuple[int, str]:
+        """Ile pierwszych skoków jest takich samych jak u kogoś wyżej w raporcie i u kogo."""
+        addresses = tuple(hop.address for hop in hops)
+        shared, other = 0, ""
+        for length, address in enumerate(addresses, 1):
+            if address in (None, ip):
+                continue                         # milczenie niczego nie mówi, a cel ma swój wiersz
+            first = self._shown_routes.setdefault(addresses[:length], ip)
+            if first != ip:
+                shared, other = length, first
+        return shared, other
+
+    @staticmethod
+    def _service_info(host: HostReport) -> list[str]:
+        """Co usługi zdradziły o całej maszynie."""
+        found: dict[str, dict[str, None]] = {"Host": {}, "OS": {}, "Device": {}, "CPE": {}}
+        for result in host.results:
+            info = result.service
+            if info is None or result.state is not PortState.OPEN:
+                continue
+            if info.hostname and info.hostname.lower() != (host.target.name or "").lower():
+                found["Host"].setdefault(info.hostname)
+            if info.ostype:
+                found["OS"].setdefault(info.ostype)
+            if info.devicetype:
+                found["Device"].setdefault(info.devicetype)
+            for cpe in info.cpe:
+                if not cpe.startswith("cpe:/a"):      # aplikacja dotyczy portu, nie maszyny
+                    found["CPE"].setdefault(cpe)
+        parts = [
+            f"{name}{'s' if len(values) > 1 and name != 'CPE' else ''}: {', '.join(values)}"
+            for name, values in found.items() if values
+        ]
+        return [f"Service Info: {'; '.join(parts)}"] if parts else []
+
+    def end(self, report: ScanReport) -> str:
+        text = ""
+        if report.hosts_total == 1 and not report.hosts_up and report.pinged:
+            text = (
+                "Note: Host seems down. If it is really up, but blocking our "
+                "ping probes, try -Pn\n"
             )
+        return f"{text}{TOOL} done: {_summary(report)}\n"
 
-    lines.append("")
-    addr_word = "address" if len(report.hosts) == 1 else "addresses"
-    lines.append(
-        f"pynmap-basic done: {len(report.hosts)} IP {addr_word} "
-        f"({hosts_up} host{'s' if hosts_up != 1 else ''} up) scanned in "
-        f"{report.elapsed_s:.2f} seconds"
+
+def _rtt(hop: Hop, unit: str = "") -> str:
+    return "--" if hop.rtt_ms is None else f"{hop.rtt_ms:.2f}{unit}"
+
+
+def _as_pattern(reply: bytes) -> str:
+    r"""Bajty zapisane jak we wzorcu z pliku sond: HTTP/1\.0 200 OK\r\n."""
+    names = {0: r"\0", 9: r"\t", 10: r"\n", 13: r"\r"}
+    return "".join(
+        names.get(byte) or (
+            f"\\x{byte:02x}" if not 0x20 <= byte < 0x7F
+            else f"\\{byte:c}" if chr(byte) in r"\.+*?()[]{}|^$" else chr(byte)
+        ) for byte in reply
     )
-    return "\n".join(lines)
 
 
-def format_grepable(report: ScanReport, services: ServiceDB) -> str:
-    lines = [f"# pynmap-basic {VERSION} scan initiated as: {report.command_line}"]
+def _script_lines(scripts: tuple[ScriptResult, ...]) -> list[str]:
+    """Wynik skryptu poprzedza "| ", a jego ostatni wiersz "|_"."""
+    lines = []
+    for result in scripts:
+        *first, last = _visible(f"{result.id}: {result.output}".removesuffix("\n")).split("\n")
+        lines += [*(f"| {line}" for line in first), f"|_{last}"]
+    return lines
 
-    for host in report.hosts:
-        name = host.target.hostname or host.target.reverse_dns or ""
-        if not host.host_up and not host.portlist.results:
-            lines.append(f"Host: {host.target.ip} ({name})\tStatus: Skipped")
-            continue
 
-        # Status mówi wprost, czy lista portów jest pełna — parser -oG nie ma
-        # innego sposobu, żeby to odróżnić.
-        status = "Up"
+def _visible(text: str) -> str:
+    """Skrypt cytuje obcy serwer, więc znaki sterujące pokazujemy, zamiast wykonywać."""
+    def shown(ch: str) -> str:
+        if ch in "\t\n" or ch.isprintable():
+            return ch
+        if ch.isspace() and ch > "\x9f":              # np. twarda spacja z tytułu strony
+            return " "
+        return f"\\x{ord(ch):02X}" if ord(ch) < 256 else f"\\u{ord(ch):04X}"
+
+    return "".join(map(shown, text))
+
+
+def _table(rows: list[list[str]]) -> list[str]:
+    widths = [max(map(len, column)) for column in zip(*rows, strict=True)]
+    return [
+        " ".join(cell.ljust(width) for cell, width in zip(row, widths, strict=True)).rstrip()
+        for row in rows
+    ]
+
+
+# ---------------------------------------------------------------------------
+# -oG
+# ---------------------------------------------------------------------------
+
+
+class GrepableFormat(_Format):
+    """
+    Jeden fakt na wiersz, pola oddzielone tabulatorem.
+
+    Status i porty są w osobnych wierszach, jak w nmapie, więc działa też
+    klasyczne `awk '/Up$/{print $2}'`.
+    """
+
+    def begin(self, report: ScanReport) -> str:
+        text = (
+            f"# {TOOL} {VERSION} scan initiated {time.ctime(report.started_at)} "
+            f"as: {report.command_line}\n"
+        )
+        if self.verbose:
+            ports = {protocol: [] for protocol in Protocol}
+            ports.update((scan_type.protocol, found) for scan_type, found in report.scans)
+            counts = " ".join(
+                f"{protocol.value.upper()}({len(found)};{format_port_ranges(found)})"
+                for protocol, found in ports.items()
+            )
+            text += f"# Ports scanned: {counts} SCTP(0;) PROTOCOLS(0;)\n"
+        return text
+
+    def host(self, host: HostReport) -> str:
+        if self._omit(host):
+            return ""
+        prefix = f"Host: {host.target.ip} ({host.target.name or ''})\t"
+        lines = [f"{prefix}Status: {self._status(host)}"]
+        if host.portlists and host.host_up:
+            shown, hidden = self._split(host)
+            ports = ", ".join(map(self._port, shown))
+            line = f"{prefix}Ports: {ports}"
+            states = {group.state for group in hidden}
+            if len(states) == 1:   # format mieści tylko jeden zwinięty stan
+                count = sum(len(group.ports) for group in hidden)
+                line += f"\tIgnored State: {states.pop()} ({count})"
+            lines.append(line)
+        return "\n".join(lines) + "\n"
+
+    def _port(self, result: PortResult) -> str:
+        """Ukośnik rozdziela pola, więc w nazwie i wersji zastępuje go kreska."""
+        known = self._service_name(result) or (result.service and result.service.tls)
+        name = self._service_label(result).replace("/", "|") if known else ""
+        version = result.service.full_version().replace("/", "|") if result.service else ""
+        return f"{result.port}/{result.state}/{result.protocol}//{name}//{version}/"
+
+    @staticmethod
+    def _status(host: HostReport) -> str:
+        """Parser nie ma innego sposobu, żeby poznać, że lista portów jest niepełna."""
+        if host.listed:
+            return "Unknown"
         if host.timed_out:
-            status = "Timeout"
-        elif not host.host_up:
-            status = "Aborted"
+            return "Timeout"
+        if host.skip_reason:
+            return "Aborted" if host.host_up else "Skipped"
+        return "Up" if host.host_up else "Down"
 
-        entries = []
-        for entry in host.portlist.sorted_results():
-            service = entry.service or services.service_name(entry.port)
-            # format nmapa: port/stan/proto//usługa//wersja/
-            entries.append(f"{entry.port}/{entry.state}/tcp//{service}///")
+    def end(self, report: ScanReport) -> str:
+        return f"# {TOOL} done at {time.ctime()} -- {_summary(report)}\n"
 
-        lines.append(
-            f"Host: {host.target.ip} ({name})\tStatus: {status}\t"
-            f"Ports: {', '.join(entries)}"
-        )
 
-    lines.append(
-        f"# pynmap-basic done: {len(report.hosts)} IP addresses scanned in "
-        f"{report.elapsed_s:.2f} seconds"
+# ---------------------------------------------------------------------------
+# -oX
+# ---------------------------------------------------------------------------
+
+
+# Własne, bo xml.sax.saxutils wczytuje przy okazji urllib, ssl i email: 20 ms na każdy start
+_IN_TEXT = str.maketrans({"&": "&amp;", "<": "&lt;", ">": "&gt;"})
+_IN_ATTRIBUTE = _IN_TEXT | str.maketrans({'"': "&quot;", "\n": "&#xa;", "\r": "&#xd;", "\t": "&#x9;"})
+
+
+def _element(tag: str, content: str | None = None, /, **attributes) -> str:
+    """Element XML. Atrybuty o wartości None pomija."""
+    attrs = "".join(
+        f' {key}="{_xml_safe(str(value)).translate(_IN_ATTRIBUTE)}"'
+        for key, value in attributes.items() if value is not None
     )
-    return "\n".join(lines)
+    return f"<{tag}{attrs}/>" if content is None else f"<{tag}{attrs}>{content}</{tag}>"
 
 
-def format_json(report: ScanReport, services: ServiceDB) -> str:
-    payload = {
-        "tool": "pynmap-basic",
-        "version": VERSION,
-        "scan_type": report.scan_type.value,
-        "command_line": report.command_line,
-        "started_at": report.started_at,
-        "elapsed_s": round(report.elapsed_s, 4),
-        "services_source": report.services_source,
-        "hosts": [],
-    }
+def _escape(text: str) -> str:
+    """Tekst między znacznikami."""
+    return _xml_safe(text).translate(_IN_TEXT)
 
-    for host in report.hosts:
-        payload["hosts"].append(
-            {
-                "ip": host.target.ip,
-                "hostname": host.target.hostname or host.target.reverse_dns,
-                "up": host.host_up,
-                "skip_reason": host.skip_reason,
-                "timed_out": host.timed_out,
-                "elapsed_s": round(host.elapsed_s, 4),
-                "probes_sent": host.probes_sent,
-                "replies_received": host.replies_received,
-                # liczba portów, dla których MAMY wynik. Dla hosta
-                # dobiegniętego do końca równa się liczbie zamówionych;
-                # po --host-timeout jest mniejsza i to jest prawda.
-                "ports_scanned": len(host.portlist.results),
-                "ports_requested": len(host.scanned_ports),
-                "ports": [
-                    {
-                        "port": entry.port,
-                        "protocol": "tcp",
-                        "state": entry.state.value,
-                        "reason": entry.reason.value,
-                        "reason_ttl": entry.reason_ttl,
-                        "service": entry.service or services.service_name(entry.port),
-                        "rtt_us": entry.rtt_us,
-                        "tryno": entry.tryno,
-                    }
-                    for entry in host.portlist.sorted_results()
-                ],
-                "summary": {
-                    str(state): count
-                    for state, count in host.portlist.count_by_state().items()
-                },
-            }
+
+def _xml_safe(text: str) -> str:
+    """XML 1.0 nie dopuszcza znaków sterujących ani U+FFFE i U+FFFF, nawet w postaci encji."""
+    return "".join(ch if ch in "\t\n\r" or ch >= " " and ch not in "\ufffe\uffff" else "?"
+                   for ch in text)
+
+
+def _script_element(result: ScriptResult) -> str:
+    return _element("script", _data_elements(result.data) or None, id=result.id,
+                    output=result.output)
+
+
+def _data_elements(value: object) -> str:
+    """Dane ze skryptu jako <table> i <elem>, jak w XML-u nmapa."""
+    if not isinstance(value, (dict, list)):
+        return ""
+    items = value.items() if isinstance(value, dict) else ((None, item) for item in value)
+    return "".join(
+        _element("table", "\n" + _data_elements(item), key=name) + "\n"
+        if isinstance(item, (dict, list))
+        else _element("elem", _escape(as_text(item)), key=name) + "\n"
+        for name, item in items
+    )
+
+
+class XmlFormat(_Format):
+    """
+    Schemat z nmap.dtd. Jedyna różnica to scanner="pynmap-basic": podszywanie
+    się pod nmapa myliłoby każdego, kto później analizuje te pliki.
+    """
+
+    def begin(self, report: ScanReport) -> str:
+        # "--" nie może wystąpić w komentarzu XML
+        command = _xml_safe(report.command_line).replace("--", "-&#45;")
+        lines = [
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            "<!DOCTYPE nmaprun>",
+            f"<!-- {TOOL} {VERSION} scan initiated {time.ctime(report.started_at)} "
+            f"as: {command} -->",
+            _element(
+                "nmaprun", "", scanner=TOOL, args=report.command_line,
+                start=int(report.started_at), startstr=time.ctime(report.started_at),
+                version=VERSION, xmloutputversion="1.05",
+            ).removesuffix("</nmaprun>"),
+        ]
+        for scan_type, ports in report.scans:
+            lines.append(_element(
+                "scaninfo", type=scan_type.value, protocol=scan_type.protocol,
+                numservices=len(ports), services=format_port_ranges(ports),
+            ))
+        lines += [_element("verbose", level=self.verbose), _element("debugging", level=self.debug)]
+        return "\n".join(lines) + "\n"
+
+    def host(self, host: HostReport) -> str:
+        if self._omit(host) or (host.skip_reason and not host.host_up):
+            return ""
+        target = host.target
+        state = "unknown" if host.listed else "up" if host.host_up else "down"
+        names = [
+            _element("hostname", name=name, type=kind)
+            for name, kind in ((target.hostname, "user"), (target.reverse_dns, "PTR")) if name
+        ]
+        parts = [
+            _element("status", state=state, reason=target.up_reason,
+                     reason_ttl=target.up_reason_ttl or 0),
+            _element("address", addr=target.ip, addrtype="ipv6" if target.is_ipv6 else "ipv4"),
+        ]
+        if target.mac:
+            parts.append(_element("address", addr=target.mac, addrtype="mac",
+                                  vendor=mac_vendor(target.mac)))
+        parts.append(_element("hostnames", "".join(f"\n{name}" for name in names) + "\n"))
+        if host.portlists:
+            parts.append(self._ports(host))
+        if host.scripts:
+            parts.append(_element("hostscript", "".join(map(_script_element, host.scripts))))
+        if host.route and host.route.hops:
+            parts.append(self._route(host.route))
+        if host.rtt is not None and host.rtt.srtt >= 0:
+            parts.append(_element("times", srtt=host.rtt.srtt, rttvar=host.rtt.rttvar,
+                                  to=host.rtt.timeout))
+        return _element(
+            "host", "\n".join(parts) + "\n",
+            starttime=int(host.started_at) if host.started_at else None,
+            endtime=int(host.started_at + host.elapsed_s) if host.started_at else None,
+            timedout="true" if host.timed_out else None,
+        ) + "\n"
+
+    @staticmethod
+    def _route(route: Route) -> str:
+        hops = "".join(
+            "\n" + _element("hop", ttl=hop.ttl, ipaddr=hop.address, rtt=_rtt(hop), host=hop.name)
+            for hop in route.hops if hop.address
+        )
+        return _element("trace", hops + "\n", port=route.question and route.question.port,
+                        proto=route.question and route.question.protocol)
+
+    def _ports(self, host: HostReport) -> str:
+        shown, hidden = self._split(host)
+        by_state: dict[PortState, list[Hidden]] = defaultdict(list)
+        for group in hidden:
+            by_state[group.state].append(group)
+        lines = []
+        for state, groups in by_state.items():
+            reasons = "".join(
+                "\n" + _element("extrareasons", reason=group.reason, count=len(group.ports),
+                                proto=group.protocol, ports=format_port_ranges(group.ports))
+                for group in groups
+            )
+            lines.append(_element("extraports", reasons + "\n", state=state,
+                                  count=sum(len(group.ports) for group in groups)))
+        for result in shown:
+            lines.append(_element(
+                "port",
+                _element("state", state=result.state, reason=result.reason,
+                         reason_ttl=result.reason_ttl or 0) + self._service(result)
+                + "".join(map(_script_element, result.scripts)),
+                protocol=result.protocol, portid=result.port,
+            ))
+        return _element("ports", "\n".join(lines) + "\n")
+
+    def _service(self, result: PortResult) -> str:
+        name = self._service_name(result)
+        info = result.service or ServiceInfo(confidence=3)
+        if not name and not info.tls and not info.unknown_reply:
+            return ""
+        return _element(
+            "service", "".join(_element("cpe", _escape(cpe)) for cpe in info.cpe) or None,
+            name=name or "unknown", product=info.product, version=info.version,
+            extrainfo=info.extrainfo, hostname=info.hostname, ostype=info.ostype,
+            devicetype=info.devicetype, tunnel="ssl" if info.tls else None,
+            method="probed" if info.recognised else "table", conf=info.confidence,
         )
 
-    return json.dumps(payload, indent=2, ensure_ascii=False)
+    def end(self, report: ScanReport) -> str:
+        now = time.time()
+        finished = _element(
+            "finished", time=int(now), timestr=time.ctime(now),
+            summary=f"{TOOL} done at {time.ctime(now)}; {_summary(report)}",
+            elapsed=f"{report.elapsed_s:.2f}",
+            exit="error" if report.interrupted else "success",
+            errormsg="interrupted by user" if report.interrupted else None,
+        )
+        hosts = _element("hosts", up=report.hosts_up,
+                         down=report.hosts_total - report.hosts_up, total=report.hosts_total)
+        return f"{_element('runstats', finished + hosts + chr(10))}\n</nmaprun>\n"
+
+
+# ---------------------------------------------------------------------------
+# -oJ
+# ---------------------------------------------------------------------------
+
+
+class JsonFormat(_Format):
+    """Jeden dokument, więc powstaje dopiero na końcu. Portów nie zwija."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._hosts: list[dict] = []
+
+    def host(self, host: HostReport) -> str:
+        if self._omit(host):
+            return ""
+        target = host.target
+        self._hosts.append({
+            "ip": target.ip,
+            "hostname": target.name,
+            "up": None if host.listed else host.host_up,
+            "up_reason": target.up_reason.value,
+            "mac": target.mac,
+            "vendor": mac_vendor(target.mac) if target.mac else None,
+            "skip_reason": host.skip_reason,
+            "timed_out": host.timed_out,
+            "elapsed_s": round(host.elapsed_s, 4),
+            "srtt_us": host.srtt_us,
+            "notes": host.notes,
+            "probes_sent": host.probes_sent,
+            "replies_received": host.replies_received,
+            # Liczba portów, dla których MAMY wynik. Po --host-timeout jest
+            # mniejsza od liczby zamówionych i to jest prawda.
+            "ports_scanned": _measured(host),
+            "ports_requested": host.ports_requested,
+            "ports": [
+                self._port(result) for result in host.results
+                if not self.only_open or result.state in POSSIBLY_OPEN
+            ],
+            "summary": dict(Counter(str(result.state) for result in host.results)),
+            **_scripts_json(host.scripts),
+            **_route_json(host.route),
+        })
+        return ""
+
+    def _port(self, result: PortResult) -> dict:
+        port = {
+            "port": result.port,
+            "protocol": result.protocol.value,
+            "state": result.state.value,
+            "reason": result.reason.value,
+            "reason_ttl": result.reason_ttl,
+            "service": self._service_name(result) or "unknown",
+            "rtt_us": result.rtt_us,
+            "tryno": result.tryno,
+        }
+        if result.service:                   # tylko po -sV
+            info = result.service
+            port["version"] = {
+                "recognised": info.recognised, "tls": info.tls,
+                "product": info.product, "version": info.version, "extrainfo": info.extrainfo,
+                "hostname": info.hostname, "ostype": info.ostype, "devicetype": info.devicetype,
+                "cpe": list(info.cpe),
+            }
+            if info.unknown_reply:
+                probe, reply = info.unknown_reply
+                port["version"]["unknown_reply"] = {"probe": probe, "pattern": _as_pattern(reply)}
+        return port | _scripts_json(result.scripts)
+
+    def end(self, report: ScanReport) -> str:
+        return json.dumps({
+            "tool": TOOL,
+            "version": VERSION,
+            "scan_types": [scan_type.value for scan_type, _ports in report.scans],
+            "command_line": report.command_line,
+            "started_at": report.started_at,
+            "elapsed_s": round(report.elapsed_s, 4),
+            "interrupted": report.interrupted,
+            "services_source": report.services_source,
+            "hosts_total": report.hosts_total,
+            "hosts_up": report.hosts_up,
+            "hosts": self._hosts,
+        }, indent=2, ensure_ascii=False) + "\n"
+
+
+def _scripts_json(scripts: tuple[ScriptResult, ...]) -> dict:
+    """Klucz "scripts", ale tylko wtedy, gdy jest co pokazać."""
+    found = [{"id": result.id, "output": result.output, "data": result.data} for result in scripts]
+    return {"scripts": found} if found else {}
+
+
+def _route_json(route: Route | None) -> dict:
+    """Klucz "trace", ale tylko po --traceroute."""
+    if route is None:
+        return {}
+    return {"trace": {
+        "protocol": route.question and route.question.protocol,
+        "port": route.question and route.question.port,
+        "stopped_by": route.stopped_by and route.stopped_by.value,
+        "hops": [
+            {"ttl": hop.ttl, "ip": hop.address, "name": hop.name,
+             "rtt_ms": None if hop.rtt_ms is None else round(hop.rtt_ms, 3)}
+            for hop in route.hops
+        ],
+    }}
+
+
+def render(fmt: _Format, report: ScanReport) -> str:
+    """Cały raport naraz, dla gotowej listy hostów."""
+    return fmt.begin(report) + "".join(map(fmt.host, report.hosts)) + fmt.end(report)

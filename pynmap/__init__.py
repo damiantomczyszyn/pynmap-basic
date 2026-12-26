@@ -1,9 +1,9 @@
 """
-pynmap-basic — nmapowy "basic scan" przepisany z C/C++ na Pythona.
+pynmap-basic — skaner portów nmapa napisany od nowa w Pythonie.
 
-Zakres: TCP connect scan (-sT) i TCP SYN scan (-sS) wraz z parsowaniem
-celów/portów, estymatorem RTT i okienkiem zatłoczenia skopiowanymi
-z algorytmów nmapa.
+Zakres: skany TCP (connect i surowe: -sS -sA -sW -sF -sN -sX -sM),
+wykrywanie hostów, parsowanie celów i portów, estymator RTT i okno
+zatłoczenia odtworzone z algorytmów nmapa.
 
 Mapa modułów na pliki źródłowe nmapa:
 
@@ -15,7 +15,7 @@ Mapa modułów na pliki źródłowe nmapa:
     pynmap/tcpip.py        <- tcpip.cc, libnetutil/
     pynmap/engine.py       <- scan_engine.h, scan_engine.cc
     pynmap/scan_connect.py <- scan_engine_connect.cc
-    pynmap/scan_syn.py     <- scan_engine_raw.cc (podzbiór TCP)
+    pynmap/scan_raw.py     <- scan_engine_raw.cc (podzbiór TCP)
     pynmap/output.py       <- output.cc, NmapOutputTable.cc
     pynmap/cli.py          <- parsowanie opcji z nmap.cc
 """
@@ -25,7 +25,7 @@ from .engine import HostReport, ScanOptions, ScanReport
 from .output import VERSION
 from .ports import PortList, parse_port_spec
 from .scan_connect import connect_scan
-from .scan_syn import RawSocketError, syn_scan
+from .scan_raw import RawSocketError, raw_scan, syn_scan
 from .services import ServiceDB
 from .targets import Target, expand_specs
 
@@ -47,5 +47,6 @@ __all__ = [
     "connect_scan",
     "expand_specs",
     "parse_port_spec",
+    "raw_scan",
     "syn_scan",
 ]

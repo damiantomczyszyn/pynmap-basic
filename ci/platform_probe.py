@@ -1,154 +1,374 @@
 #!/usr/bin/env python3
 """
-Diagnostyka zależna od systemu — do uruchomienia na maszynie, której nie mam.
+Jak ten system odpowiada skanerowi — i czy skaner mówi o nim prawdę.
 
-pynmap-basic jest rozwijany i testowany na Linuksie, a CI chodzi wyłącznie
-na ubuntu-latest. Kilka rzeczy różni się na Windowsie i macOS na tyle, że
-decydują o POPRAWNOŚCI wyniku skanu, a nie tylko o wygodzie:
+Windows i macOS różnią się od Linuksa w szczegółach, które decydują o
+POPRAWNOŚCI wyniku, a nie tylko o wygodzie: kody błędów connect(), czas, po
+którym widać odmowę, dostęp do surowych pakietów. Ten skrypt mierzy je
+wprost, a na końcu skanuje porty, których stan sam ustawił.
 
-  * connect_ex() na Windowsie zwraca kody Winsock (10061), a nie POSIX (111),
-    więc tabela errno -> stan portu musi znać oba zestawy,
-  * select() przyjmuje tam najwyżej FD_SETSIZE gniazd na zbiór,
-  * struct linger ma inny układ (dwa u_short zamiast dwóch int),
-  * surowe sockety nie pozwalają wysyłać segmentów TCP (stąd brak -sS).
+    python3 ci/platform_probe.py
 
-Uruchom:  python3 ci/platform_probe.py
-i wklej wynik do zgłoszenia — nie wymaga uprawnień administratora
-i nie wysyła ani jednego pakietu poza localhost.
+Nie wymaga uprawnień administratora. Poza localhost wysyła najwyżej jedno
+pytanie ARP do routera (tylko na Windowsie). Jako root na Linuksie sprawdza też
+-sS, a gdzie indziej to, czy -sS odmawia. Kod wyjścia 1 znaczy, że skaner podał
+nieprawdziwy stan portu albo że nie działa echo, na którym opiera się --traceroute.
 """
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
+import platform
 import selectors
 import socket
 import struct
 import sys
+import threading
+import time
+from collections import Counter
 
-# uruchamiany jako `python3 ci/platform_probe.py`, wiec sys.path[0] to ci/
+# uruchamiany jako `python3 ci/platform_probe.py`, więc sys.path[0] to ci/
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from pynmap.engine import (                                             # noqa: E402
+    ScanOptions,
+    max_sockets_allowed,
+    raw_scan_available,
+)
+from pynmap.route_probes import ECHO, Probe, ask                       # noqa: E402
+from pynmap.scan_connect import connect_scan                           # noqa: E402
+from pynmap.scan_raw import RawSocketError, syn_scan                   # noqa: E402
+from pynmap.scan_udp import udp_scan                                   # noqa: E402
+from pynmap.targets import Target                                      # noqa: E402
+from pynmap.timing import TIMING_TEMPLATES                             # noqa: E402
+from pynmap.winsock import (                                           # noqa: E402
+    arp_lookup,
+    best_route,
+    disable_syn_retransmissions,
+)
 
-def line(label: str, value: object) -> None:
-    print(f"  {label:<34} {value}")
+LOCAL = "127.0.0.1"
+LINGER_RST = struct.pack("hh" if sys.platform == "win32" else "ii", 1, 0)
 
 
 def section(title: str) -> None:
-    print()
-    print(f"--- {title} ---")
+    print(f"\n--- {title} ---")
 
 
-def closed_port_errno() -> None:
-    """Co connect() zwraca dla portu, na którym nikt nie nasłuchuje."""
-    section("connect() na zamknięty port localhost")
-
-    # port zajęty i natychmiast zwolniony => prawie pewnie nikt nie nasłuchuje
-    probe = socket.socket()
-    probe.bind(("127.0.0.1", 0))
-    port = probe.getsockname()[1]
-    probe.close()
-
-    sock = socket.socket()
-    sock.setblocking(False)
-    code = sock.connect_ex(("127.0.0.1", port))
-    line("connect_ex() -> ", code)
-    if code in (0, errno.EINPROGRESS, getattr(errno, "EWOULDBLOCK", -1), 10035, 10036):
-        # nieblokujące connect bywa „w toku” — dociągamy wynik przez SO_ERROR
-        sel = selectors.DefaultSelector()
-        sel.register(sock, selectors.EVENT_WRITE)
-        sel.select(2.0)
-        code = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
-        sel.close()
-        line("SO_ERROR po gotowości -> ", code)
-    sock.close()
-
-    line("errno.ECONNREFUSED (POSIX)", errno.ECONNREFUSED)
-    line("WSAECONNREFUSED (Winsock)", 10061)
-    if code == 10061:
-        print("  => kody Winsock: tabela errno MUSI je znać")
-    elif code == errno.ECONNREFUSED:
-        print("  => kody POSIX")
-    else:
-        print(f"  => NIEOCZEKIWANY kod {code} — to jest ta informacja, której szukam")
+def line(label: str, value: object) -> None:
+    print(f"  {label:<38} {value}")
 
 
-def raw_socket_support() -> None:
-    section("surowe sockety (-sS)")
-    for proto, name in ((socket.IPPROTO_RAW, "IPPROTO_RAW"),
-                        (socket.IPPROTO_TCP, "IPPROTO_TCP")):
+# ---------------------------------------------------------------------------
+# Porty o znanym stanie
+# ---------------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def server(on_connection):
+    """Serwer w wątku; zwraca numer portu."""
+    srv = socket.socket()
+    srv.bind((LOCAL, 0))
+    srv.listen(64)
+
+    def loop():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            on_connection(conn)
+            conn.close()
+
+    threading.Thread(target=loop, daemon=True).start()
+    try:
+        yield srv.getsockname()[1]
+    finally:
+        srv.close()
+
+
+def accept(_conn) -> None:
+    pass
+
+
+def accept_and_reset(conn) -> None:
+    # macOS zgłasza EINVAL, gdy klient zdążył się już rozłączyć
+    with contextlib.suppress(OSError):
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, LINGER_RST)
+
+
+def closed_port(kind: int = socket.SOCK_STREAM) -> int:
+    with socket.socket(type=kind) as tmp:
+        tmp.bind((LOCAL, 0))
+        return tmp.getsockname()[1]
+
+
+@contextlib.contextmanager
+def udp_server(answers: bool):
+    """Usługa UDP, która odsyła to, co dostała, albo milczy; zwraca numer portu."""
+    srv = socket.socket(type=socket.SOCK_DGRAM)
+    srv.bind((LOCAL, 0))
+
+    def loop():
+        while True:
+            try:
+                data, peer = srv.recvfrom(2048)
+                srv.sendto(b"echo " + data, peer)
+            except ConnectionResetError:
+                pass                     # Windows: ICMP po wcześniejszej odpowiedzi
+            except OSError:
+                return
+
+    if answers:
+        threading.Thread(target=loop, daemon=True).start()
+    try:
+        yield srv.getsockname()[1]
+    finally:
+        srv.close()
+
+
+# ---------------------------------------------------------------------------
+# Pomiary
+# ---------------------------------------------------------------------------
+
+
+def watch_connect(port: int, prepare=None, patience_s: float = 5.0) -> tuple[str, float]:
+    """Nieblokujący connect() krok po kroku: (co zgłosił system, po jakim czasie)."""
+    with socket.socket() as sock, selectors.DefaultSelector() as selector:
+        sock.setblocking(False)
+        if prepare:
+            prepare(sock)
+        started = time.perf_counter()
+        code = sock.connect_ex((LOCAL, port))
+        steps = [f"connect_ex={errno.errorcode.get(code, code)}"]
+        if code != 0:
+            selector.register(sock, selectors.EVENT_WRITE)
+            if not selector.select(patience_s):
+                return f"{steps[0]}, cisza", time.perf_counter() - started
+            code = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            steps.append(f"SO_ERROR={errno.errorcode.get(code, code)}")
+        elapsed = time.perf_counter() - started
         try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_RAW, proto)
+            sock.getpeername()
+            steps.append("połączone")
         except OSError as exc:
-            line(f"SOCK_RAW/{name}", f"OSError errno={exc.errno} winerror="
-                                     f"{getattr(exc, 'winerror', None)}: {exc.strerror}")
-        else:
-            s.close()
-            line(f"SOCK_RAW/{name}", "otwarty OK")
+            steps.append(f"getpeername={errno.errorcode.get(exc.errno, exc.errno)}")
+        return ", ".join(steps), elapsed
 
 
-def selector_and_limits() -> None:
-    section("selektor i limity")
-    line("selectors.DefaultSelector", type(selectors.DefaultSelector()).__name__)
-    try:
-        import resource
-
-        line("RLIMIT_NOFILE", resource.getrlimit(resource.RLIMIT_NOFILE))
-    except ImportError:
-        line("RLIMIT_NOFILE", "modul resource niedostepny (Windows)")
-    try:
-        from pynmap.engine import max_sockets_allowed
-
-        line("max_sockets_allowed()", max_sockets_allowed())
-    except Exception as exc:  # noqa: BLE001
-        line("max_sockets_allowed()", f"{type(exc).__name__}: {exc}")
+def report_connect(label: str, port: int, repeats: int, prepare=None) -> None:
+    outcomes = [watch_connect(port, prepare) for _ in range(repeats)]
+    for text, count in Counter(text for text, _ in outcomes).most_common():
+        times = sorted(t for seen, t in outcomes if seen == text)
+        line(label if count else "", f"{count}x {text}  [{times[0] * 1000:.1f}"
+                                     f"–{times[-1] * 1000:.1f} ms]")
 
 
-def struct_layouts() -> None:
-    section("układy struktur")
-    line('struct.calcsize("ii")', struct.calcsize("ii"))
-    line('struct.calcsize("hh")', struct.calcsize("hh"))
-    s = socket.socket()
-    for layout in ("ii", "hh"):
+def watch_udp(port: int, sends: int = 1, patience_s: float = 1.0) -> tuple[str, float]:
+    """Połączone gniazdo UDP krok po kroku. Odmowa ICMP wraca jako błąd gniazda."""
+    with socket.socket(type=socket.SOCK_DGRAM) as sock, selectors.DefaultSelector() as selector:
+        sock.setblocking(False)
+        sock.connect((LOCAL, port))
+        selector.register(sock, selectors.EVENT_READ)
+        started = time.perf_counter()
+        steps = []
+        for _ in range(sends):
+            try:
+                sock.send(b"")
+            except OSError as exc:
+                steps.append(f"send={errno.errorcode.get(exc.errno, exc.errno)}")
+        if not selector.select(patience_s):
+            return ", ".join([*steps, "cisza"]), time.perf_counter() - started
+        elapsed = time.perf_counter() - started
         try:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(layout, 1, 0))
-            line(f"SO_LINGER z {layout!r}", "przyjete")
+            steps.append(f"recv={sock.recv(2048)!r}")
         except OSError as exc:
-            line(f"SO_LINGER z {layout!r}", f"OSError errno={exc.errno}: {exc.strerror}")
-    s.close()
+            steps.append(f"recv={errno.errorcode.get(exc.errno, exc.errno)}")
+        return ", ".join(steps), elapsed
 
 
-def ipv6_support() -> None:
-    section("IPv6")
-    line("socket.has_ipv6", socket.has_ipv6)
-    try:
-        s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-    except OSError as exc:
-        line("AF_INET6", f"OSError errno={exc.errno}: {exc.strerror}")
-    else:
-        s.close()
-        line("AF_INET6", "OK")
+def shared_source_port() -> str:
+    """Czy gniazda z tym samym portem źródłowym (-g) dostają każde swoją odpowiedź."""
+    with udp_server(True) as first, udp_server(True) as second:
+        clients = []
+        try:
+            port = closed_port(socket.SOCK_DGRAM)
+            for target in (first, second):
+                sock = socket.socket(type=socket.SOCK_DGRAM)
+                clients.append(sock)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind((LOCAL, port))
+                sock.connect((LOCAL, target))
+                sock.settimeout(0.5)
+            for number, sock in enumerate(clients):
+                sock.send(b"%d" % number)
+            return ", ".join(repr(sock.recv(64)) for sock in clients)
+        except OSError as exc:
+            return f"{type(exc).__name__}: {exc}"
+        finally:
+            for sock in clients:
+                sock.close()
+
+
+def show_udp_behaviour() -> None:
+    section("co system zgłasza dla UDP")
+    with udp_server(True) as answering, udp_server(False) as silent:
+        for label, port, sends, repeats in (
+            ("port otwarty, odpowiada", answering, 1, 3),
+            ("port otwarty, milczy", silent, 1, 1),
+            ("port zamknięty", closed_port(socket.SOCK_DGRAM), 1, 5),
+            ("zamknięty, dwa datagramy", closed_port(socket.SOCK_DGRAM), 2, 5),
+        ):
+            outcomes = [watch_udp(port, sends) for _ in range(repeats)]
+            for text, count in Counter(text for text, _ in outcomes).most_common():
+                slowest = max(t for seen, t in outcomes if seen == text)
+                line(label, f"{count}x {text}  [do {slowest * 1000:.1f} ms]")
+    line("wspólny port źródłowy", shared_source_port())
+    line("recvmsg / IP_RECVERR", f"{hasattr(socket.socket, 'recvmsg')} / "
+                                 f"{sys.platform.startswith('linux')}")
+
+
+def show_system() -> None:
+    section("system")
+    line("platforma", platform.platform())
+    line("Python", sys.version.split()[0])
+    line("selektor", type(selectors.DefaultSelector()).__name__)
+    line("limit gniazd", max_sockets_allowed())
+    for name in ("monotonic", "perf_counter"):
+        line(f"ziarno time.{name}()", f"{time.get_clock_info(name).resolution * 1000:.4f} ms")
+
+
+def show_connect_behaviour() -> None:
+    section("co system zgłasza dla connect()")
+    with server(accept) as open_port:
+        report_connect("port otwarty", open_port, 5)
+    report_connect("port zamknięty", closed_port(), 3)
+    if sys.platform == "win32":
+        with socket.socket() as sock:
+            line("wyłączenie ponowień SYN", disable_syn_retransmissions(sock))
+        report_connect("zamknięty, bez ponowień SYN", closed_port(), 3,
+                       prepare=disable_syn_retransmissions)
+    with server(accept_and_reset) as port:
+        report_connect("port zrywający połączenie", port, 40)
+
+
+def show_raw_sockets() -> None:
+    section("surowe sockety")
+    for name in ("IPPROTO_RAW", "IPPROTO_TCP", "IPPROTO_ICMP"):
+        try:
+            socket.socket(socket.AF_INET, socket.SOCK_RAW, getattr(socket, name)).close()
+            line(name, "otwarty")
+        except OSError as exc:
+            line(name, f"{errno.errorcode.get(exc.errno, exc.errno)}: {exc.strerror}")
+
+
+def check_echo() -> bool:
+    """Z echa ICMP z ustawionym TTL korzysta --traceroute, gdy nie ma surowych pakietów."""
+    section("echo ICMP bez uprawnień")
+    answered = True
+    for ttl in (1, 64):
+        started = time.perf_counter()
+        try:
+            answer = ask(Probe(Target(ip=LOCAL), (ECHO,), ttl), ECHO)
+        except OSError as exc:
+            line(f"TTL {ttl}", f"{errno.errorcode.get(exc.errno, exc.errno)}: {exc.strerror}")
+            answered = False
+            continue
+        took_ms = (time.perf_counter() - started) * 1000
+        line(f"TTL {ttl}", f"{answer.sender}, błąd: {answer.error}, TTL odpowiedzi: {answer.ttl}, "
+                           f"{answer.rtt_ms:.2f} ms" if answer else f"cisza po {took_ms:.0f} ms")
+        answered &= answer is not None and (answer.sender, answer.error) == (LOCAL, None)
+    return answered or sys.platform.startswith("linux")      # tam są jeszcze inne sposoby
+
+
+def show_system_arp() -> None:
+    """Tak na Windowsie znajdujemy urządzenia, które nie odpowiadają na TCP."""
+    section("ARP przez system")
+    direct, router = best_route("192.0.2.1") or (False, None)
+    if router is None or direct:
+        line("router", "brak trasy domyślnej, nie ma kogo zapytać")
+        return
+    mac = arp_lookup(router)
+    # tylko producent karty: ten wynik bywa wklejany w publiczne miejsca
+    line("odpowiedź routera", f"{mac[:8]}:.." if mac else "BRAK")
+
+
+# ---------------------------------------------------------------------------
+# Skaner kontra rzeczywistość
+# ---------------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def tcp_ports():
+    """Porty TCP o znanym stanie: {port: stan}."""
+    with server(accept) as open_port, server(accept_and_reset) as resetting:
+        yield {open_port: "open", resetting: "open",
+               **{closed_port(): "closed" for _ in range(5)}}
+
+
+@contextlib.contextmanager
+def udp_ports():
+    with udp_server(True) as answering, udp_server(False) as silent:
+        yield {answering: "open", silent: "open|filtered",
+               **{closed_port(socket.SOCK_DGRAM): "closed" for _ in range(5)}}
+
+
+def check_scanner(label: str, scan, ports=tcp_ports, source_port: int | None = None) -> bool:
+    """Skanuje porty o znanym stanie; True, jeśli wszystkie się zgadzają."""
+    truthful = True
+    for level in (3, 4, 5):
+        with ports() as expected:
+            options = ScanOptions(
+                ports=list(expected), timing=TIMING_TEMPLATES[level], source_port=source_port
+            )
+            started = time.perf_counter()
+            report = scan([Target(ip=LOCAL)], options)[0]
+            elapsed = time.perf_counter() - started
+        wrong = {
+            port: f"{report.portlist.get(port).state} ({report.portlist.get(port).reason})"
+            for port, state in expected.items()
+            if report.portlist.get(port).state.value != state
+        }
+        if report.skip_reason:
+            wrong["host"] = f"pominięty: {report.skip_reason}"
+        truthful &= not wrong
+        verdict = "zgodne" if not wrong else f"NIEPRAWDA: {wrong}, a miało być {expected}"
+        line(f"{label} -T{level}", f"{elapsed:.2f} s, sond {report.probes_sent}: {verdict}")
+    return truthful
 
 
 def main() -> int:
-    print("pynmap-basic — diagnostyka platformy")
-    section("system")
-    line("sys.platform", sys.platform)
-    line("sys.version", sys.version.split()[0])
-    line("os.name", os.name)
-    try:
-        line("os.uname().sysname", os.uname().sysname)
-    except AttributeError:
-        line("os.uname()", "niedostepne (Windows)")
+    sys.stdout.reconfigure(errors="replace")   # konsola może nie znać polskich liter
+    show_system()
+    show_connect_behaviour()
+    show_udp_behaviour()
+    show_raw_sockets()
+    if sys.platform == "win32":
+        show_system_arp()
+    echo_works = check_echo()
 
-    closed_port_errno()
-    raw_socket_support()
-    selector_and_limits()
-    struct_layouts()
-    ipv6_support()
-    print()
-    print("Gotowe. Wklej całość do zgłoszenia.")
-    return 0
+    section("skaner kontra rzeczywistość")
+    truthful = check_scanner("-sT", connect_scan)
+    truthful &= check_scanner("-sU", udp_scan, udp_ports)
+    truthful &= check_scanner("-sU -g", udp_scan, udp_ports, closed_port(socket.SOCK_DGRAM))
+    if raw_scan_available():
+        truthful &= check_scanner("-sS", syn_scan)
+    else:
+        try:
+            syn_scan([Target(ip=LOCAL)], ScanOptions(ports=[80]))
+        except RawSocketError as exc:
+            line("-sS", f"odmowa: {exc}")
+        else:
+            truthful = False
+            line("-sS", "NIEPRAWDA: skan ruszył, choć nie ma prawa działać")
+
+    print("\nSkaner podaje prawdziwe stany portów." if truthful
+          else "\nSKANER PODAJE NIEPRAWDZIWE STANY PORTÓW na tym systemie.")
+    if not echo_works:
+        print("ECHO ICMP NIE DZIAŁA, więc --traceroute nie pokaże routerów.")
+    return 0 if truthful and echo_works else 1
 
 
 if __name__ == "__main__":

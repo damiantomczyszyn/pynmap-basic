@@ -1,5 +1,5 @@
 """
-Budowanie i parsowanie nagłówków IPv4/TCP/ICMP — odpowiednik tcpip.cc
+Budowanie i parsowanie nagłówków IPv4, TCP, UDP i ICMP — odpowiednik tcpip.cc
 oraz libnetutil (build_tcp_raw(), readip_pcap(), ip_checksum()).
 
 W nmapie to kilka tysięcy linii C z własnymi strukturami i rzutowaniem
@@ -14,13 +14,15 @@ import socket
 import struct
 from dataclasses import dataclass
 
-from .constants import TcpFlags
+from .constants import Reason, TcpFlags
 
 IPPROTO_TCP = socket.IPPROTO_TCP
+IPPROTO_UDP = socket.IPPROTO_UDP
 IPPROTO_ICMP = socket.IPPROTO_ICMP
 
 IP_HEADER_LEN = 20
 TCP_HEADER_LEN = 20
+UDP_HEADER_LEN = 8
 ICMP_HEADER_LEN = 8
 
 # Linux oczekuje total_length w kolejności sieciowej przy IP_HDRINCL,
@@ -159,6 +161,68 @@ def build_mss_option(mss: int = 1460) -> bytes:
     return struct.pack("!BBH", 2, 4, mss)
 
 
+def build_tcp_probe(
+    src_ip: str,
+    dst_ip: str,
+    sport: int,
+    dport: int,
+    seq: int,
+    flags: TcpFlags | int,
+    ack: int = 0,
+    window: int = 1024,
+    mss: int | None = None,
+    ttl: int = 64,
+    ip_id: int | None = None,
+) -> bytes:
+    """Gotowa sonda TCP z dowolnymi flagami: nagłówek IP + TCP."""
+    tcp = build_tcp_header(
+        src_ip=src_ip,
+        dst_ip=dst_ip,
+        sport=sport,
+        dport=dport,
+        seq=seq,
+        ack=ack,
+        flags=flags,
+        window=window,
+        options=build_mss_option(mss) if mss else b"",
+    )
+    return build_ip_header(src_ip, dst_ip, len(tcp), IPPROTO_TCP, ttl=ttl, ip_id=ip_id) + tcp
+
+
+def build_udp_probe(
+    src_ip: str, dst_ip: str, sport: int, dport: int, payload: bytes = b"", ttl: int = 64
+) -> bytes:
+    """Gotowa sonda UDP: nagłówek IP + UDP + treść."""
+    length = UDP_HEADER_LEN + len(payload)
+    pseudo = struct.pack(
+        "!4s4sBBH", socket.inet_aton(src_ip), socket.inet_aton(dst_ip), 0, IPPROTO_UDP, length
+    )
+    # Zero znaczy w UDP "sumy nie policzono", więc policzone zero zapisuje się jako 0xFFFF
+    csum = checksum(pseudo + struct.pack("!4H", sport, dport, length, 0) + payload) or 0xFFFF
+    datagram = struct.pack("!4H", sport, dport, length, csum) + payload
+    return build_ip_header(src_ip, dst_ip, length, IPPROTO_UDP, ttl=ttl) + datagram
+
+
+def build_icmp_message(icmp_type: int, ident: int, seq: int = 0) -> bytes:
+    """
+    Zapytanie ICMP bez nagłówka IP: 8 = echo ("ping"), 13 = timestamp.
+
+    Timestamp niesie trzy pola czasu po 4 bajty; zera są poprawne, a zegar
+    celu i tak nas nie interesuje, tylko to, czy odpowie.
+    """
+    body = b"\x00" * 12 if icmp_type == 13 else b""
+    csum = checksum(struct.pack("!BBHHH", icmp_type, 0, 0, ident, seq) + body)
+    return struct.pack("!BBHHH", icmp_type, 0, csum, ident, seq) + body
+
+
+def build_icmp_query(
+    src_ip: str, dst_ip: str, icmp_type: int, ident: int, ttl: int = 64, seq: int = 0
+) -> bytes:
+    """Gotowe zapytanie ICMP: nagłówek IP + build_icmp_message()."""
+    icmp = build_icmp_message(icmp_type, ident, seq)
+    return build_ip_header(src_ip, dst_ip, len(icmp), IPPROTO_ICMP, ttl=ttl) + icmp
+
+
 def build_syn_probe(
     src_ip: str,
     dst_ip: str,
@@ -171,19 +235,10 @@ def build_syn_probe(
     ip_id: int | None = None,
 ) -> bytes:
     """Gotowa sonda SYN: nagłówek IP + TCP SYN z opcją MSS."""
-    options = build_mss_option(mss) if mss else b""
-    tcp = build_tcp_header(
-        src_ip=src_ip,
-        dst_ip=dst_ip,
-        sport=sport,
-        dport=dport,
-        seq=seq,
-        flags=TcpFlags.SYN,
-        window=window,
-        options=options,
+    return build_tcp_probe(
+        src_ip, dst_ip, sport, dport, seq, TcpFlags.SYN,
+        window=window, mss=mss, ttl=ttl, ip_id=ip_id,
     )
-    ip = build_ip_header(src_ip, dst_ip, len(tcp), IPPROTO_TCP, ttl=ttl, ip_id=ip_id)
-    return ip + tcp
 
 
 # ---------------------------------------------------------------------------
@@ -294,38 +349,47 @@ def parse_icmp_header(data: bytes) -> ICMPHeader | None:
     return ICMPHeader(type=icmp_type, code=code, checksum=csum, rest=data[4:ICMP_HEADER_LEN])
 
 
-def parse_icmp_quote(payload: bytes) -> tuple[IPHeader, TCPHeader] | None:
+@dataclass(frozen=True)
+class IcmpQuote:
     """
-    ICMP unreachable zawiera cytat z oryginalnego pakietu (nagłówek IP +
-    pierwsze 8 bajtów danych). Wystarczy to, by dopasować odpowiedź do
-    naszej sondy — nmap robi dokładnie to samo w readpacket/validate.
+    Początek pakietu cytowany w błędzie ICMP.
 
-    Zwraca (IPHeader, TCPHeader) cytowanego pakietu albo None. Uwaga: z
-    8 bajtów TCP znamy tylko porty i numer sekwencyjny, dlatego budujemy
-    nagłówek z dopełnieniem zerami.
+    Standard gwarantuje nagłówek IP i 8 bajtów za nim. Dla TCP to porty
+    i numer sekwencyjny, dla ICMP typ i identyfikator — akurat tyle, ile
+    trzeba, żeby rozpoznać własną sondę.
     """
-    inner_ip = parse_ip_header(payload)
-    if inner_ip is None:
-        return None
 
-    inner_start = inner_ip.header_len
-    quoted = payload[inner_start:inner_start + 8]
-    if len(quoted) < 8:
-        return None
+    ip: IPHeader
+    payload: bytes
 
-    sport, dport, seq = struct.unpack("!HHI", quoted)
-    inner_tcp = TCPHeader(
-        sport=sport,
-        dport=dport,
-        seq=seq,
-        ack=0,
-        data_offset=5,
-        flags=TcpFlags(0),
-        window=0,
-        checksum=0,
-        urgent=0,
-    )
-    return inner_ip, inner_tcp
+    @property
+    def ports(self) -> tuple[int, int]:
+        """(źródłowy, docelowy) dla TCP i UDP."""
+        return struct.unpack("!HH", self.payload[:4])
+
+    @property
+    def seq(self) -> int:
+        """Numer sekwencyjny dla TCP."""
+        return struct.unpack("!I", self.payload[4:8])[0]
+
+    @property
+    def icmp_ident(self) -> int:
+        """Identyfikator dla zapytań ICMP."""
+        return struct.unpack("!H", self.payload[4:6])[0]
+
+    @property
+    def icmp_seq(self) -> int:
+        """Numer zapytania ICMP."""
+        return struct.unpack("!H", self.payload[6:8])[0]
+
+
+def parse_icmp_quote(payload: bytes) -> IcmpQuote | None:
+    """Czyta cytat z błędu ICMP (typ 3 albo 11); None, gdy jest niepełny."""
+    ip = parse_ip_header(payload)
+    if ip is None:
+        return None
+    quoted = payload[ip.header_len:ip.header_len + 8]
+    return IcmpQuote(ip, quoted) if len(quoted) == 8 else None
 
 
 # ---------------------------------------------------------------------------
@@ -333,21 +397,24 @@ def parse_icmp_quote(payload: bytes) -> tuple[IPHeader, TCPHeader] | None:
 # ---------------------------------------------------------------------------
 
 
-def get_source_address(dst_ip: str) -> str:
+def get_source_address(dst_ip: str) -> str | None:
     """
-    Wyznacza adres źródłowy dla danego celu.
+    Adres źródłowy, z którego jądro wyśle pakiet do celu; None, gdy brak trasy.
 
     Trik z connect() na UDP: nie wysyła żadnego pakietu, ale każe jądru
     wybrać trasę i przypisać lokalny adres. nmap robi to "porządnie",
-    czytając tablicę routingu (routethrough.cc) — tu wystarczy to.
+    czytając tablicę routingu — tu wystarczy to.
     """
     family = socket.AF_INET6 if ":" in dst_ip else socket.AF_INET
     with socket.socket(family, socket.SOCK_DGRAM) as probe:
+        # bez tego jądro odmawia dla adresu rozgłoszeniowego, a każde /24
+        # kończy się takim (EACCES to nie "brak trasy")
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         try:
             probe.connect((dst_ip, 9))
             return probe.getsockname()[0]
         except OSError:
-            return "127.0.0.1" if family == socket.AF_INET else "::1"
+            return None
 
 
 def random_seq() -> int:
@@ -355,13 +422,44 @@ def random_seq() -> int:
     return int.from_bytes(os.urandom(4), "big")
 
 
-ICMP_UNREACH_FILTERED_CODES = frozenset({1, 2, 3, 9, 10, 13})
-"""
-Kody ICMP type 3, które nmap interpretuje jako 'filtered' przy SYN scan:
-  1  host unreachable
-  2  protocol unreachable
-  3  port unreachable
-  9  network administratively prohibited
-  10 host administratively prohibited
-  13 communication administratively prohibited
-"""
+# Kody ICMP "destination unreachable" (typ 3), które nmap rozpoznaje jako
+# odpowiedź na sondę TCP. Każdy z nich znaczy: port jest filtrowany.
+_UNREACH_REASONS: dict[int, Reason] = {
+    0: Reason.NETUNREACH,
+    1: Reason.HOSTUNREACH,
+    2: Reason.PROTOUNREACH,
+    3: Reason.PORTUNREACH,
+    9: Reason.NETPROHIBITED,
+    10: Reason.HOSTPROHIBITED,
+    13: Reason.ADMINPROHIBITED,
+}
+
+
+def icmp_error_reason(icmp_type: int, code: int) -> Reason | None:
+    """Powód z komunikatu ICMP albo None, gdy to nie jest błąd dotyczący sondy."""
+    if icmp_type == 3:
+        return _UNREACH_REASONS.get(code)
+    if icmp_type == 11:
+        return Reason.TIMEEXCEEDED
+    return None
+
+
+# ICMPv6 "destination unreachable" (typ 1, RFC 4443)
+_UNREACH6_REASONS: dict[int, Reason] = {
+    0: Reason.NOROUTE,
+    1: Reason.ADMINPROHIBITED,
+    2: Reason.BEYONDSCOPE,
+    3: Reason.HOSTUNREACH,
+    4: Reason.PORTUNREACH,
+    5: Reason.ADMINPROHIBITED,
+    6: Reason.REJECTROUTE,
+}
+
+
+def icmpv6_error_reason(icmp_type: int, code: int) -> Reason | None:
+    """Jak icmp_error_reason(), dla ICMPv6 (tam numery typów są inne)."""
+    if icmp_type == 1:
+        return _UNREACH6_REASONS.get(code)
+    if icmp_type == 3:
+        return Reason.TIMEEXCEEDED
+    return None

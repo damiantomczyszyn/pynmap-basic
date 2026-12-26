@@ -114,6 +114,7 @@ ok(csvg && csvg.querySelectorAll("path").length === 2, `serii: ${csvg?.querySele
 const cRows = [...$("c-steps").querySelectorAll("tr")];
 ok(cRows.length > 40, `wierszy cwnd: ${cRows.length}`);
 ok(cRows.some(r => r.textContent.includes("drop")), "widoczne zdarzenie drop");
+ok(cRows.some(r => r.textContent.includes("cisza")), "widoczne zdarzenie cisza");
 
 console.log("\n=== parsery ===");
 ok($("pp-out").textContent.includes("portow") || $("pp-out").textContent.includes("portów"), `porty: "${$("pp-out").textContent.slice(0,40)}"`);
