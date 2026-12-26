@@ -24,6 +24,7 @@ import sys
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from itertools import chain
 
 from .constants import PortState, Protocol, Reason, ScanType, TcpFlags
 from .discovery import PingKind, PingProbe, crosses_no_router
@@ -85,9 +86,8 @@ class TraceOptions:
     resolve: bool = True                             # False = -n
     first_ttl: int = FIRST_TTL
     names: dict[str, str | None] = field(default_factory=dict)
-    # (TTL, adres routera) -> trasy, które przez niego przechodzą
-    through: dict[tuple[int, str], list[Trace]] = field(
-        default_factory=lambda: defaultdict(list))
+    # (TTL, adres routera) -> pierwsza trasa, która przez niego przeszła
+    routers: dict[tuple[int, str], Trace] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -96,7 +96,13 @@ class TraceOptions:
 
 
 class Trace:
-    """Trasa do jednego hosta w trakcie ustalania."""
+    """
+    Trasa do jednego hosta w trakcie ustalania.
+
+    Gdy trafi na router znany z innej trasy, dalej już nie pyta. Zapamiętuje tylko,
+    za kim i od którego skoku idzie, a bliższe skoki ustala tamten host albo ten, za
+    kim z kolei idzie on.
+    """
 
     def __init__(
         self, target: Target, source: str | None, questions: tuple[Question, ...],
@@ -105,17 +111,16 @@ class Trace:
         self.target = target
         self.source = source
         self.questions = questions
-        self.answered: Question | None = None        # pytanie, na które odpowiedział sam cel
-        self.hops: dict[int, Hop] = {}               # tylko to, co sami ustaliliśmy
-        self.last: int | None = None                 # z takim TTL odpowiedział cel (albo odmowa)
-        self.stopped_by: Reason | None = None
-        self.leader: Trace | None = None             # kto ustala bliższą część wspólnej trasy
+        self.hops: dict[int, Hop] = {}               # bez tych, które ustala prowadzący
+        self.reached: int | None = None              # najmniejszy TTL, z którym dotarliśmy do celu
+        self.answered: Question | None = None        # pytanie, na które wtedy odpowiedział
+        self.refusal: Answer | None = None           # od routera, który dalej nie przesyła
+        self.leader: Trace | None = None             # za kim idziemy...
+        self.shared_below = 0                        # ...na skokach bliższych niż ten
         self.waiting: dict[int, Probe] = {}          # TTL -> próba, na którą czekamy
         self.again: deque[tuple[int, int]] = deque() # (TTL, która próba) do ponowienia
-        self.queued = True                           # czy może mieć coś do wysłania
         self.sent = self.received = 0
-        self.going_down = True
-        self._ttl = min(max(first_ttl, 1), MAX_TTL)
+        self._first_ttl = first_ttl
         self._asked: set[int] = set()
 
     def next_probe(self) -> Probe | None:
@@ -135,13 +140,15 @@ class Trace:
 
     def _next_ttl(self) -> int | None:
         """Najpierw w dół od przypuszczalnej odległości, potem w górę, aż do celu."""
-        furthest = self.last - 1 if self.last else MAX_TTL
-        if self.going_down:
-            for ttl in range(min(self._ttl, furthest), 0, -1):
-                if ttl not in self._asked:
-                    return ttl
-            self.going_down = False
-        return next((ttl for ttl in range(1, furthest + 1) if ttl not in self._asked), None)
+        furthest = self.furthest()
+        order = chain(range(min(self._first_ttl, furthest), 0, -1), range(1, furthest + 1))
+        return next((ttl for ttl in order if ttl not in self._asked), None)
+
+    def furthest(self) -> int:
+        """Największy TTL, o który warto pytać."""
+        if self.reached:
+            return self.reached
+        return self.refusal.probe.ttl if self.refusal else MAX_TTL
 
     @property
     def finished(self) -> bool:
@@ -150,34 +157,78 @@ class Trace:
     def completion(self) -> float:
         return 1.0 if self.finished else len(self._asked) / (MAX_TTL + 1)
 
-    def stop_at(self, answer: Answer, refused: bool) -> None:
-        """Pakiety z większym TTL doszłyby najwyżej tutaj, więc o dalsze nie pytamy."""
-        self.last = answer.probe.ttl
-        self.stopped_by = answer.error if refused else None
-        self.hops = {ttl: hop for ttl, hop in self.hops.items() if ttl <= self.last}
-        self._forget(lambda ttl: ttl > self.last)
-        if answer.ttl:
-            # Odpowiedź mówi, ile skoków przeszła, więc wiadomo, gdzie szukać celu.
-            # Router odmawia pakietom, które mają iść dalej, czyli o jeden skok za sobą.
-            self._ttl = min(self._ttl, distance(answer.ttl) + refused)
+    def record(self, answer: Answer) -> bool:
+        """Zapisuje skok. False, gdy już go znamy: pierwsza odpowiedź wygrywa."""
+        ttl = answer.probe.ttl
+        if ttl in self.hops or self.reached and ttl > self.reached:
+            return False
+        self.hops[ttl] = Hop(ttl, answer.sender, answer.rtt_ms)
+        self._asked.add(ttl)
+        self._forget(lambda other: other == ttl)
+        return True
+
+    def reach(self, answer: Answer) -> None:
+        """Odpowiedział sam cel, więc sondy z większym TTL niczego już nie powiedzą."""
+        if self.record(answer):
+            self.reached, self.answered = answer.probe.ttl, answer.question
+            self._forget(lambda ttl: ttl > answer.probe.ttl)
+            self._start_from(answer)
+
+    def refuse(self, answer: Answer) -> None:
+        """
+        Router odmówił, więc dalej nie pytamy. Na sondy, które już są w drodze, jeszcze
+        czekamy: bywa, że odmawia tylko niektórym pakietom, a cel mimo to odpowiada.
+        """
+        ttl = answer.probe.ttl
+        self._forget(lambda other: other == ttl)
+        if not self.refusal or ttl < self.refusal.probe.ttl:
+            self.refusal = answer
+            self._start_from(answer)
+
+    def _start_from(self, answer: Answer) -> None:
+        if answer.ttl:                           # mówi, ile skoków przeszła odpowiedź
+            self._first_ttl = distance(answer.ttl)
 
     def follow(self, leader: Trace, ttl: int) -> None:
-        """Bliżej niż `ttl` idziemy tą samą drogą co `leader` i on ją ustala."""
-        self.leader = leader
-        self.going_down = False
+        """Skoki bliższe niż `ttl` zostawia prowadzącemu, chyba że to on idzie za nami."""
+        ahead: Trace | None = leader
+        while ahead:
+            if ahead is self:
+                return
+            ahead = ahead.leader
+        self.leader, self.shared_below = leader, ttl
         self._asked.update(range(1, ttl))
         self._forget(lambda other: other < ttl)
 
-    def responsible(self) -> Trace:
-        """Kto w końcu odpowiada za początek naszej trasy; bywa, że my sami."""
+    def owner(self, ttl: int) -> Trace:
+        """Kto ustala ten skok: my albo ktoś, za kim idziemy."""
         trace = self
-        while trace.leader:
+        while trace.leader and ttl < trace.shared_below:
             trace = trace.leader
         return trace
 
-    def settle(self, ttl: int) -> None:
-        """O tym TTL już wszystko wiadomo."""
-        self._forget(lambda other: other == ttl)
+    def route(self) -> Route:
+        """To, co wiadomo o całej trasie, także od innych hostów."""
+        hops = [self._hop(ttl) for ttl in range(1, self.furthest() + 1)]
+        refusal = None if self.reached else self.refusal
+        if refusal:
+            # Odmówił pakietowi, który miał iść o skok dalej, a swoje miejsce zwykle już zdradził
+            addresses = [hop.address for hop in hops]
+            if refusal.sender in addresses:
+                del hops[addresses.index(refusal.sender) + 1:]
+            else:
+                hops[-1] = Hop(len(hops), refusal.sender, refusal.rtt_ms)
+        elif not self.reached and not self.finished:
+            # Ctrl+C: o dalsze nie zdążyliśmy zapytać, więc nie wiadomo, czy milczą
+            while hops and hops[-1].address is None:
+                del hops[-1]
+        return Route(self.answered or self.questions[0], hops, refusal and refusal.error)
+
+    def _hop(self, ttl: int) -> Hop:
+        trace: Trace | None = self
+        while trace and ttl not in trace.hops:
+            trace = trace.leader if ttl < trace.shared_below else None
+        return trace.hops[ttl] if trace else Hop(ttl)
 
     def _forget(self, unwanted: Callable[[int], bool]) -> None:
         self.waiting = {ttl: probe for ttl, probe in self.waiting.items() if not unwanted(ttl)}
@@ -233,8 +284,7 @@ class Tracer:
             trace = self._queue.popleft()
             probe = trace.next_probe()
             if probe is None:
-                trace.queued = False
-                continue
+                continue                         # wróci, jeśli trzeba będzie coś ponowić
             self._queue.append(trace)
             self._transport.send(probe)
             self._outstanding.append((now, probe))
@@ -269,11 +319,9 @@ class Tracer:
                 still_waiting.append((sent_at, probe))
                 continue
             del trace.waiting[ttl]
-            if probe.tryno + 1 < self._tries:
+            if probe.tryno + 1 < self._tries and ttl <= trace.furthest():
                 trace.again.append((ttl, probe.tryno + 1))
-                if not trace.queued:
-                    trace.queued = True
-                    self._queue.append(trace)
+                self._queue.append(trace)
         self._outstanding = still_waiting
 
     # -- odpowiedzi ---------------------------------------------------------
@@ -284,79 +332,17 @@ class Tracer:
         if answer.sender == trace.source:
             return                               # to nasze własne jądro, nie router
         trace.received += 1
-        if ttl in trace.hops or trace.last and ttl > trace.last:
-            return
-        trace.settle(ttl)
         self._slowest_s = max(self._slowest_s, min(answer.rtt_ms / 1000, ANSWER_TIMEOUT_S))
-        trace.hops[ttl] = Hop(ttl, answer.sender, answer.rtt_ms)
         if answer.sender == trace.target.ip:
-            trace.answered = answer.question
-            trace.stop_at(answer, refused=False)
+            trace.reach(answer)
         elif answer.error is not Reason.TIMEEXCEEDED:
-            trace.stop_at(answer, refused=True)
+            trace.refuse(answer)
         else:
-            self._share(trace, ttl, answer.sender)
-
-    def _share(self, trace: Trace, ttl: int, router: str) -> None:
-        """Do routera, którego znamy z innej trasy, prowadzi ta sama droga."""
-        others = self._options.through[ttl, router]
-        others.append(trace)
-        if len(others) > 1 and trace.going_down:
-            leader = others[0].responsible()
-            if leader is not trace:
-                trace.follow(leader, ttl)
-
-
-# ---------------------------------------------------------------------------
-# Składanie tras
-# ---------------------------------------------------------------------------
-
-
-class _Map:
-    """Łączy to, czego dowiedziały się poszczególne hosty."""
-
-    def __init__(self, through: dict[tuple[int, str], list[Trace]]):
-        self._through = through
-        self._known: dict[tuple[int, str], dict[int, Hop]] = {}
-
-    def route(self, trace: Trace) -> Route:
-        hops = self._extended(trace)
-        if trace.last:
-            end = trace.last
-        elif trace.finished:
-            end = MAX_TTL                        # cel milczy
-        else:
-            end = max(hops, default=0)           # Ctrl+C: o dalsze nie zdążyliśmy zapytać
-        if trace.stopped_by:
-            # Odmówił pakietowi, który miał iść o skok dalej, a swoje miejsce już zdradził
-            end = min(ttl for ttl, hop in hops.items() if hop.address == hops[end].address)
-        return Route(trace.answered or trace.questions[0],
-                     [hops.get(ttl) or Hop(ttl) for ttl in range(1, end + 1)], trace.stopped_by)
-
-    def _extended(self, trace: Trace) -> dict[int, Hop]:
-        """Skoki hosta uzupełnione o to, co wiadomo o drodze do nich."""
-        hops = dict(trace.hops)
-        for ttl in sorted(trace.hops):           # bliższy skok mówi o swojej okolicy pewniej
-            for hop in self._way_to(ttl, trace.hops[ttl].address).values():
-                hops.setdefault(hop.ttl, hop)
-        return hops
-
-    def _way_to(self, ttl: int, router: str) -> dict[int, Hop]:
-        """
-        Skoki przed tym routerem, znane któremukolwiek hostowi, który przez niego idzie.
-
-        Rekurencja zawsze się kończy, bo pyta tylko o mniejsze TTL.
-        """
-        key = ttl, router
-        if key not in self._known:
-            way = self._known[key] = {}
-            for trace in self._through.get(key, ()):
-                for hop in sorted(trace.hops.values(), key=lambda hop: -hop.ttl):
-                    if hop.ttl < ttl:
-                        way.setdefault(hop.ttl, hop)
-                        for nearer in self._way_to(hop.ttl, hop.address).values():
-                            way.setdefault(nearer.ttl, nearer)
-        return self._known[key]
+            trace = trace.owner(ttl)
+            if trace.record(answer):
+                # Do routera, którego znamy z innej trasy, prowadzi ta sama droga
+                known = self._options.routers.setdefault((ttl, answer.sender), trace)
+                trace.follow(known, ttl)
 
 
 # ---------------------------------------------------------------------------
@@ -469,18 +455,17 @@ def traceroute(reports: list[HostReport], opts: ScanOptions, options: TraceOptio
             finally:
                 transport.close()
     finally:                                     # także po Ctrl+C: pokażemy, co już wiadomo
-        routes = _Map(options.through)
         for report, trace in traced:
-            report.route = routes.route(trace)
+            report.route = trace.route()
             report.probes_sent += trace.sent
             report.replies_received += trace.received
     if options.resolve:
         _name_hops(reports, options.names)
 
-    reached = [trace.last for _report, trace in traced if trace.answered]
-    options.first_ttl = max(reached, default=options.first_ttl)
-    if len(options.through) > MAX_REMEMBERED_HOPS:
-        options.through.clear()
+    lengths = [trace.reached for _report, trace in traced if trace.reached]
+    options.first_ttl = max(lengths, default=options.first_ttl)
+    if len(options.routers) > MAX_REMEMBERED_HOPS:
+        options.routers.clear()
 
 
 def _name_hops(reports: list[HostReport], names: dict[str, str | None]) -> None:

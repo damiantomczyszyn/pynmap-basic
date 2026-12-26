@@ -5,6 +5,7 @@ prawdziwych lokalnych serwerów. Tempo i retransmisje: test_engine.py.
 
 import contextlib
 import errno
+import gc
 import os
 import socket
 import struct
@@ -367,6 +368,7 @@ def test_scan_closes_every_socket(listener, closed_port, silent_port, limit):
     """Gniazda po sukcesie, odmowie, timeoucie i porzuceniu hosta w pół skanu."""
     if not os.path.isdir("/proc/self/fd"):
         pytest.skip("wymaga /proc")
+    gc.collect()                                 # resztki po innych testach nie są nasze
     before = len(os.listdir("/proc/self/fd"))
     report = connect_scan([LOCAL], _opts([listener, closed_port, silent_port], **limit))[0]
     assert report.timed_out is bool(limit)

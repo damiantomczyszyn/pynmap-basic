@@ -44,6 +44,7 @@ class Servers:
         self.thread.start()
         self.heard: dict[int, list[bytes]] = {}      # port -> po jednym wpisie na połączenie
         self.busy = self.most_busy = 0
+        self._listening = []
 
     def tcp(self, talk, tls=None):
         """talk(powiedz, posłuchaj) to przebieg jednej rozmowy; po nim serwer się rozłącza."""
@@ -73,12 +74,15 @@ class Servers:
             return await asyncio.start_server(handle, "127.0.0.1", 0, ssl=tls)
 
         server = asyncio.run_coroutine_threadsafe(start(), self.loop).result(5)
+        self._listening.append(server)
         port = server.sockets[0].getsockname()[1]
         self.heard[port] = []
         return port
 
     def close(self):
         async def cancel_all():
+            for server in self._listening:
+                server.close()
             for task in asyncio.all_tasks():
                 if task is not asyncio.current_task():
                     task.cancel()
@@ -86,6 +90,7 @@ class Servers:
         asyncio.run_coroutine_threadsafe(cancel_all(), self.loop).result(5)
         self.loop.call_soon_threadsafe(self.loop.stop)
         self.thread.join(5)
+        self.loop.close()
 
 
 # ---------------------------------------------------------------------------

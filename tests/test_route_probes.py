@@ -62,6 +62,7 @@ class Offline(RawTransport):
     def _open_sockets(self):
         self.packets = []
         self._out = self
+        self._selector.close()
 
     def sendto(self, packet, address):
         if self.error:
@@ -376,8 +377,8 @@ def test_threads_answer_through_a_queue(listener, closed_port, monkeypatch):
         raise OSError(101, "Network is unreachable")
 
     monkeypatch.setattr(module, "ask", no_route)
-    transport.send(probe)
-    assert transport.wait(0.2) == []
+    transport._ask(probe, questions[0])                # wyjątek w wątku zaśmieciłby ekran
+    assert transport.wait(0) == []
     transport.close()
 
 

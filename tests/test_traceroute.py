@@ -16,16 +16,16 @@ import pytest
 from pynmap import traceroute as module
 from pynmap.constants import Reason
 from pynmap.engine import HostReport, ScanOptions
-from pynmap.route_probes import ANSWER_TIMEOUT_S, ECHO, Answer
+from pynmap.route_probes import ANSWER_TIMEOUT_S, ECHO, Answer, Probe
 from pynmap.targets import Target
 from pynmap.timing import TimeoutInfo
 from pynmap.traceroute import (
     MAX_IN_FLIGHT,
     MAX_TTL,
+    Hop,
     Trace,
     TraceOptions,
     Tracer,
-    _Map,
     distance,
 )
 
@@ -106,8 +106,7 @@ class Routers:
         traces = [Trace(Target(ip), ME, (ECHO,), first_ttl) for ip in targets or self.paths]
         Tracer(self, opts or ScanOptions(), options).run(traces)
         assert all(trace.finished for trace in traces)
-        routes = _Map(options.through)
-        return {trace.target.ip: routes.route(trace) for trace in traces}
+        return {trace.target.ip: trace.route() for trace in traces}
 
     def asked(self, ip=None) -> list[int]:
         return [ttl for _at, target, ttl in self.sent if ip in (None, target)]
@@ -212,7 +211,28 @@ def test_silent_target_is_followed_to_the_end_but_quickly():
     route = net.trace()[TARGET]
     assert _addresses(route) == [*THREE, *[None] * (MAX_TTL - 3)]
     assert len(net.sent) == 3 + 3 * (MAX_TTL - 3)
-    assert net.now - 1000 < 4
+    assert net.now - 1000 < 3.4
+
+
+def test_lost_probe_is_repeated_before_the_next_one():
+    """Pierwsza jest najważniejsza: odpowiedź na nią zdradza odległość celu."""
+    class Lossy(Routers):
+        def reply(self, probe):
+            return super().reply(probe) if probe.tryno == 2 else None
+
+    net = Lossy({TARGET: THREE}, one_by_one=True)
+    net.trace(first_ttl=9)
+    assert net.asked()[:6] == [9, 9, 9, 4, 4, 4]
+
+
+def test_nothing_is_awaited_beyond_the_target():
+    class OnlyOnce(Routers):
+        def reply(self, probe):
+            return None if probe.ttl > 4 else super().reply(probe)
+
+    net = OnlyOnce({TARGET: THREE})
+    net.trace(first_ttl=10)
+    assert len(net.sent) == 10 and net.now - 1000 < 0.1
 
 
 def test_lost_packets_are_sent_again():
@@ -242,8 +262,21 @@ def test_first_answer_wins():
         def delay_s(self, probe):
             return 1.2 if probe.tryno == 0 else 0.5
 
-    route = Twice({TARGET: THREE}).trace(first_ttl=4)[TARGET]
+    net = Twice({TARGET: THREE, "10.9.0.2": []}, silent=["10.9.0.2"])     # drugi przedłuża pracę
+    route = net.trace(first_ttl=4)[TARGET]
     assert [hop.rtt_ms for hop in route.hops] == [pytest.approx(1200)] * 4
+
+
+@pytest.mark.parametrize("error", [Reason.PORTUNREACH, Reason.HOSTPROHIBITED, Reason.TIMEEXCEEDED])
+def test_error_from_the_target_itself_is_also_the_end(error):
+    """Zamknięty port UDP odpowiada błędem ICMP. To nie router, który odmówił."""
+    class Closed(Routers):
+        def reply(self, probe):
+            sender, icmp, ttl = super().reply(probe)
+            return sender, error if sender == TARGET else icmp, ttl
+
+    route = Closed({TARGET: THREE}).trace()[TARGET]
+    assert _addresses(route) == [*THREE, TARGET] and route.stopped_by is None
 
 
 # ---------------------------------------------------------------------------
@@ -276,6 +309,70 @@ def test_refusal_is_shown_where_it_came_from_when_the_router_is_silent():
 
     route = OnlyRefuses({TARGET: THREE}).trace()[TARGET]
     assert _addresses(route) == [*THREE[:2], None, THREE[2]]
+
+
+@pytest.mark.parametrize("refused", [{4}, {10}, {6}, {4, 7, 9}, {2, 10}, set(range(1, 10))])
+def test_target_that_answers_outweighs_a_refusal(refused):
+    """
+    Bywa, że router odrzuca tylko część pakietów: ma limit albo jedno z równoległych
+    łączy nie działa. Odmowa przychodzi z bliska, więc wcześniej niż odpowiedź celu.
+    """
+    class SometimesRefusing(Routers):
+        def reply(self, probe):
+            if probe.ttl in refused:
+                return THREE[0], Reason.HOSTUNREACH, 64
+            return super().reply(probe)
+
+        def delay_s(self, probe):
+            return 0.001 if probe.ttl in refused else 0.05 * probe.ttl
+
+    path = [*THREE, "10.4.0.1", "10.5.0.1"]
+    route = SometimesRefusing({TARGET: path}).trace(first_ttl=10)[TARGET]
+    reached = min({6, 7, 10} - refused)                       # cel jest o sześć skoków stąd
+    assert route.stopped_by is None
+    assert _addresses(route) == [
+        None if ttl in refused else address
+        for ttl, address in enumerate([*path, *[TARGET] * (reached - 5)], 1)]
+
+
+def test_refused_probes_are_not_repeated():
+    """Odmowa dotarła jedna, bo router ma limit. Po resztę nie warto pytać drugi raz."""
+    class RefusingOnce(Routers):
+        def reply(self, probe):
+            if probe.ttl <= 3:
+                return super().reply(probe)
+            return (THREE[2], Reason.HOSTUNREACH, 62) if probe.ttl == 7 else None
+
+    net = RefusingOnce({TARGET: THREE})
+    route = net.trace(first_ttl=10)[TARGET]
+    assert _addresses(route) == THREE and route.stopped_by is Reason.HOSTUNREACH
+    assert max(net.asked().count(ttl) for ttl in range(7, 11)) == 1
+
+
+@pytest.mark.parametrize("nearest_first", [True, False])
+def test_order_of_refusals_does_not_matter(nearest_first):
+    """Router, który tylko odmawia: jego miejsce zdradza najbliższa z odmów."""
+    class Refusing(Routers):
+        def reply(self, probe):
+            if probe.ttl <= 2:
+                return super().reply(probe)
+            return (THREE[2], Reason.ADMINPROHIBITED, 62) if probe.ttl > 3 else None
+
+        def delay_s(self, probe):
+            return 0.01 * (probe.ttl if nearest_first else 11 - probe.ttl)
+
+    route = Refusing({TARGET: THREE}).trace(first_ttl=10)[TARGET]
+    assert _addresses(route) == [*THREE[:2], None, THREE[2]]
+    assert route.stopped_by is Reason.ADMINPROHIBITED
+
+
+def test_refusal_of_everything_starts_at_the_gateway():
+    class Closed(Routers):
+        def reply(self, probe):
+            return THREE[0], Reason.ADMINPROHIBITED, 64
+
+    route = Closed({TARGET: THREE}).trace()[TARGET]
+    assert _addresses(route) == THREE[:1] and route.stopped_by is Reason.ADMINPROHIBITED
 
 
 def test_own_kernel_is_not_a_router():
@@ -311,6 +408,38 @@ def test_shared_silent_router_is_not_asked_by_everyone():
     assert net.asked().count(2) <= 3 * MAX_IN_FLIGHT
 
 
+def test_late_answer_helps_the_leader():
+    """B idzie już za A, gdy przychodzi odpowiedź, której A nie dostał. A nie musi ponawiać."""
+    a, b = "10.9.0.1", "10.9.0.2"
+
+    class Unlucky(Routers):
+        def reply(self, probe):
+            lost = probe.target.ip == a and probe.ttl == 2
+            return None if lost else super().reply(probe)
+
+        def delay_s(self, probe):
+            return 0.05 if probe.ttl == 2 else 0.01
+
+    net = Unlucky({a: THREE, b: THREE})
+    routes = net.trace(first_ttl=4)
+    assert _addresses(routes[a]) == [*THREE, a] and _addresses(routes[b]) == [*THREE, b]
+    assert net.asked().count(2) == 2 and net.now - 1000 < 0.1
+
+
+def test_hop_learned_from_others_is_not_asked():
+    trace = Trace(Target(TARGET), ME, (ECHO,), first_ttl=4)
+    trace.record(Answer(Probe(Target("10.9.0.2"), (ECHO,), 3), ECHO, THREE[2], 1.0))
+    assert [trace.next_probe().ttl for _ in range(4)] == [4, 2, 1, 5]
+
+
+def test_only_the_leader_repeats_questions_about_the_shared_part():
+    net = Routers({TARGET: ["10.1.0.1", None, "10.3.0.1"],
+                   "10.9.0.2": ["10.1.0.1", None, "10.3.0.1"]})
+    net.trace(first_ttl=4)
+    assert net.asked(TARGET).count(2) == 3
+    assert net.asked("10.9.0.2").count(2) == 1         # wysłane, zanim było wiadomo
+
+
 def test_next_group_uses_what_the_previous_one_learned():
     options = TraceOptions()
     Routers({TARGET: THREE}).trace(options=options)
@@ -328,6 +457,45 @@ def test_route_through_a_router_that_someone_else_knows():
     routes = net.trace(first_ttl=4)
     assert _addresses(routes["10.9.0.2"]) == [*paths["10.9.0.2"], "10.9.0.2"]
     assert len(net.sent) < sum(len(path) + 1 for path in paths.values()) + 1
+
+
+def test_two_hosts_do_not_wait_for_each_other():
+    """
+    A trafia na router znany od B i zostawia mu resztę trasy. Potem przychodzi spóźniona
+    odpowiedź do A, więc B trafia na router znany od A. Któryś musi iść dalej.
+    """
+    a, b = "10.9.0.1", "10.9.0.2"
+    delays = {(b, 7): 0.010, (a, 7): 0.020, (a, 6): 0.030, (b, 6): 0.040}
+
+    class Crossed(Routers):
+        def delay_s(self, probe):
+            return delays.get((probe.target.ip, probe.ttl), 0.050)
+
+    path = [f"10.{ttl}.0.1" for ttl in range(1, 9)]
+    net = Crossed({a: path, b: path})
+    routes = net.trace(first_ttl=10)
+    assert net.sent[6][1:] == (a, 7) and net.sent[9][1:] == (b, 6)        # pierwsza dziesiątka
+    assert _addresses(routes[a]) == [*path, a] and _addresses(routes[b]) == [*path, b]
+
+
+def test_route_is_put_together_from_everyone_we_follow():
+    """Idziemy za A od piątego skoku, a on za B od trzeciego. Własne odpowiedzi są pierwsze."""
+    def trace(ip, hops):
+        found = Trace(Target(ip), ME, (ECHO,))
+        found.hops = {ttl: Hop(ttl, address) for ttl, address in hops.items()}
+        found.reached = max(hops)
+        return found
+
+    b = trace("10.9.0.3", {1: "10.1.0.3", 2: "10.2.0.3", 3: "10.3.0.3", 4: "10.9.0.3"})
+    a = trace("10.9.0.2", {3: "10.3.0.3", 4: "10.4.0.2", 5: "10.5.0.2", 6: "10.9.0.2"})
+    t = trace(TARGET, {2: "10.2.0.1", 5: "10.5.0.2", 6: TARGET})
+    a.follow(b, 3)
+    t.follow(a, 5)
+    assert _addresses(t.route()) == [
+        "10.1.0.3", "10.2.0.1", "10.3.0.3", "10.4.0.2", "10.5.0.2", TARGET]
+    b.follow(t, 2)                       # B szedłby za sobą samym
+    assert b.leader is None
+    assert [t.owner(ttl) for ttl in range(1, 7)] == [b, b, a, a, t, t]
 
 
 def test_routing_loop_ends_at_ttl_30():
@@ -406,8 +574,9 @@ def test_progress_grows():
 class Wild(Routers):
     """Drzewo routerów z milczącymi, z limitem odpowiedzi, stratami i różnymi opóźnieniami."""
 
-    def __init__(self, seed: int, loss: float = 0.0, limited: bool = False, hosts: int = 12):
+    def __init__(self, seed: int, loss: float = 0.0, limited: bool = False):
         self.random = random.Random(seed)
+        hosts = self.random.choice((2, 3, 12))   # im mniej, tym więcej sond każdego jest w drodze
         self.loss, self.limited = loss, limited
         self.last_answer: dict[str, float] = {}
         branches = [[]]
@@ -457,20 +626,28 @@ def test_random_network_with_losses_and_limits(seed):
                 assert hop.address == expected
 
 
-@pytest.mark.parametrize("seed", range(30))
+@pytest.mark.parametrize("seed", range(150))
 def test_random_network_with_many_equal_ways(seed):
-    """Równoległe łącza: za każdym razem inny router. Każdy skok ma być prawdziwy."""
+    """
+    Równoległe łącza: za każdym razem inny router, a trasy krzyżują się na wszystkie
+    sposoby. Każdy skok ma być prawdziwy i żaden nie może zginąć.
+    """
     class ManyWays(Routers):
         def reply(self, probe):
-            if probe.ttl > 4:
-                return probe.target.ip, None, 60
+            if probe.ttl > length:
+                return probe.target.ip, None, 64 - length
             return f"10.{probe.ttl}.{dice.randint(1, 3)}.1", Reason.TIMEEXCEEDED, 255
 
+        def delay_s(self, probe):
+            return dice.uniform(0.001, 0.4)
+
     dice = random.Random(seed)
-    net = ManyWays({f"10.99.{n}.1": [None] * 4 for n in range(10)})
+    length = dice.randint(3, 8)
+    net = ManyWays({f"10.99.{n}.1": [] for n in range(dice.choice((2, 4, 10)))})
     for ip, route in net.trace(first_ttl=dice.randint(1, 12)).items():
-        assert len(route.hops) == 5 and route.hops[-1].address == ip
-        assert all(hop.address.startswith(f"10.{hop.ttl}.") for hop in route.hops[:-1])
+        assert len(route.hops) == length + 1 and route.hops[-1].address == ip
+        assert all((hop.address or "nikt").startswith(f"10.{hop.ttl}.")
+                   for hop in route.hops[:-1])
 
 
 # ---------------------------------------------------------------------------
@@ -587,7 +764,7 @@ def test_memory_of_routers_is_bounded(lab, monkeypatch):
     options = TraceOptions()
     lab.net = Routers({TARGET: THREE})
     report, = lab.run(TARGET, options=options)
-    assert not options.through and len(report.route.hops) == 4
+    assert not options.routers and len(report.route.hops) == 4
 
 
 def test_interrupted_trace_shows_what_it_knows(lab):
@@ -597,10 +774,10 @@ def test_interrupted_trace_shows_what_it_knows(lab):
                 raise KeyboardInterrupt
             return super().wait(timeout_s)
 
-    lab.net = Interrupted({TARGET: THREE, "10.9.0.2": THREE}, one_by_one=True)
-    reports = [HostReport.without_ports(Target(ip)) for ip in lab.net.paths]
+    ips = [TARGET, "10.9.0.2"]
+    lab.net = Interrupted(dict.fromkeys(ips, THREE), silent=ips, one_by_one=True)
+    reports = [HostReport.without_ports(Target(ip)) for ip in ips]
     with pytest.raises(KeyboardInterrupt):
-        module.traceroute(reports, ScanOptions(), TraceOptions())
-    for report in reports:
-        assert all(hop.address in (None, *THREE, report.target.ip) for hop in report.route.hops)
-    assert any(hop.address for report in reports for hop in report.route.hops)
+        module.traceroute(reports, ScanOptions(), TraceOptions(first_ttl=3))
+    # O dalsze skoki nie zdążyliśmy zapytać, więc nie wolno pisać, że milczą
+    assert [_addresses(report.route) for report in reports] == [[None, *THREE[1:]]] * 2
