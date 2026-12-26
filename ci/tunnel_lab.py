@@ -1,25 +1,26 @@
 #!/usr/bin/env python3
 """
---traceroute przez udawane routery, ale na prawdziwym jądrze Linuksa albo macOS.
+--traceroute przez udawane routery, ale na prawdziwym Linuksie, macOS albo Windowsie.
 
-Program otwiera wirtualną kartę sieciową (TUN), odbiera z niej wszystko, co
-system wysyła do 198.18.0.0/16, i odpowiada tak, jak zrobiłyby to trzy routery
-i stojące za nimi hosty. Potem uruchamia pynmap i porównuje trasy z siecią,
-którą sam udaje:
+Program zakłada wirtualną kartę sieciową, taką jak VPN, odbiera z niej wszystko,
+co system wysyła do 198.18.0.0/16, i odpowiada tak, jak zrobiłyby to trzy
+routery i stojące za nimi hosty. Potem uruchamia pynmap i porównuje trasy
+z siecią, którą sam udaje:
 
     ten komputer ─ router 1 ─ router 2 (milczy) ─ router 3 ─ hosty
 
     sudo python3 ci/tunnel_lab.py
 
-Linuksowe routery i prawdziwy nmap są w ci/nmap_diff.py, ale macOS nie ma
-przestrzeni sieciowych. Tutaj pynmap działa też bez uprawnień administratora,
-bo wtedy o routerach dowiaduje się zupełnie inaczej.
+Na Windowsie trzeba do tego konsoli administratora i sterownika Wintun
+(https://www.wintun.net); ścieżkę do wintun.dll podaje zmienna WINTUN_DLL.
+
+Linuksowe routery i prawdziwy nmap są w ci/nmap_diff.py, ale inne systemy nie
+mają przestrzeni sieciowych. Tutaj pynmap działa też bez uprawnień
+administratora, bo wtedy o routerach dowiaduje się zupełnie inaczej.
 """
 
 from __future__ import annotations
 
-import contextlib
-import fcntl
 import json
 import os
 import socket
@@ -27,6 +28,8 @@ import struct
 import subprocess
 import sys
 import threading
+import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -45,7 +48,7 @@ NETWORK, ME = "198.18.0.0/16", "198.18.0.1"        # RFC 2544: adresy do testów
 ROUTERS = ("198.18.1.1", None, "198.18.3.1")       # None nie odsyła "time exceeded"
 HOST, NO_PING, NOWHERE = "198.18.9.1", "198.18.9.2", "198.18.9.3"
 OPEN_PORTS = (80,)
-LINUX = sys.platform.startswith("linux")
+LINUX, WINDOWS = sys.platform.startswith("linux"), sys.platform == "win32"
 
 
 # ---------------------------------------------------------------------------
@@ -93,38 +96,109 @@ def answer(sent: bytes) -> bytes | None:
     return packet(ip.dst, ip.proto, struct.pack("!HHIIBBHHH", *fields, total, 0), ttl)
 
 
+# ---------------------------------------------------------------------------
+# Wirtualna karta: po jednej funkcji na system, każda zwraca (odbierz, wyślij).
+# Karta znika razem z programem.
+# ---------------------------------------------------------------------------
+
+Card = tuple[Callable[[], bytes], Callable[[bytes], object]]
+
+
 def run(*command: str) -> None:
-    subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+    done = subprocess.run(command, capture_output=True, text=True, errors="replace", check=False)
+    if done.returncode:
+        raise RuntimeError(f"{' '.join(command)}: {done.stdout}{done.stderr}")
 
 
-@contextlib.contextmanager
-def tunnel():
-    """Wirtualna karta z siecią 198.18.0.0/16 po drugiej stronie; znika razem z programem."""
-    if LINUX:
-        prefix = b""
-        device = os.open("/dev/net/tun", os.O_RDWR)
-        request = fcntl.ioctl(device, 0x400454CA, struct.pack("16sH22x", b"pynmap%d", 0x1001))
-        name = request[:16].rstrip(b"\0").decode()
-        run("ip", "address", "add", ME, "dev", name)
-        run("ip", "link", "set", name, "up")
-        run("ip", "route", "add", NETWORK, "dev", name)
-    else:
-        prefix = struct.pack("!I", socket.AF_INET)       # utun dokłada rodzinę adresów
-        control = socket.socket(socket.PF_SYSTEM, socket.SOCK_DGRAM, socket.SYSPROTO_CONTROL)
-        control.connect("com.apple.net.utun_control")
-        name = control.getsockopt(socket.SYSPROTO_CONTROL, 2, 32).rstrip(b"\0").decode()
-        device = control.detach()
-        run("ifconfig", name, "inet", ME, ROUTERS[0], "up")
-        run("route", "-n", "add", "-net", NETWORK, "-interface", name)
+def linux_card() -> Card:
+    import fcntl
+
+    device = os.open("/dev/net/tun", os.O_RDWR)
+    request = fcntl.ioctl(device, 0x400454CA, struct.pack("16sH22x", b"pynmap%d", 0x1001))
+    name = request[:16].rstrip(b"\0").decode()
+    run("ip", "address", "add", ME, "dev", name)
+    run("ip", "link", "set", name, "up")
+    run("ip", "route", "add", NETWORK, "dev", name)
+    return lambda: os.read(device, 65535), lambda data: os.write(device, data)
+
+
+def macos_card() -> Card:
+    family = struct.pack("!I", socket.AF_INET)       # utun poprzedza nią każdy pakiet
+    control = socket.socket(socket.PF_SYSTEM, socket.SOCK_DGRAM, socket.SYSPROTO_CONTROL)
+    control.connect("com.apple.net.utun_control")
+    name = control.getsockopt(socket.SYSPROTO_CONTROL, 2, 32).rstrip(b"\0").decode()
+    device = control.detach()
+    run("ifconfig", name, "inet", ME, ROUTERS[0], "up")
+    run("route", "-n", "add", "-net", NETWORK, "-interface", name)
+    return lambda: os.read(device, 65535)[4:], lambda data: os.write(device, family + data)
+
+
+def windows_card() -> Card:
+    import ctypes
+    from ctypes import wintypes
+
+    handle, dword = ctypes.c_void_p, wintypes.DWORD
+    wintun = ctypes.WinDLL(os.environ["WINTUN_DLL"], use_last_error=True)
+    for name, result, *arguments in (                # wintun.h
+        ("CreateAdapter", handle, wintypes.LPCWSTR, wintypes.LPCWSTR, handle),
+        ("StartSession", handle, handle, dword),
+        ("GetReadWaitEvent", handle, handle),
+        ("ReceivePacket", handle, handle, ctypes.POINTER(dword)),
+        ("ReleaseReceivePacket", None, handle, handle),
+        ("AllocateSendPacket", handle, handle, dword),
+        ("SendPacket", None, handle, handle),
+    ):
+        function = getattr(wintun, f"Wintun{name}")
+        function.restype, function.argtypes = result, arguments
+    wait = ctypes.WinDLL("kernel32").WaitForSingleObject
+    wait.argtypes = [handle, dword]
+
+    card = wintun.WintunCreateAdapter("pynmap", "pynmap", None)
+    session = card and wintun.WintunStartSession(card, 0x400000)
+    if not session:
+        raise ctypes.WinError(ctypes.get_last_error())
+    arrived = wintun.WintunGetReadWaitEvent(session)
+
+    def receive() -> bytes:
+        size = dword()
+        while not (place := wintun.WintunReceivePacket(session, ctypes.byref(size))):
+            wait(arrived, 1000)
+        data = ctypes.string_at(place, size.value)
+        wintun.WintunReleaseReceivePacket(session, place)
+        return data
+
+    def send(data: bytes) -> None:
+        place = wintun.WintunAllocateSendPacket(session, len(data))
+        ctypes.memmove(place, data, len(data))
+        wintun.WintunSendPacket(session, place)
+
+    # Bez sprawdzania, czy ktoś już nie ma tego adresu, można go używać od razu
+    run("netsh", "interface", "ipv4", "set", "interface", "pynmap", "dadtransmits=0")
+    run("netsh", "interface", "ipv4", "set", "address", "pynmap", "static", ME, "255.255.0.0")
+    return receive, send
+
+
+def start_network() -> None:
+    """Od tej chwili sieć 198.18.0.0/16 istnieje."""
+    receive, send = (linux_card if LINUX else windows_card if WINDOWS else macos_card)()
 
     def serve() -> None:
         while True:
-            reply = answer(os.read(device, 65535)[len(prefix):])
+            reply = answer(receive())
             if reply:
-                os.write(device, prefix + reply)
+                send(reply)
 
     threading.Thread(target=serve, daemon=True).start()
-    yield
+    deadline = time.monotonic() + 30
+    while True:                                      # Windows dodaje adres z opóźnieniem
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.bind((ME, 0))
+            return
+        except OSError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.1)
 
 
 # ---------------------------------------------------------------------------
@@ -135,22 +209,24 @@ def tunnel():
 def traces(arguments: str, privileged: bool) -> dict[str, tuple[list[str | None], str | None]]:
     """Trasy, które znalazł pynmap: cel -> (adresy, powód odmowy)."""
     who = {}
-    if not privileged:
+    if not privileged and not WINDOWS:               # tam uprawnienia niczego nie zmieniają
         who = {"user": int(os.environ.get("SUDO_UID", 65534)),
                "group": int(os.environ.get("SUDO_GID", 65534)), "extra_groups": []}
     done = subprocess.run(
-        [sys.executable, "-m", "pynmap", "-n", "--traceroute", "-oJ", "-", *arguments.split()],
-        cwd=ROOT, capture_output=True, text=True, timeout=60, check=False, **who)
+        [sys.executable, "-X", "utf8", "-m", "pynmap", "-n", "--traceroute", "-oJ", "-",
+         *arguments.split()],
+        cwd=ROOT, capture_output=True, encoding="utf-8", timeout=60, check=False, **who)
     if done.returncode:
         raise RuntimeError(done.stderr.strip()[-1000:])
     return {
         host["ip"]: ([hop["ip"] for hop in host["trace"]["hops"]], host["trace"]["stopped_by"])
-        for host in json.loads(done.stdout)["hosts"]
+        for host in json.loads(done.stdout)["hosts"] if "trace" in host
     }
 
 
 SCENARIOS = {
-    f"-sn {HOST}": {HOST: ([*ROUTERS, HOST], None)},
+    # Drugi nie istnieje. Windows pyta o oba przez ARP, którego w tunelu nie ma
+    f"-sn {HOST} {NOWHERE}": {HOST: ([*ROUTERS, HOST], None)},
     f"-p 22,80 {HOST}": {HOST: ([*ROUTERS, HOST], None)},
     f"-sn {HOST} {NO_PING}": {
         HOST: ([*ROUTERS, HOST], None), NO_PING: ([*ROUTERS, NO_PING], None)},
@@ -159,7 +235,8 @@ SCENARIOS = {
 
 
 def main() -> int:
-    if os.geteuid():
+    sys.stdout.reconfigure(errors="replace")         # konsola Windowsa nie zna polskich liter
+    if not WINDOWS and os.geteuid():
         print("Wirtualną kartę może założyć tylko root: sudo python3 ci/tunnel_lab.py")
         return 2
 
@@ -178,7 +255,8 @@ def main() -> int:
     # Surowe pakiety pynmap wysyła tylko na Linuksie, gdzie indziej root niczego nie zmienia
     planned = [(arguments, privileged) for privileged in ((False, True) if LINUX else (False,))
                for arguments in SCENARIOS]
-    with tunnel(), ThreadPoolExecutor(4) as pool:
+    start_network()
+    with ThreadPoolExecutor(4) as pool:
         results = list(pool.map(check, planned))
     print(f"{sum(results)} z {len(results)} tras zgodnych z prawdą")
     return 0 if all(results) else 1

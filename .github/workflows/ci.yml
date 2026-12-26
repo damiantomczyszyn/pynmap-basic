@@ -96,9 +96,22 @@ jobs:
         if: runner.os == 'macOS'
         run: sudo "$(which python)" ci/platform_probe.py
 
-      - name: Trasa przez udawane routery (na Windowsie nie ma TUN)
+      - name: Trasa przez udawane routery (macOS)
         if: runner.os == 'macOS'
         run: sudo "$(which python)" ci/tunnel_lab.py
+
+      # Windows nie ma własnej wirtualnej karty. Wintun to sterownik twórców
+      # WireGuarda; suma kontrolna pilnuje, żeby nikt go po drodze nie podmienił.
+      - name: Trasa przez udawane routery (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 --retry-all-errors -O https://www.wintun.net/builds/wintun-0.14.1.zip
+          echo "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51 *wintun-0.14.1.zip" | sha256sum -c
+          unzip -q wintun-0.14.1.zip
+          export WINTUN_DLL="$RUNNER_TEMP\\wintun\\bin\\amd64\\wintun.dll"
+          python "$GITHUB_WORKSPACE/ci/tunnel_lab.py"
 
       - name: Testy
         run: |
