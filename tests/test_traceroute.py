@@ -214,15 +214,20 @@ def test_silent_target_is_followed_to_the_end_but_quickly():
     assert net.now - 1000 < 3.4
 
 
-def test_lost_probe_is_repeated_before_the_next_one():
-    """Pierwsza jest najważniejsza: odpowiedź na nią zdradza odległość celu."""
-    class Lossy(Routers):
-        def reply(self, probe):
-            return super().reply(probe) if probe.tryno == 2 else None
+def test_new_questions_go_before_repeats():
+    """Cel milczy i jest bliżej, niż zakładaliśmy: szybciej odezwą się routery przed nim."""
+    net = Routers({TARGET: THREE}, silent=[TARGET], one_by_one=True)
+    net.trace(first_ttl=5)
+    assert net.asked() == [5, 4, 3, 2, 1, *range(6, 31), *[5, 4, *range(6, 31)] * 2]
 
-    net = Lossy({TARGET: THREE}, one_by_one=True)
-    net.trace(first_ttl=9)
-    assert net.asked()[:6] == [9, 9, 9, 4, 4, 4]
+
+def test_every_host_gets_its_turn():
+    """Host, którego sondy giną, nie pyta częściej niż pozostałe."""
+    ips = [f"10.9.0.{n}" for n in range(1, 5)]
+    net = Routers(dict.fromkeys(ips, []), silent=ips, one_by_one=True)
+    net.trace(first_ttl=1)
+    asked = [ip for _at, ip, _ttl in net.sent]
+    assert asked == ips * (3 * MAX_TTL)
 
 
 def test_nothing_is_awaited_beyond_the_target():
@@ -347,6 +352,26 @@ def test_refused_probes_are_not_repeated():
     route = net.trace(first_ttl=10)[TARGET]
     assert _addresses(route) == THREE and route.stopped_by is Reason.HOSTUNREACH
     assert max(net.asked().count(ttl) for ttl in range(7, 11)) == 1
+
+
+def test_late_refusal_does_not_slow_down_the_rest():
+    """Hosta w swojej sieci router szuka przez ARP i dopiero po 3 s pisze, że go nie ma."""
+    gone = "10.9.0.2"
+
+    class NoSuchHost(Routers):
+        def reply(self, probe):
+            if probe.target.ip == gone and probe.ttl > 3:
+                return THREE[2], Reason.HOSTUNREACH, 62
+            return super().reply(probe)
+
+        def delay_s(self, probe):
+            return 3.0 if probe.target.ip == gone and probe.ttl > 3 else 0.01
+
+    net = NoSuchHost({TARGET: THREE, gone: THREE}, silent=[TARGET])
+    routes = net.trace()
+    assert routes[gone].stopped_by is Reason.HOSTUNREACH and _addresses(routes[gone]) == THREE
+    assert len(routes[TARGET].hops) == MAX_TTL
+    assert net.now - 1000 < 6
 
 
 @pytest.mark.parametrize("nearest_first", [True, False])

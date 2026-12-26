@@ -21,7 +21,7 @@ najwyżej raz na sekundę i odpytywany o każdy host z osobna głównie by milcz
 from __future__ import annotations
 
 import sys
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from itertools import chain
@@ -124,14 +124,13 @@ class Trace:
         self._asked: set[int] = set()
 
     def next_probe(self) -> Probe | None:
-        """Następna sonda; ponowienia mają pierwszeństwo."""
-        if self.again:
-            ttl, tryno = self.again.popleft()
-        else:
-            ttl, tryno = self._next_ttl(), 0
-            if ttl is None:
+        """Następna sonda. Najpierw każde pytanie raz, bo na nowe ktoś może odpowiedzieć od ręki."""
+        ttl, tryno = self._next_ttl(), 0
+        if ttl is None:
+            if not self.again:
                 return None
-            self._asked.add(ttl)
+            ttl, tryno = self.again.popleft()
+        self._asked.add(ttl)
         probe = Probe(self.target, self.questions, ttl, number=self.sent, tryno=tryno,
                       source=self.source, owner=self)
         self.sent += 1
@@ -260,10 +259,10 @@ class Tracer:
         self._next_send = float("-inf")
         self._outstanding: list[tuple[float, Probe]] = []      # w kolejności wysłania
         self._slowest_s = 0.0
-        self._queue: deque[Trace] = deque()
+        self._queue: OrderedDict[Trace, None] = OrderedDict()  # kto ma o co pytać, każdy raz
 
     def run(self, traces: Iterable[Trace]) -> None:
-        self._queue = deque(traces)
+        self._queue = OrderedDict.fromkeys(traces)
         everyone = list(self._queue)
         while True:
             now = clock()
@@ -281,11 +280,11 @@ class Tracer:
 
     def _send(self, now: float) -> None:
         while self._queue and max(self._next_send, self._room_at(now)) <= now:
-            trace = self._queue.popleft()
+            trace, _ = self._queue.popitem(last=False)
             probe = trace.next_probe()
             if probe is None:
                 continue                         # wróci, jeśli trzeba będzie coś ponowić
-            self._queue.append(trace)
+            self._queue[trace] = None
             self._transport.send(probe)
             self._outstanding.append((now, probe))
             self._next_send = max(self._next_send, now) + self._gap_s
@@ -321,7 +320,7 @@ class Tracer:
             del trace.waiting[ttl]
             if probe.tryno + 1 < self._tries and ttl <= trace.furthest():
                 trace.again.append((ttl, probe.tryno + 1))
-                self._queue.append(trace)
+                self._queue[trace] = None
         self._outstanding = still_waiting
 
     # -- odpowiedzi ---------------------------------------------------------
@@ -332,11 +331,13 @@ class Tracer:
         if answer.sender == trace.source:
             return                               # to nasze własne jądro, nie router
         trace.received += 1
+        if answer.error not in (None, Reason.TIMEEXCEEDED) and answer.sender != trace.target.ip:
+            # O tempie nic nie mówi: router, który szuka hosta przez ARP, odmawia po 3 s
+            trace.refuse(answer)
+            return
         self._slowest_s = max(self._slowest_s, min(answer.rtt_ms / 1000, ANSWER_TIMEOUT_S))
         if answer.sender == trace.target.ip:
             trace.reach(answer)
-        elif answer.error is not Reason.TIMEEXCEEDED:
-            trace.refuse(answer)
         else:
             trace = trace.owner(ttl)
             if trace.record(answer):
