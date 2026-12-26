@@ -481,8 +481,8 @@ sudo python3 ci/nmap_diff.py
 
 Na każdy push CI uruchamia testy na Linuksie (Python 3.10 i 3.13, zwykły
 użytkownik i root), Windowsie i macOS, porównanie z nmapem, trasy przez sztuczne
-routery (Linux i macOS), skan prawdziwych usług w kontenerach oraz kompilację
-wersji C z AddressSanitizerem.
+routery na wszystkich trzech systemach, skan prawdziwych usług w kontenerach oraz
+kompilację wersji C z AddressSanitizerem.
 
 ---
 
