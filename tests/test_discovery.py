@@ -2,8 +2,10 @@
 
 import socket
 import struct
+from unittest.mock import patch
 
 import pytest
+from platforms import raw_packets
 
 from pynmap import discovery, winsock
 from pynmap.constants import Reason, TcpFlags
@@ -25,11 +27,6 @@ from pynmap.targets import Target
 from pynmap.tcpip import build_ip_header, parse_ip_header, parse_tcp_header
 from pynmap.timing import TIMING_TEMPLATES
 from pynmap.winsock import BestRoute
-from pynmap.wire import raw_scan_available
-
-requires_raw = pytest.mark.skipif(
-    not raw_scan_available(), reason="wymaga Linuksa z CAP_NET_RAW (uruchom jako root)"
-)
 
 CEL, MY, ROUTER = "192.0.2.1", "192.0.2.254", "198.51.100.1"
 ECHO, STAMP = PingProbe(PingKind.ECHO), PingProbe(PingKind.TIMESTAMP)
@@ -53,7 +50,8 @@ def _raw_ping(*questions):
     scanner._wire = _Wire()
     scanner.opts.source_ip = MY
     target = Target(ip=CEL)
-    host = scanner._make_host(target)
+    with patch("pynmap.scan_raw.path_problem", return_value=None):       # adres jest zmyślony
+        host = scanner._make_host(target)
     for question in questions:
         assert scanner._launch(host, question, 0) is Launch.SENT
     host.ports_todo.clear()
@@ -221,6 +219,8 @@ def methods(monkeypatch):
     for cls in (ConnectPing, RawPing, ArpPing):
         monkeypatch.setattr(cls, "scan", record(cls.__name__))
     monkeypatch.setattr(discovery, "raw_scan_available", lambda: True)
+    monkeypatch.setattr(discovery, "path_problem",
+                        lambda target: "nie obsługuje IPv6" if target.is_ipv6 else None)
     monkeypatch.setattr(discovery, "get_source_address", lambda _ip: "192.168.1.5")
     monkeypatch.setattr(discovery, "ethernet_interface",
                         # rindex: jak prawdziwa funkcja, nie przyjmuje adresów IPv6
@@ -361,7 +361,7 @@ def test_connect_ping_reports_silence_as_down(silent_port):
     assert (target.up, target.up_reason) == (False, Reason.NORESPONSE)
 
 
-@requires_raw
+@raw_packets
 @pytest.mark.parametrize("question, reason", [
     (ECHO, Reason.ECHOREPLY), (STAMP, Reason.TIMESTAMPREPLY),
     (PingProbe(PingKind.ACK, 80), Reason.RESETPEER),

@@ -21,6 +21,7 @@ Linuksie robi to jądro, a na Windowsie pynmap.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import socket
@@ -32,6 +33,9 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
 from tunnel_lab import HOST, ME, NETWORK, NO_PING, NOWHERE, ROOT, WINDOWS, answer, run
+
+from pynmap.npcap import Card, _receive
+from pynmap.wire import raw_problem
 
 # Router 1 stoi w naszej sieci, więc ma z niej adres
 ROUTERS = ("198.18.0.254", None, "198.18.3.1")
@@ -65,15 +69,13 @@ def reply_to(frame: bytes, mac: bytes) -> bytes | None:
 
 
 # ---------------------------------------------------------------------------
-# Dwie karty połączone kablem: funkcja zwraca (odbierz, wyślij, adres MAC drugiej, sprzątaj)
+# Dwie karty połączone kablem
 # ---------------------------------------------------------------------------
 
-Cable = tuple[Callable[[], bytes], Callable[[bytes], object], bytes, Callable[[], None]]
+Cable = tuple[Callable[[], bytes], Callable[[bytes], object], bytes]
 
 
 def linux_cable() -> Cable:
-    remove = ("ip", "link", "delete", "pynmap0")
-    subprocess.run(remove, capture_output=True, check=False)     # po przerwanym przebiegu
     run("ip", "link", "add", "pynmap0", "type", "veth", "peer", "name", "pynmap1")
     for command in (f"address add {ME}/24 dev pynmap0", "link set pynmap1 up",
                     "link set pynmap0 up", f"route add {NETWORK} via {ROUTERS[0]}"):
@@ -87,12 +89,10 @@ def linux_cable() -> Cable:
             if address[2] != socket.PACKET_OUTGOING:             # nie nasze własne odpowiedzi
                 return frame
 
-    return receive, card.send, card.getsockname()[4], lambda: run(*remove)
+    return receive, card.send, card.getsockname()[4]
 
 
 POWERSHELL = f"""
-$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
-Get-VMSwitch | Where-Object Name -eq pynmap | Remove-VMSwitch -Force
 New-VMSwitch -Name pynmap -SwitchType Internal | Out-Null
 Add-VMNetworkAdapter -ManagementOS -SwitchName pynmap -Name pynmap1
 $ours, $theirs = 'vEthernet (pynmap)', 'vEthernet (pynmap1)'
@@ -106,6 +106,7 @@ $card = Get-NetAdapter -Name $theirs
 
 
 def powershell(script: str) -> str:
+    script = "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'\n" + script
     done = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
                           capture_output=True, text=True, errors="replace", check=False)
     if done.returncode:
@@ -114,8 +115,6 @@ def powershell(script: str) -> str:
 
 
 def windows_cable() -> Cable:
-    from pynmap.npcap import Card, _receive
-
     guid, mac = powershell(POWERSHELL).split()
     card = Card(f"NPF_{guid}", "arp or ip")
     waiting: list[bytes] = []
@@ -125,31 +124,29 @@ def windows_cable() -> Cable:
             waiting.extend(frame for _card, frame in _receive([card], 1.0))
         return waiting.pop(0)
 
-    return (receive, card.send, bytes.fromhex(mac.replace("-", "")),
-            lambda: powershell("Remove-VMSwitch -Name pynmap -Force"))
+    return receive, card.send, bytes.fromhex(mac.replace("-", ""))
 
 
-def start_network() -> Callable[[], None]:
-    """Od tej chwili sieć 198.18.0.0/16 istnieje. Zwraca funkcję, która ją usuwa."""
-    receive, send, mac, unplug = (windows_cable if WINDOWS else linux_cable)()
-    unplugged = threading.Event()
+def remove_cable() -> None:
+    """Usuwa obie karty, o ile są. Mogły zostać po przerwanym przebiegu."""
+    if WINDOWS:
+        powershell("Get-VMSwitch | Where-Object Name -eq pynmap | Remove-VMSwitch -Force")
+    else:
+        subprocess.run(["ip", "link", "delete", "pynmap0"], capture_output=True, check=False)
+
+
+def start_network() -> None:
+    """Od tej chwili sieć 198.18.0.0/16 istnieje."""
+    receive, send, mac = (windows_cable if WINDOWS else linux_cable)()
 
     def serve() -> None:
-        try:
-            while not unplugged.is_set():
+        with contextlib.suppress(OSError):           # remove_cable() zabrało nam kartę
+            while True:
                 reply = reply_to(receive(), mac)
                 if reply:
                     send(reply)
-        except OSError:
-            if not unplugged.is_set():
-                raise
-
-    def remove() -> None:
-        unplugged.set()
-        unplug()
 
     threading.Thread(target=serve, daemon=True).start()
-    return remove
 
 
 # ---------------------------------------------------------------------------
@@ -169,12 +166,11 @@ SCENARIOS = {
     f"-sn --disable-arp-ping {NEIGHBOUR} {NOBODY}": {NEIGHBOUR: (UP, {}, None)},
     f"-sn -PE {HOST} {NO_PING} {NOWHERE}": {HOST: (UP, {}, None)},
     f"-sn -PS22 {NO_PING}": {NO_PING: ("reset", {}, None)},
+    # własny adres: te pakiety nie wychodzą na kartę, tylko wracają pętlą lokalną
+    f"-sS -p 1 {ME}": {ME: ("localhost-response", {"1": CLOSED}, None)},
     f"-sS -p 22,80 {NEIGHBOUR} {SILENT} {HOST}": {
         NEIGHBOUR: (ARPED, {"22": CLOSED, "80": OPEN}, None), SILENT: (ARPED, ONLY_ARP, None),
         HOST: (UP, {"22": CLOSED, "80": OPEN}, None)},
-    f"-sS -p 22 -Pn --disable-arp-ping {NOBODY}": {
-        NOBODY: ("user-set", {"22": "filtered host-unreach" if WINDOWS
-                              else "filtered no-response"}, None)},
     f"-sA -p 22,80 {NEIGHBOUR}": {
         NEIGHBOUR: (ARPED, {"22": "unfiltered reset", "80": "unfiltered reset"}, None)},
     f"-sX -p 22,80 {HOST}": {
@@ -184,6 +180,9 @@ SCENARIOS = {
         NEIGHBOUR: (ARPED, {"22": CLOSED, "80": OPEN}, [NEIGHBOUR])},
     f"-sn --traceroute {HOST}": {HOST: (UP, {}, ROUTE)},
 }
+if WINDOWS:     # o adres MAC pyta tu pynmap; na Linuksie jądro, i samo decyduje, kiedy się poddać
+    SCENARIOS[f"-sS -p 22 -Pn --disable-arp-ping {NOBODY}"] = {
+        NOBODY: ("user-set", {"22": "filtered host-unreach"}, None)}
 
 
 def scan(arguments: str) -> dict[str, tuple[str, dict[str, str], list[str | None] | None]]:
@@ -208,6 +207,9 @@ def main() -> int:
     if not WINDOWS and os.geteuid():
         print("Wirtualne karty może założyć tylko root: sudo python3 ci/ethernet_lab.py")
         return 2
+    if raw_problem():
+        print(f"Nie ma czego sprawdzać: {raw_problem()}")
+        return 2
 
     def check(arguments: str) -> bool:
         try:
@@ -219,12 +221,13 @@ def main() -> int:
               + ("" if right else f"\n      jest: {found}\n      ma być: {SCENARIOS[arguments]}"))
         return right
 
-    remove_network = start_network()
+    remove_cable()
     try:
+        start_network()
         with ThreadPoolExecutor(4) as pool:
             results = list(pool.map(check, SCENARIOS))
     finally:
-        remove_network()
+        remove_cable()
     print(f"{sum(results)} z {len(results)} skanów zgodnych z prawdą")
     return 0 if all(results) else 1
 

@@ -126,7 +126,7 @@ jobs:
       # bierze go CI Scapy. 0.96 to ostatnia darmowa wersja, która instaluje się
       # bez klikania; suma kontrolna pilnuje, żeby nikt jej nie podmienił.
       - name: Instalacja Npcapa
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
         timeout-minutes: 5
         run: |
           $installer = "$env:RUNNER_TEMP\npcap-0.96.exe"

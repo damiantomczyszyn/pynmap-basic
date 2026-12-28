@@ -11,6 +11,7 @@ import struct
 import sys
 
 import pytest
+from platforms import LINUX, linux_raw_packets, raw_packets
 
 from pynmap import route_probes as module
 from pynmap.constants import PortState, Protocol, Reason, ScanType, TcpFlags
@@ -38,7 +39,6 @@ from pynmap.tcpip import (
 from pynmap.trace import PacketTrace
 from pynmap.traceroute import choose_questions
 from pynmap.udp_payloads import payloads_for
-from pynmap.wire import raw_scan_available
 
 TARGET, ROUTER, ME = "192.0.2.1", "198.51.100.1", "192.0.2.254"
 SYN, ACK = TcpFlags.SYN, TcpFlags.ACK
@@ -47,7 +47,6 @@ QUESTIONS = [
     Question("tcp", 81), Question("tcp", 80, ACK), Question("udp", 53), Question("udp", 40125),
     ECHO, TIMESTAMP,
 ]
-LINUX = sys.platform.startswith("linux")
 
 
 # ---------------------------------------------------------------------------
@@ -206,7 +205,7 @@ def test_packet_that_could_not_be_sent_is_like_a_lost_one(raw, error, capsys):
     assert not raw._wire.packets and not capsys.readouterr().err
 
 
-@pytest.mark.skipif(not raw_scan_available(), reason="wymaga Linuksa z CAP_NET_RAW")
+@raw_packets
 @pytest.mark.parametrize("question", [ECHO, TIMESTAMP, Question("tcp", 0), Question("udp", 0)],
                          ids=str)
 def test_real_packets_on_loopback(question, closed_port):
@@ -222,7 +221,8 @@ def test_real_packets_on_loopback(question, closed_port):
     finally:
         transport.close()
     answer, = answers
-    assert (answer.probe, answer.sender, answer.ttl) == (probe, "127.0.0.2", 64)
+    assert (answer.probe, answer.sender) == (probe, "127.0.0.2")
+    assert answer.ttl == (64 if LINUX else 128)
     assert 0 < answer.rtt_ms < 1000
     assert [line[:4] for line in lines] == ["SENT", "RCVD"]
 
@@ -279,7 +279,7 @@ def test_echo_without_privileges():
     assert answer.ttl in (64, 128) and answer.rtt_ms < 1000
 
 
-@pytest.mark.skipif(not raw_scan_available(), reason="wymaga Linuksa z CAP_NET_RAW")
+@linux_raw_packets
 def test_echo_the_bsd_way(monkeypatch):
     """Na macOS gniazdo ICMP oddaje pakiety z nagłówkiem IP, jak u nas gniazdo surowe."""
     def open_raw(probe, _question):

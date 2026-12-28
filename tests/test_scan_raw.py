@@ -2,8 +2,8 @@
 Testy skanów surowymi pakietami: rozpoznawanie odpowiedzi, błędy wysyłki
 i skany prawdziwych portów na pętli lokalnej. Tempo: test_engine.py.
 
-Testy wymagające surowych socketów są pomijane bez CAP_NET_RAW, żeby
-`pytest` przechodził też na zwykłym koncie użytkownika.
+Testy wymagające surowych pakietów są pomijane tam, gdzie nie da się ich
+wysłać, żeby `pytest` przechodził też na zwykłym koncie użytkownika.
 """
 
 import errno
@@ -11,8 +11,10 @@ import random
 import socket
 import struct
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
+from platforms import LINUX, linux_raw_packets, raw_packets
 
 from pynmap.constants import PortState, Reason, ScanType, TcpFlags
 from pynmap.engine import Launch, ScanOptions
@@ -26,11 +28,6 @@ from pynmap.tcpip import (
     parse_tcp_header,
 )
 from pynmap.timing import TIMING_TEMPLATES
-from pynmap.wire import raw_scan_available
-
-requires_raw = pytest.mark.skipif(
-    not raw_scan_available(), reason="wymaga Linuksa z CAP_NET_RAW (uruchom jako root)"
-)
 
 CEL, MY, ROUTER = "192.0.2.1", "192.0.2.254", "198.51.100.1"
 SYN, ACK, RST = TcpFlags.SYN, TcpFlags.ACK, TcpFlags.RST
@@ -69,7 +66,8 @@ def _scanner(ports=(80,), error=None, ip=CEL, **options):
     scanner = RawScanner(_opts(ports, **options))
     scanner._wire = _Wire(error)
     scanner.opts.source_ip = MY
-    host = scanner._make_host(Target(ip=ip))
+    with patch("pynmap.scan_raw.path_problem", return_value=None):       # adres jest zmyślony
+        host = scanner._make_host(Target(ip=ip))
     return scanner, host
 
 
@@ -358,21 +356,23 @@ def test_scanflags_change_the_probe_but_not_the_meaning():
     assert host.portlist.get(80).state is OPEN
 
 
-@requires_raw
+@raw_packets
 @pytest.mark.parametrize(
     "scan_type, on_open, on_closed",
     [
         (ScanType.ACK, UNFILTERED, UNFILTERED),
-        (ScanType.WINDOW, CLOSED, CLOSED),          # Linux zeruje okno w RST
+        (ScanType.WINDOW, CLOSED, CLOSED),          # Linux i Windows zerują okno w RST
         (ScanType.FIN, OPEN_FILTERED, CLOSED),
         (ScanType.NULL, OPEN_FILTERED, CLOSED),
         (ScanType.XMAS, OPEN_FILTERED, CLOSED),
         (ScanType.MAIMON, CLOSED, CLOSED),
     ],
 )
-def test_scan_types_against_the_real_linux_stack(
+def test_scan_types_against_the_real_stack(
     scan_type, on_open, on_closed, listener, closed_port
 ):
+    if not LINUX and on_open is OPEN_FILTERED:
+        on_open = CLOSED                            # Windows odmawia także z otwartego portu
     opts = _opts([listener, closed_port], scan_type=scan_type)
     report = raw_scan([Target(ip="127.0.0.1")], opts)[0]
     assert report.portlist.get(listener).state is on_open
@@ -504,6 +504,7 @@ def test_ipv6_and_unroutable_targets_are_skipped(monkeypatch):
     host = scanner._make_host(Target(ip="::1", family=socket.AF_INET6))
     assert "-sT" in host.skip_reason
 
+    monkeypatch.setattr("pynmap.scan_raw.path_problem", lambda _target: None)
     monkeypatch.setattr("pynmap.scan_raw.get_source_address", lambda _ip: None)
     host = scanner._make_host(Target(ip=CEL))
     assert "trasy" in host.skip_reason
@@ -514,7 +515,7 @@ def test_ipv6_and_unroutable_targets_are_skipped(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-@requires_raw
+@raw_packets
 def test_syn_scan_end_to_end(listener, closed_port, silent_port):
     report = syn_scan(
         [Target(ip="127.0.0.1")], _opts([listener, closed_port, silent_port])
@@ -526,7 +527,7 @@ def test_syn_scan_end_to_end(listener, closed_port, silent_port):
     assert report.probes_sent == 4
 
 
-@requires_raw
+@linux_raw_packets
 def test_broadcast_address_is_not_refused_by_the_kernel():
     """Bez SO_BROADCAST jądro nie wysyła pakietu, co wyglądało jak firewall celu."""
     opts = _opts([80], max_retries=0)
@@ -534,7 +535,7 @@ def test_broadcast_address_is_not_refused_by_the_kernel():
     assert report.portlist.get(80).reason is Reason.NORESPONSE
 
 
-@requires_raw
+@raw_packets
 def test_syn_scan_of_our_own_network_address():
     """
     Pakiety do własnego adresu nie wychodzą na kartę sieciową, tylko wracają
@@ -552,7 +553,7 @@ def test_syn_scan_of_our_own_network_address():
     assert report.portlist.get(closed).state is PortState.CLOSED
 
 
-@requires_raw
+@raw_packets
 def test_syn_scan_of_a_port_equal_to_the_source_port(closed_port):
     """`pynmap -sS -p X -g X 127.0.0.1` — port jest zamknięty i tak ma wyjść."""
     opts = _opts([closed_port], source_port=closed_port)
@@ -560,7 +561,7 @@ def test_syn_scan_of_a_port_equal_to_the_source_port(closed_port):
     assert report.portlist.get(closed_port).state is PortState.CLOSED
 
 
-@requires_raw
+@raw_packets
 def test_syn_scan_reports_skipped_targets_in_order(listener):
     targets = [Target(ip="::1", family=socket.AF_INET6), Target(ip="127.0.0.1")]
     reports = syn_scan(targets, _opts([listener]))

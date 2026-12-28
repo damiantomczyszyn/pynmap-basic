@@ -261,7 +261,8 @@ def main() -> int:
               + ("" if right else f"\n      jest: {found}\n      ma być: {SCENARIOS[arguments]}"))
         return right
 
-    # Surowe pakiety pynmap wysyła tylko na Linuksie, gdzie indziej root niczego nie zmienia
+    # Npcap nie obsługuje tuneli, a macOS surowych skanów, więc poza Linuksem
+    # administrator widzi to samo co zwykły użytkownik
     planned = [(arguments, privileged) for privileged in ((False, True) if LINUX else (False,))
                for arguments in SCENARIOS]
     start_network()

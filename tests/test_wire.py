@@ -1,7 +1,8 @@
 """
 Testy „kabla”: czy surowe pakiety wychodzą, wracają i czy cudze zostają za drzwiami.
 
-Wymagają CAP_NET_RAW; bez niego są pomijane. Npcap ma osobny plik, test_npcap.py.
+Na Linuksie wymagają CAP_NET_RAW, a na Windowsie zainstalowanego Npcapa; bez tego są
+pomijane. Obsługę Npcapa na sztucznej bibliotece sprawdza test_npcap.py.
 """
 
 import contextlib
@@ -9,6 +10,7 @@ import socket
 import sys
 
 import pytest
+from platforms import linux_raw_packets, raw_packets
 
 from pynmap import wire as module
 from pynmap.bpf import accept_only_ports
@@ -21,21 +23,8 @@ from pynmap.tcpip import (
     parse_ip_header,
     parse_tcp_header,
 )
-from pynmap.wire import (
-    RawSocketError,
-    ethernet_interface,
-    local_interface,
-    open_wire,
-    raw_scan_available,
-)
+from pynmap.wire import RawSocketError, ethernet_interface, local_interface, open_wire
 
-requires_raw = pytest.mark.skipif(
-    not raw_scan_available(), reason="wymaga surowych pakietów (na Linuksie: uruchom jako root)"
-)
-only_linux = pytest.mark.skipif(
-    not sys.platform.startswith("linux") or not raw_scan_available(),
-    reason="wymaga Linuksa z CAP_NET_RAW (uruchom jako root)",
-)
 LOCAL = "127.0.0.1"
 
 
@@ -58,7 +47,7 @@ def receive(wire, matching, timeout_s=2.0):
     return None
 
 
-@requires_raw
+@raw_packets
 def test_segment_goes_out_and_the_answer_comes_back(wire, listener, closed_port):
     for port, flags in ((listener, TcpFlags.SYN | TcpFlags.ACK),
                         (closed_port, TcpFlags.RST | TcpFlags.ACK)):
@@ -69,7 +58,7 @@ def test_segment_goes_out_and_the_answer_comes_back(wire, listener, closed_port)
         assert (tcp.dport, tcp.flags, tcp.ack) == (40007, flags, 1001)
 
 
-@requires_raw
+@raw_packets
 def test_only_wanted_icmp_types_come_back(wire):
     """Na pętli lokalnej widać i pytanie (typ 8), i odpowiedź (typ 0). Pytania nie chcemy."""
     wire.send(build_icmp_query(LOCAL, LOCAL, 8, 7777), LOCAL)
@@ -80,7 +69,7 @@ def test_only_wanted_icmp_types_come_back(wire):
     assert set(seen) <= {0, 3}
 
 
-@requires_raw
+@raw_packets
 def test_conversations_of_other_programs_stay_out(wire, listener):
     with socket.create_connection((LOCAL, listener)) as client:
         ours = client.getsockname()[1]
@@ -88,7 +77,7 @@ def test_conversations_of_other_programs_stay_out(wire, listener):
             parse_tcp_header(body).sport, parse_tcp_header(body).dport), timeout_s=0.2) is None
 
 
-@only_linux
+@linux_raw_packets
 def test_kernel_filter_lets_through_only_our_ports(listener):
     """
     Filtr działa w jądrze, więc jego błąd wyglądałby jak cisza ze wszystkich
@@ -108,7 +97,7 @@ def test_kernel_filter_lets_through_only_our_ports(listener):
     assert ports == {listener}
 
 
-@only_linux
+@linux_raw_packets
 def test_nothing_stays_open_when_the_system_refuses_halfway(monkeypatch):
     """Zabrakło deskryptorów na trzeci socket: dwa pierwsze trzeba oddać."""
     opened = []
@@ -185,6 +174,7 @@ def test_only_ethernet_has_neighbours(tmp_path, monkeypatch, kind, flags, ethern
         (tmp_path / "eth7").mkdir()
         (tmp_path / "eth7" / "type").write_text(f"{kind}\n")
         (tmp_path / "eth7" / "flags").write_text(f"{flags}\n")
+    monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(module, "_NETWORK_CARDS", tmp_path)
     monkeypatch.setattr(module, "local_interface", lambda _ip: "eth7")
     module._is_ethernet.cache_clear()
