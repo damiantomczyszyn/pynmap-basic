@@ -117,6 +117,10 @@ _ERRNO_MAP.update(
     }
 )
 
+# Po tych kodach wiadomo, że odpowiedział sam cel, a nie ktoś po drodze
+ANSWERED = frozenset(
+    code for code, (state, _reason) in _ERRNO_MAP.items() if state is not PortState.FILTERED)
+
 # Kody "connect() w toku". EAGAIN (== EWOULDBLOCK) należy tylko tutaj, nigdy
 # do tabeli stanów: nmap też nie przypisuje mu stanu portu, a na Windowsie to
 # zwykły kod każdego nieblokującego connect(), więc wpis w tabeli oznaczałby

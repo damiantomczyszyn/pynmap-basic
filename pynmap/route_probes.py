@@ -14,7 +14,6 @@ zależy od systemu i uprawnień:
 
 from __future__ import annotations
 
-import errno
 import itertools
 import os
 import queue
@@ -26,6 +25,7 @@ from dataclasses import dataclass, field
 
 from .constants import Reason, TcpFlags
 from .engine import ScanOptions, clock, pick_source_port
+from .scan_connect import ANSWERED
 from .scan_udp import read_datagram, read_icmp_error, want_icmp_details
 from .targets import Target
 from .tcpip import (
@@ -57,7 +57,6 @@ _SOURCE_PORTS = 128
 
 _ECHO_REPLY, _TIME_EXCEEDED, _TIMESTAMP_REPLY = 0, 11, 14
 _ICMPV6_ECHO = 128
-_REFUSED = {errno.ECONNREFUSED, 10061}              # 10061: to samo na Windowsie
 _LINGER_RST = struct.pack("hh" if sys.platform == "win32" else "ii", 1, 0)
 
 
@@ -261,7 +260,7 @@ def ask(probe: Probe, question: Question, source_ip: str | None = None) -> Answe
         started = clock()
         code, ttl = sock.connect_ex((probe.target.ip, question.port or 0)), None
         if question.protocol == "tcp":
-            answered = code == 0 or code in _REFUSED
+            answered = code in ANSWERED
         else:
             payloads = [build_icmp_message(_ICMPV6_ECHO if probe.target.is_ipv6 else 8, 0)] \
                 if question.protocol == "icmp" else payloads_for(question.port)

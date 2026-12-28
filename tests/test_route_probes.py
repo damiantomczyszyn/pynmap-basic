@@ -5,6 +5,7 @@ O tym, kiedy i o co pytać, są testy w test_traceroute.py. Prawdziwe routery
 (przestrzenie sieciowe Linuksa) sprawdza ci/nmap_diff.py.
 """
 
+import errno
 import random
 import socket
 import struct
@@ -242,6 +243,21 @@ def test_connect_to_open_and_closed_port(listener, closed_port):
         answer = _ask(Question("tcp", port))
         assert (answer.sender, answer.error) == ("127.0.0.1", None)
         assert 0 <= answer.rtt_ms < 1000
+
+
+@pytest.mark.parametrize("code, answered", [
+    (errno.ECONNREFUSED, True), (errno.ECONNRESET, True), (errno.EPIPE, True),
+    (10061, True), (10054, True), (10053, True),             # odmowa i zerwanie na Windowsie
+    (errno.EAGAIN, False), (errno.EHOSTUNREACH, False), (10035, False), (10060, False),
+])
+def test_target_that_hangs_up_has_answered(monkeypatch, code, answered):
+    """Cel potrafi zerwać połączenie, zanim zobaczymy, że je przyjął."""
+    class Socket(socket.socket):
+        def connect_ex(self, _address):
+            return code
+
+    monkeypatch.setattr(socket, "socket", Socket)
+    assert (_ask(Question("tcp", 80)) is not None) == answered
 
 
 def test_server_learns_at_once_that_nobody_will_talk():
