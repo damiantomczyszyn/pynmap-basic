@@ -82,7 +82,7 @@ class Offline(RawTransport):
 @pytest.fixture
 def raw(monkeypatch):
     monkeypatch.setattr(module, "open_wire", lambda *_filter: Cable())
-    return Offline(ScanOptions())
+    return Offline(ScanOptions(), [Target(TARGET)])
 
 
 def _ip(source, protocol, body, ttl=60, target=ME):
@@ -213,10 +213,10 @@ def test_real_packets_on_loopback(question, closed_port):
     """Pakiet do 127.0.0.2 wraca od jądra, więc widać go od budowy po odbiór."""
     if question.port == 0:
         question = Question(question.protocol, closed_port)
-    lines = []
-    transport = RawTransport(ScanOptions(trace=PacketTrace(lines.append)))
+    lines, target = [], Target("127.0.0.2")
+    transport = RawTransport(ScanOptions(trace=PacketTrace(lines.append)), [target])
     try:
-        probe = Probe(Target("127.0.0.2"), (question,), 9, source="127.0.0.1")
+        probe = Probe(target, (question,), 9, source="127.0.0.1")
         transport.send(probe)
         answers = transport.wait(1) or transport.wait(1)
     finally:

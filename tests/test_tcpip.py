@@ -269,6 +269,15 @@ def test_get_source_address_for_loopback():
     assert get_source_address("127.0.0.1") == "127.0.0.1"
 
 
+def test_kernel_without_ipv6_means_no_route(monkeypatch):
+    """`pynmap ::1` kończyło się tam tracebackiem."""
+    def refuse(*_args):
+        raise OSError(97, "Address family not supported by protocol")
+
+    monkeypatch.setattr("pynmap.tcpip.socket.socket", refuse)
+    assert get_source_address("::1") is None
+
+
 def test_get_source_address_for_broadcast():
     """
     Każde /24 kończy się adresem rozgłoszeniowym. Bez SO_BROADCAST connect()

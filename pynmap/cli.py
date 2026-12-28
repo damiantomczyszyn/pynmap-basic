@@ -437,7 +437,8 @@ def scan_types(args: argparse.Namespace) -> list[ScanType]:
     """
     Zamówione skany w kolejności wykonania, jak w nmapie: surowe TCP, UDP, -sT.
 
-    Bez podanego typu: -sS, jeśli tylko się da, a inaczej -sT.
+    Bez podanego typu: -sS, jeśli tylko się da, a inaczej -sT (patrz też
+    connect_fallback w ScanOptions).
     """
     tcp = args.scan_type
     if tcp is None and not args.udp_scan:
@@ -584,7 +585,10 @@ def build_scans(
     scans = []
     for scan_type in types:
         if ports[scan_type.protocol]:
-            scans.append(replace(opts, scan_type=scan_type, ports=ports[scan_type.protocol]))
+            scans.append(replace(
+                opts, scan_type=scan_type, ports=ports[scan_type.protocol],
+                connect_fallback=scan_type.is_raw and not args.scan_type and args.scanflags is None,
+            ))
         else:
             print(f"pynmap: pomijam {scan_type.option}, bo nie podano portów "
                   f"{scan_type.protocol.value.upper()}", file=sys.stderr)

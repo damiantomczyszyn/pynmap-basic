@@ -63,7 +63,7 @@ from .tcpip import (
 )
 from .timing import ScanPerformanceVars
 from .trace import RECEIVED, SENT
-from .wire import RawSocketError, Wire, open_wire
+from .wire import RawSocketError, Wire, open_wire, path_problem
 
 
 @dataclass(frozen=True)
@@ -135,11 +135,11 @@ class RawScanner(UltraScan):
 
     # -- cykl życia ---------------------------------------------------------
 
-    def open(self) -> None:
+    def open(self, targets: list[Target]) -> None:
         """Rzuca RawSocketError, gdy tu nie da się wysyłać surowych pakietów."""
         ports = self.source_port, self.source_port + 2 * _TRIES_PER_PORT_RANGE - 1
         try:
-            self._wire = open_wire((socket.IPPROTO_TCP,), ports, self.icmp_types)
+            self._wire = open_wire(targets, (socket.IPPROTO_TCP,), ports, self.icmp_types)
         except RawSocketError as exc:
             raise RawSocketError(
                 f"{self.opts.scan_type.option} nie zadziała, bo {exc}") from exc
@@ -148,7 +148,7 @@ class RawScanner(UltraScan):
         self._wire.close()
 
     def scan(self, targets: list[Target]) -> list[HostReport]:
-        self.open()
+        self.open(targets)
         try:
             return self._run([self._make_host(t) for t in targets])
         finally:
@@ -156,10 +156,9 @@ class RawScanner(UltraScan):
 
     def _make_host(self, target: Target) -> HostScanStats:
         host = super()._make_host(target)
-        if target.is_ipv6:
-            self._skip_host(
-                host, f"{self.opts.scan_type.option} nie obsługuje IPv6; użyj -sT"
-            )
+        problem = path_problem(target)
+        if problem:
+            self._skip_host(host, f"{self.opts.scan_type.option} {problem}; użyj -sT")
             return host
 
         host.source_ip = self.opts.source_ip or get_source_address(target.ip)
@@ -369,7 +368,7 @@ class RawScanner(UltraScan):
 def check_raw_access(scan_type: ScanType) -> None:
     """Rzuca RawSocketError, jeśli taki skan nie ma szans się udać."""
     scanner = RawScanner(ScanOptions(scan_type=scan_type))
-    scanner.open()
+    scanner.open([])
     scanner.close()
 
 

@@ -107,7 +107,7 @@ class RawTransport:
 
     max_waiting = 1000                   # sonda zajmuje tu tylko miejsce w słowniku
 
-    def __init__(self, opts: ScanOptions):
+    def __init__(self, opts: ScanOptions, targets: list[Target]):
         self._trace = opts.trace
         self._first_port = pick_source_port()
         self._ident = int.from_bytes(os.urandom(2), "big")
@@ -115,6 +115,7 @@ class RawTransport:
         # (cel, protokół, numer z pakietu) -> sonda i chwila wysłania
         self._sent: dict[tuple[str, str, int], tuple[Probe, float]] = {}
         self._wire = open_wire(
+            targets,
             (IPPROTO_TCP, IPPROTO_UDP),
             (self._first_port, self._first_port + _SOURCE_PORTS - 1),
             (_ECHO_REPLY, 3, _TIME_EXCEEDED, _TIMESTAMP_REPLY),

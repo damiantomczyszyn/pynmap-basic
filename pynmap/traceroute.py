@@ -21,7 +21,7 @@ najwyżej raz na sekundę i odpytywany o każdy host z osobna głównie by milcz
 from __future__ import annotations
 
 import sys
-from collections import OrderedDict, defaultdict, deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from itertools import chain
@@ -45,7 +45,7 @@ from .scan_raw import OFTEN_SPOOFED, RAW_SCANS
 from .targets import Target, reverse_lookup
 from .tcpip import get_source_address
 from .udp_payloads import payloads_for
-from .wire import ethernet_interface, raw_scan_available
+from .wire import ethernet_interface, path_problem, raw_scan_available
 
 MAX_TTL = 30
 MAX_RESENDS = 2                          # jak w nmapie, chyba że --max-retries każe mniej
@@ -395,7 +395,7 @@ def choose_questions(
         if raw and tcp_scan and tcp_scan.scan_type is ScanType.CONNECT:
             found.reverse()                      # connect() to ostateczność, jak w nmapie
 
-    if sys.platform.startswith("linux"):
+    if raw or sys.platform.startswith("linux"):
         # Bez uprawnień do ICMP zostaje datagram na port, na którym nikt nie słucha
         last_resort = ECHO if raw or can_ping_without_privileges() \
             else Question("udp", _UNUSED_UDP_PORT)
@@ -423,7 +423,7 @@ def _from_ping(ping: PingProbe) -> Question:
 def traceroute(reports: list[HostReport], opts: ScanOptions, options: TraceOptions) -> None:
     """Dopisuje do raportów trasy (HostReport.route). Własne adresy mają pustą."""
     raw = raw_scan_available()
-    waiting: dict[type, list[tuple[HostReport, Trace]]] = defaultdict(list)
+    waiting: dict[bool, list[tuple[HostReport, Trace]]] = {True: [], False: []}
     for report in reports:
         target, report.route = report.target, Route(None, [])
         own_address = get_source_address(target.ip)
@@ -442,18 +442,22 @@ def traceroute(reports: list[HostReport], opts: ScanOptions, options: TraceOptio
             if problem not in report.notes:
                 report.notes.append(problem)
             continue
-        by_raw = raw and not target.is_ipv6
+        by_raw = raw and not path_problem(target)
         questions, ttl = choose_questions(report, options.scans, by_raw)
         first_ttl = distance(ttl) if ttl and distance(ttl) <= MAX_TTL else options.first_ttl
         trace = Trace(target, opts.source_ip or own_address, questions, first_ttl)
-        waiting[RawTransport if by_raw else ThreadTransport].append((report, trace))
+        waiting[by_raw].append((report, trace))
 
     traced = [pair for pairs in waiting.values() for pair in pairs]
     try:
-        for make_transport, pairs in waiting.items():
-            transport = make_transport(opts)
+        for by_raw, pairs in waiting.items():
+            if not pairs:
+                continue
+            traces = [trace for _report, trace in pairs]
+            transport = RawTransport(opts, [trace.target for trace in traces]) if by_raw \
+                else ThreadTransport(opts)
             try:
-                Tracer(transport, opts, options).run(trace for _report, trace in pairs)
+                Tracer(transport, opts, options).run(traces)
             finally:
                 transport.close()
     finally:                                     # także po Ctrl+C: pokażemy, co już wiadomo

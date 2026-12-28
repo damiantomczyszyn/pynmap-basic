@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import islice
 from typing import TYPE_CHECKING
 
@@ -31,6 +31,7 @@ from .scan_connect import connect_scan
 from .scan_raw import raw_scan
 from .scan_udp import udp_scan
 from .targets import Target, reverse_lookup
+from .wire import path_problem
 
 if TYPE_CHECKING:
     from .script_engine import ScriptOptions
@@ -142,13 +143,11 @@ def _examine(targets: list[Target], opts: ScanOptions, plan: Plan) -> Iterator[H
 
     interrupted: BaseException | None = None
     for opts in plan.scans:                     # następne etapy wezmą opcje ostatniego skanu
-        scan = {ScanType.CONNECT: connect_scan, ScanType.UDP: udp_scan}.get(
-            opts.scan_type, raw_scan
-        )
         left = [t for t in targets if id(t) not in reports or not reports[id(t)].timed_out]
         plan.progress.begin(SCAN_STAGES[opts.scan_type], len(left))
         try:
-            collect(scan(left, opts))
+            for results in _scan_ports(left, opts):
+                collect(results)
         except ScanInterrupted as exc:
             # Ctrl+C: oddajemy to, co już wiadomo, i dopiero potem kończymy
             interrupted = exc
@@ -163,6 +162,22 @@ def _examine(targets: list[Target], opts: ScanOptions, plan: Plan) -> Iterator[H
     yield from (reports[id(target)] for target in targets if id(target) in reports)
     if interrupted:
         raise interrupted
+
+
+def _scan_ports(targets: list[Target], opts: ScanOptions) -> Iterator[list[HostReport]]:
+    """Jeden skan portów. Przy domyślnym typie część celów może dostać -sT zamiast -sS."""
+    problems = {id(t): path_problem(t) for t in targets} if opts.connect_fallback else {}
+    usual = [target for target in targets if not problems.get(id(target))]
+    scan = {ScanType.CONNECT: connect_scan, ScanType.UDP: udp_scan}.get(opts.scan_type, raw_scan)
+    if usual:
+        yield scan(usual, opts)
+    if len(usual) < len(targets):
+        others = [target for target in targets if problems.get(id(target))]
+        reports = connect_scan(others, replace(opts))
+        for report in reports:
+            problem = problems[id(report.target)]
+            report.notes.append(f"{opts.scan_type.option} {problem}, więc użyto -sT")
+        yield reports
 
 
 def _ask_more(reports: list[HostReport], opts: ScanOptions, plan: Plan) -> None:

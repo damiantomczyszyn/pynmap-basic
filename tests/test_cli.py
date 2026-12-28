@@ -345,6 +345,14 @@ def test_default_scan_type_depends_on_privileges(monkeypatch, available, scan_ty
     assert _opts().scan_type is scan_type
 
 
+@pytest.mark.parametrize("options, allowed", [
+    ((), True), (("-sS",), False), (("--scanflags", "FIN"), False), (("-sT",), False),
+])
+def test_only_the_default_scan_may_turn_into_connect(privileged, options, allowed):
+    """Wybrany typ i własne flagi zostają: connect() po cichu zrobiłby co innego."""
+    assert _opts(*options).connect_fallback is allowed
+
+
 @pytest.mark.parametrize("text, flags", [
     ("SYNFIN", TcpFlags.SYN | TcpFlags.FIN), ("urgPSH", TcpFlags.URG | TcpFlags.PSH),
     ("9", TcpFlags.PSH | TcpFlags.FIN), ("0x12", TcpFlags.SYN | TcpFlags.ACK), ("0", TcpFlags(0)),

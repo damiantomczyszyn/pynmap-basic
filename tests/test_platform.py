@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from pynmap import npcap
 from pynmap.constants import WINDOWS_MAX_SOCKETS, PortState, Reason
 from pynmap.engine import ScanOptions
 from pynmap.scan_connect import connect_scan
@@ -56,14 +57,16 @@ def as_platform(monkeypatch):
 
 @pytest.mark.parametrize("platform, tool", [("win32", "Npcap"), ("darwin", "/dev/bpf"),
                                             ("freebsd14", "/dev/bpf")])
-def test_no_privilege_helps_outside_linux(as_platform, platform, tool):
+def test_no_privilege_helps_outside_linux(as_platform, monkeypatch, platform, tool):
     """
     Zmierzone w CI: macOS nie przekazuje surowym socketom żadnego segmentu
     TCP, także rootowi, więc `sudo pynmap -sS` pokazywał wszystkie porty jako
-    filtered. Windows blokuje samą wysyłkę. Rada "uruchom jako root" jest na
-    obu bezużyteczna, a skan musi odmówić, zanim cokolwiek wyśle.
+    filtered. Windows bez Npcapa blokuje samą wysyłkę. Rada "uruchom jako root"
+    jest na obu bezużyteczna, a skan musi odmówić, zanim cokolwiek wyśle.
     """
     as_platform(platform)
+    monkeypatch.setattr(npcap, "_library", lambda: None)
+    npcap.npcap_problem.cache_clear()
     problem = raw_problem()
     assert "setcap" not in problem
     assert "sudo" not in problem
@@ -73,6 +76,7 @@ def test_no_privilege_helps_outside_linux(as_platform, platform, tool):
     assert raw_scan_available() is False
     with pytest.raises(RawSocketError, match=f"-sS nie zadziała, bo .*{tool}"):
         syn_scan([Target(ip="127.0.0.1")], ScanOptions(ports=[80]))
+    npcap.npcap_problem.cache_clear()
 
 
 def test_root_without_the_capability_gets_a_connect_scan(monkeypatch):

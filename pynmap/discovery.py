@@ -48,7 +48,14 @@ from .targets import Target
 from .tcpip import build_icmp_query, get_source_address, random_seq
 from .trace import RECEIVED, SENT
 from .winsock import arp_lookup_all, best_route
-from .wire import ETH_P_ARP, ArpWire, ethernet_interface, open_arp, raw_scan_available
+from .wire import (
+    ETH_P_ARP,
+    ArpWire,
+    ethernet_interface,
+    open_arp,
+    path_problem,
+    raw_scan_available,
+)
 
 
 class PingKind(str, Enum):
@@ -382,7 +389,7 @@ def discover(
         if not ping or own_address:
             target.up = True
             target.up_reason = Reason.LOCALHOST if ping else Reason.USERSET
-        elif target.is_ipv6 or not raw:
+        elif not raw or path_problem(target):
             by_connect.append(target)
         else:
             by_raw.append(target)

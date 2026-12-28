@@ -406,15 +406,15 @@ def get_source_address(dst_ip: str) -> str | None:
     czytając tablicę routingu — tu wystarczy to.
     """
     family = socket.AF_INET6 if ":" in dst_ip else socket.AF_INET
-    with socket.socket(family, socket.SOCK_DGRAM) as probe:
-        # bez tego jądro odmawia dla adresu rozgłoszeniowego, a każde /24
-        # kończy się takim (EACCES to nie "brak trasy")
-        probe.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        try:
+    try:
+        with socket.socket(family, socket.SOCK_DGRAM) as probe:
+            # bez tego jądro odmawia dla adresu rozgłoszeniowego, a każde /24
+            # kończy się takim (EACCES to nie "brak trasy")
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
             probe.connect((dst_ip, 9))
             return probe.getsockname()[0]
-        except OSError:
-            return None
+    except OSError:
+        return None                      # także wtedy, gdy jądro nie zna IPv6
 
 
 def random_seq() -> int:

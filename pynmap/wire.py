@@ -5,7 +5,7 @@ Skanery (scan_raw.py, discovery.py, route_probes.py) same budują pakiety i same
 rozumieją odpowiedzi. Stąd dostają tylko „kabel”, bo każdy system ma własny:
 
     Linux     surowe sockety dla pakietów IP, AF_PACKET dla ramek ARP
-    Windows   jeszcze brak: trzeba sterownika Npcap
+    Windows   sterownik Npcap (npcap.py)
     macOS     jeszcze brak: trzeba czytać /dev/bpf
 
 nmap ma to samo podzielone między libdnet (wysyłka) i libpcap (odbiór).
@@ -18,11 +18,13 @@ import select
 import selectors
 import socket
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Protocol
 
 from .bpf import accept_only_icmp_types, accept_only_ports
+from .targets import Target
+from .winsock import NetworkCard, best_route, network_card
 
 ETH_P_ARP = 0x0806
 
@@ -65,17 +67,17 @@ def raw_problem() -> str | None:
     """
     Dlaczego ten proces nie może wysyłać surowych pakietów; None, gdy może.
 
-    Tylko na Linuksie brakuje uprawnień. Gdzie indziej surowe sockety nie
-    wystarczą nikomu, więc rada "uruchom jako root" prowadziłaby w ślepy
-    zaułek albo, jak na macOS, do skanu, w którym każdy port jest filtered.
+    Poza Linuksem surowe sockety nie wystarczą nikomu, więc rada "uruchom jako
+    root" prowadziłaby w ślepy zaułek albo, jak na macOS, do skanu, w którym
+    każdy port jest filtered.
     """
+    problem = None
     if sys.platform == "win32":
-        reason = (
-            "Windows blokuje wysyłanie segmentów TCP przez surowe sockety "
-            "(od XP SP2), także Administratorowi. nmap używa tu sterownika Npcap."
-        )
+        from .npcap import npcap_problem
+
+        problem = npcap_problem()
     elif not sys.platform.startswith("linux"):
-        reason = (
+        problem = (
             "jądro macOS i systemów BSD nie przekazuje odebranych segmentów TCP "
             "surowym socketom, także rootowi, więc skaner nie zobaczyłby żadnej "
             "odpowiedzi. nmap czyta tu pakiety przez /dev/bpf."
@@ -86,14 +88,12 @@ def raw_problem() -> str | None:
         try:
             socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP).close()
         except OSError:
-            return (
+            problem = (
                 "brakuje uprawnień do surowych socketów (CAP_NET_RAW). "
                 "Uruchom jako root albo nadaj uprawnienie: "
-                "sudo setcap cap_net_raw+ep \"$(readlink -f \"$(which python3)\")\". "
-                "Bez nich działa -sT (connect scan)."
+                "sudo setcap cap_net_raw+ep \"$(readlink -f \"$(which python3)\")\"."
             )
-        return None
-    return f"{reason} Użyj -sT (connect scan), który na tym systemie działa normalnie."
+    return problem and f"{problem} Bez tego działa -sT (connect scan)."
 
 
 def raw_scan_available() -> bool:
@@ -101,27 +101,53 @@ def raw_scan_available() -> bool:
     return raw_problem() is None
 
 
+def path_problem(target: Target) -> str | None:
+    """
+    Dlaczego surowy pakiet nie dojdzie do tego celu, choć do innych dochodzi.
+
+    Odpowiedź jest dalszym ciągiem zdania "-sS ...". None, gdy dojdzie.
+    """
+    if target.is_ipv6:
+        return "nie obsługuje IPv6"
+    if sys.platform == "win32":
+        from . import npcap
+
+        return npcap.path_problem(target.ip)
+    return None
+
+
 def open_wire(
-    protocols: tuple[int, ...], ports: tuple[int, int], icmp_types: tuple[int, ...]
+    targets: Iterable[Target], protocols: tuple[int, ...], ports: tuple[int, int],
+    icmp_types: tuple[int, ...],
 ) -> Wire:
     """
-    Kabel, z którego wychodzi tylko to, co może nas dotyczyć.
+    Kabel do podanych celów, z którego wychodzi tylko to, co może nas dotyczyć.
 
-    To pakiety podanych protokołów na nasze porty (od, do włącznie) i podane
-    typy ICMP. Filtr jest tylko dla szybkości, więc skaner i tak sprawdza
-    każdy pakiet.
+    To pakiety wymienionych protokołów na nasze porty (od, do włącznie)
+    i wymienione typy ICMP. Filtr jest tylko dla szybkości, więc skaner i tak
+    sprawdza każdy pakiet. Cele, dla których path_problem() widzi przeszkodę,
+    są pomijane.
     """
     problem = raw_problem()
     if problem:
         raise RawSocketError(problem)
     try:
+        if sys.platform == "win32":
+            from .npcap import NpcapWire
+
+            reachable = [target for target in targets if not path_problem(target)]
+            return NpcapWire(reachable, protocols, ports, icmp_types)
         return RawSockets(protocols, ports, icmp_types)
     except OSError as exc:
-        raise RawSocketError(f"nie udało się otworzyć surowych socketów: {exc}") from exc
+        raise RawSocketError(f"nie udało się otworzyć karty sieciowej: {exc}") from exc
 
 
-def open_arp(interface: str) -> ArpWire:
+def open_arp(interface: str | NetworkCard) -> ArpWire:
     """Kabel do karty, którą wskazał ethernet_interface()."""
+    if sys.platform == "win32":
+        from .npcap import NpcapArp
+
+        return NpcapArp(interface)
     return ArpSocket(interface)
 
 
@@ -214,7 +240,7 @@ class ArpSocket:
 # ---------------------------------------------------------------------------
 
 
-def ethernet_interface(ip: str) -> str | None:
+def ethernet_interface(ip: str) -> str | NetworkCard | None:
     """
     Karta ethernetowa, przez którą adres IPv4 jest osiągalny bez routera.
 
@@ -222,6 +248,10 @@ def ethernet_interface(ip: str) -> str | None:
     adresów MAC, a za nim może być i dziesięć routerów. None znaczy też "nie
     wiadomo".
     """
+    if sys.platform == "win32":
+        route = best_route(ip)
+        card = network_card(route.card) if route and route.direct else None
+        return card if card and card.is_ethernet else None
     interface = local_interface(ip)
     return interface if interface and _is_ethernet(interface) else None
 

@@ -13,6 +13,7 @@ import pytest
 from pynmap import wire as module
 from pynmap.bpf import accept_only_ports
 from pynmap.constants import TcpFlags
+from pynmap.targets import Target
 from pynmap.tcpip import (
     build_icmp_query,
     build_tcp_probe,
@@ -41,7 +42,8 @@ LOCAL = "127.0.0.1"
 @pytest.fixture
 def wire():
     """Kabel, który przepuszcza TCP i UDP na porty 40000-40031 oraz odpowiedzi echo i błędy."""
-    opened = open_wire((socket.IPPROTO_TCP, socket.IPPROTO_UDP), (40000, 40031), (0, 3))
+    opened = open_wire(
+        [Target(LOCAL)], (socket.IPPROTO_TCP, socket.IPPROTO_UDP), (40000, 40031), (0, 3))
     yield opened
     opened.close()
 
@@ -121,7 +123,7 @@ def test_nothing_stays_open_when_the_system_refuses_halfway(monkeypatch):
     monkeypatch.setattr(module, "raw_problem", lambda: None)
     monkeypatch.setattr(module.socket, "socket", Limited)
     with pytest.raises(RawSocketError, match="Too many open files"):
-        open_wire((socket.IPPROTO_TCP,), (40000, 40031), (3,))
+        open_wire([], (socket.IPPROTO_TCP,), (40000, 40031), (3,))
     assert [sock.fileno() for sock in opened] == [-1, -1]
 
 

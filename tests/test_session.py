@@ -1,6 +1,7 @@
 """Testy przebiegu skanu: kolejność etapów, grupy hostów, przerwanie."""
 
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -231,6 +232,33 @@ def test_host_skipped_by_one_scan_keeps_the_other(two_scans):
     report, = _both()
     assert (report.host_up, report.skip_reason) == (True, "-sS nie obsługuje IPv6")
     assert [r.port for r in report.results] == [53]
+
+
+def test_default_scan_connects_where_raw_packets_cannot_go(two_scans, monkeypatch):
+    """Adresu za VPN-em -sS na Windowsie nie sięgnie, a -sT tak."""
+    calls, _outcome = two_scans
+    types = []
+
+    def connect_scan(targets, opts):
+        types.append((opts.scan_type, [target.ip for target in targets]))
+        opts.scan_type = ScanType.CONNECT        # prawdziwy connect_scan() też tak robi
+        return [HostReport(target=target) for target in targets]
+
+    monkeypatch.setattr(session, "connect_scan", connect_scan)
+    monkeypatch.setattr(session, "path_problem",
+                        lambda target: "nie działa przez VPN" if target.ip == "10.0.0.4" else None)
+    default = replace(SYN, connect_fallback=True)
+    reports = list(run(iter_targets(["10.0.0.2,4,6"]), OPTS, _plan(default, UDP, ping=False)))
+    assert [r.target.ip for r in reports] == ["10.0.0.2", "10.0.0.4", "10.0.0.6"]
+    assert [r.notes for r in reports] == [[], ["-sS nie działa przez VPN, więc użyto -sT"], []]
+    assert [call[1] for call in calls if call[0] == "syn"] == ["10.0.0.2", "10.0.0.6"]
+    assert [call[1] for call in calls if call[0] == "udp"] == ["10.0.0.2", "10.0.0.4", "10.0.0.6"]
+    assert types == [(ScanType.SYN, ["10.0.0.4"])] and default.scan_type is ScanType.SYN
+
+    # Kto poprosił o -sS wprost, dostaje odmowę od samego -sS, a nie inny skan
+    types.clear()
+    list(run(iter_targets(["10.0.0.4"]), OPTS, _plan(SYN, ping=False)))
+    assert not types and calls[-1][:2] == ("syn", "10.0.0.4")
 
 
 def test_interruption_in_the_second_scan_keeps_the_first(two_scans, monkeypatch):

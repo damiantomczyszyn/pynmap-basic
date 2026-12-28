@@ -117,6 +117,8 @@ class ScanOptions:
     """Zestaw opcji jednego uruchomienia. Odpowiednik globalnego `o` w nmapie."""
 
     scan_type: ScanType = ScanType.CONNECT
+    # typu nie wybrał użytkownik: cele, do których nie dojdzie surowy pakiet, dostaną -sT
+    connect_fallback: bool = False
     ports: list[int] = field(default_factory=list)
     timing: TimingTemplate = field(default_factory=lambda: TimingTemplate(3, "normal"))
     max_retries: int | None = None

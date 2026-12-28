@@ -707,7 +707,7 @@ def lab(monkeypatch):
 
     monkeypatch.setattr(module, "raw_scan_available", lambda: True)
     monkeypatch.setattr(module.sys, "platform", "linux")
-    monkeypatch.setattr(module, "RawTransport", lambda opts: lab.net)
+    monkeypatch.setattr(module, "RawTransport", lambda opts, targets: lab.net)
     monkeypatch.setattr(module, "crosses_no_router", lambda target: target.ip in lab.neighbours)
     monkeypatch.setattr(module, "get_source_address",
                         lambda ip: None if ip in lab.no_route else ip if ip == ME else ME)
