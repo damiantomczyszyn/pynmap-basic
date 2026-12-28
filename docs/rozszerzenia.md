@@ -44,9 +44,10 @@ hosta z osobna.
 ## 2. IPv6 w skanach surowych **[M]**
 
 Na Linuksie do wysłania SYN-a wystarczy gniazdo surowe TCP, w którym nagłówek IP
-buduje jądro. Na Windowsie trzeba zbudować całą ramkę. Dochodzi suma kontrolna z innym pseudonagłówkiem, ICMPv6 z innymi typami
-i NDP zamiast ARP. Wykrywanie hostów w sieci lokalnej trzeba oprzeć na
-multicaście, bo `/64` nie da się przejrzeć po kolei.
+buduje jądro. Na Windowsie trzeba zbudować całą ramkę. Dochodzi suma kontrolna
+z innym pseudonagłówkiem, ICMPv6 z innymi typami i NDP zamiast ARP. Wykrywanie
+hostów w sieci lokalnej trzeba oprzeć na multicaście, bo `/64` nie da się
+przejrzeć po kolei.
 
 ---
 

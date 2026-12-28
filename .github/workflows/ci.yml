@@ -160,6 +160,113 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         run: python -m pytest tests/ -q
 
+      # TYMCZASOWE: RST na SYN/ACK, zwykle konto, regula zapory z dokumentacji
+      - name: Pomiar na prawdziwym Windowsie
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: python
+        run: |
+          import os, secrets, socket, sys, time
+          from pathlib import Path
+          sys.stdout.reconfigure(errors="replace")
+          sys.path[:0] = ["ci", "."]
+          import ethernet_lab as lab
+          from pynmap.constants import TcpFlags
+          from pynmap.tcpip import parse_ip_header, parse_tcp_header
+
+          accepted, resets = set(), set()
+          def tcp_of(packet):
+              ip = parse_ip_header(packet)
+              return (ip, parse_tcp_header(packet[ip.header_len:])) if ip and ip.proto == 6 else (ip, None)
+          original = lab.reply_to
+          def reply_to(frame, mac):
+              reply = original(frame, mac)
+              if frame[12:14] == lab.IPV4 and frame[:6] == mac:
+                  ip, tcp = tcp_of(frame[14:])
+                  if tcp and tcp.flags & TcpFlags.RST:
+                      resets.add((ip.dst, tcp.dport, tcp.sport))
+                  back = tcp_of(reply[14:])[1] if reply else None
+                  if back and back.flags & TcpFlags.SYN:
+                      accepted.add((ip.dst, tcp.dport, tcp.sport))
+              return reply
+          lab.reply_to = reply_to
+
+          def count_resets(title):
+              accepted.clear(); resets.clear()
+              found = lab.scan(f"-sS -p 80 {lab.NEIGHBOUR} {lab.HOST}")
+              time.sleep(1)
+              print(f"{title}: SYN/ACK {len(accepted)}, z tego RST od systemu {len(accepted & resets)}, stany {found}", flush=True)
+
+          def system_hears(title):
+              with socket.socket(type=socket.SOCK_DGRAM) as sock:
+                  sock.settimeout(1); sock.connect((lab.HOST, 40125)); sock.send(b"")
+                  try:
+                      sock.recv(1); heard = "odpowiedz"
+                  except (ConnectionResetError, ConnectionRefusedError):
+                      heard = "odmowa"
+                  except TimeoutError:
+                      heard = "cisza"
+              print(f"{title}: gniazdo UDP slyszy: {heard}", flush=True)
+
+          password = secrets.token_hex(8) + "Aa1!"
+          def as_user(*arguments):
+              listed = ", ".join(f"'{argument}'" for argument in arguments)
+              print(f"--- zwykle konto: {' '.join(arguments)}", flush=True)
+              print(lab.powershell(f"""
+          $password = ConvertTo-SecureString '{password}' -AsPlainText -Force
+          $who = New-Object System.Management.Automation.PSCredential 'zwykly', $password
+          $out, $err = '{os.environ["RUNNER_TEMP"]}\\out.txt', '{os.environ["RUNNER_TEMP"]}\\err.txt'
+          $done = Start-Process '{sys.executable}' -ArgumentList {listed} -Credential $who -WorkingDirectory '{os.getcwd()}' -RedirectStandardOutput $out -RedirectStandardError $err -Wait -PassThru
+          "kod wyjscia: $($done.ExitCode)"
+          Get-Content $out -Encoding UTF8
+          Get-Content $err -Encoding UTF8
+          """), flush=True)
+
+          def attempt(action, *arguments):
+              try:
+                  action(*arguments)
+              except Exception as exc:
+                  print(f"NIE WYSZLO: {exc!r}"[:1500], flush=True)
+
+          lab.remove_cable()
+          lab.start_network()
+          try:
+              attempt(count_resets, "zapora wlaczona")
+              lab.run("netsh", "advfirewall", "set", "allprofiles", "state", "off")
+              try:
+                  attempt(count_resets, "zapora wylaczona")
+              finally:
+                  lab.run("netsh", "advfirewall", "set", "allprofiles", "state", "on")
+
+              # dokladnie te polecenia, ktore sa w docs/port-states.md, w Windows PowerShell 5.1
+              attempt(system_hears, "bez reguly")
+              documented = Path("docs/port-states.md").read_text(encoding="utf-8")
+              add = next(line for line in documented.splitlines() if line.startswith("netsh advfirewall firewall add"))
+              print("PS>", add, "->", lab.powershell("$PSVersionTable.PSVersion.ToString()\n" + add).split(), flush=True)
+              attempt(system_hears, "z regula")
+              print("PS> delete ->", lab.powershell("netsh advfirewall firewall delete rule name=pynmap").split(), flush=True)
+              attempt(system_hears, "po usunieciu")
+
+              lab.powershell(f"""
+          $password = ConvertTo-SecureString '{password}' -AsPlainText -Force
+          New-LocalUser -Name zwykly -Password $password | Out-Null
+          Add-LocalGroupMember -Group Users -Member zwykly
+          icacls '{os.getcwd()}' /grant 'Users:(OI)(CI)RX' /Q
+          """)
+              check = Path("kto.py")
+              check.write_text("import ctypes, getpass\n"
+                               "from pynmap.winsock import arp_lookup\n"
+                               "print('konto', getpass.getuser(), 'administrator:', ctypes.windll.shell32.IsUserAnAdmin())\n"
+                               f"print('SendARP sasiad:', arp_lookup('{lab.NEIGHBOUR}'), 'nikt:', arp_lookup('{lab.NOBODY}'))\n")
+              attempt(as_user, "-c", '"import kto"')
+              attempt(as_user, "-X", "utf8", "-m", "pynmap", "-n", "-sS", "-p", "22,80", lab.NEIGHBOUR, lab.HOST)
+              attempt(as_user, "-X", "utf8", "-m", "pynmap", "-n", "-sn", "--reason", "198.18.0.0/28", lab.HOST)
+              attempt(as_user, "-X", "utf8", "-m", "pynmap", "-n", "-sU", "-p", "53", "--traceroute", lab.HOST)
+              attempt(as_user, "-X", "utf8", "ci/platform_probe.py")
+          finally:
+              lab.remove_cable()
+
   # ---------------------------------------------------------------------
   # 1c. Te same polecenia w nmapie i w pynmap, ten sam cel, porównanie wyników
   # ---------------------------------------------------------------------
