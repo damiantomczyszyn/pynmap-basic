@@ -161,6 +161,17 @@ def network(monkeypatch):
 
 @pytest.fixture
 def closed_udp_port():
+    """Port UDP, na którym nikt nie słucha, o ile system w ogóle o takich mówi."""
     with socket.socket(type=socket.SOCK_DGRAM) as tmp:
         tmp.bind(("127.0.0.1", 0))
-        return tmp.getsockname()[1]
+        address = tmp.getsockname()
+    with socket.socket(type=socket.SOCK_DGRAM) as client:
+        client.settimeout(1)
+        client.connect(address)
+        client.send(b"")
+        try:
+            client.recv(1)
+        except TimeoutError:
+            pytest.skip("ten system milczy o zamkniętych portach UDP, jak Windows ze starym Npcapem")
+        except ConnectionError:
+            return address[1]

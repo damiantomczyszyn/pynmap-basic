@@ -194,6 +194,10 @@ SCENARIOS = {
         NEIGHBOUR: (ARPED, {"22": "unfiltered reset", "80": "unfiltered reset"}, None)},
     f"-sX -p 22,80 {HOST}": {
         HOST: (UP, {"22": CLOSED, "80": "open|filtered no-response"}, None)},
+    # o trasę pyta tu datagram UDP, a nie echo ani SYN
+    f"-sU -p 53 --traceroute {HOST}": {HOST: (UP, {"53": "closed port-unreach"}, ROUTE)},
+    f"-sS -p 1-1000 --open -T4 198.18.0.0/24 --exclude {ME}": {
+        NEIGHBOUR: (ARPED, {"80": OPEN}, None), ROUTERS[0]: (ARPED, {"80": OPEN}, None)},
     f"-p 22,80 --traceroute {HOST} {NEIGHBOUR}": {
         HOST: (UP, {"22": CLOSED, "80": OPEN}, ROUTE),
         NEIGHBOUR: (ARPED, {"22": CLOSED, "80": OPEN}, [NEIGHBOUR])},
@@ -231,12 +235,14 @@ def main() -> int:
         return 2
 
     def check(arguments: str) -> bool:
+        started = time.perf_counter()
         try:
             found: object = scan(arguments)
         except (RuntimeError, KeyError, ValueError) as exc:
             found = exc
         right = found == SCENARIOS[arguments]
-        print(f"  {'zgadza się' if right else 'NIEPRAWDA '}  {arguments}"
+        print(f"  {'zgadza się' if right else 'NIEPRAWDA '}  "
+              f"{time.perf_counter() - started:4.1f} s  {arguments}"
               + ("" if right else f"\n      jest: {found}\n      ma być: {SCENARIOS[arguments]}"))
         return right
 

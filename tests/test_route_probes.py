@@ -208,10 +208,11 @@ def test_packet_that_could_not_be_sent_is_like_a_lost_one(raw, error, capsys):
 @raw_packets
 @pytest.mark.parametrize("question", [ECHO, TIMESTAMP, Question("tcp", 0), Question("udp", 0)],
                          ids=str)
-def test_real_packets_on_loopback(question, closed_port):
+def test_real_packets_on_loopback(question, request):
     """Pakiet do 127.0.0.2 wraca od jądra, więc widać go od budowy po odbiór."""
     if question.port == 0:
-        question = Question(question.protocol, closed_port)
+        closed = "closed_udp_port" if question.protocol == "udp" else "closed_port"
+        question = Question(question.protocol, request.getfixturevalue(closed))
     lines, target = [], Target("127.0.0.2")
     transport = RawTransport(ScanOptions(trace=PacketTrace(lines.append)), [target])
     try:
