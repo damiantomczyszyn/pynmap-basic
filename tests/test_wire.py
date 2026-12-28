@@ -8,6 +8,7 @@ pomijane. Obsługę Npcapa na sztucznej bibliotece sprawdza test_npcap.py.
 import contextlib
 import socket
 import sys
+import time
 
 import pytest
 from platforms import linux_raw_packets, raw_packets
@@ -56,6 +57,16 @@ def test_segment_goes_out_and_the_answer_comes_back(wire, listener, closed_port)
             ip.proto == socket.IPPROTO_TCP and parse_tcp_header(body).sport == port))
         tcp = parse_tcp_header(answer[20:])
         assert (tcp.dport, tcp.flags, tcp.ack) == (40007, flags, 1001)
+
+
+@linux_raw_packets
+def test_icmp_is_read_first(wire, closed_port):
+    """Każdy protokół ma tu własny socket, a o kolejności nie może decydować epoll."""
+    wire.send(build_tcp_probe(LOCAL, LOCAL, 40007, closed_port, 1000, TcpFlags.SYN), LOCAL)
+    wire.send(build_icmp_query(LOCAL, LOCAL, 8, 7777), LOCAL)
+    time.sleep(0.05)
+    assert [parse_ip_header(packet).proto for packet in wire.receive(1)] == [
+        socket.IPPROTO_ICMP, socket.IPPROTO_TCP]
 
 
 @raw_packets

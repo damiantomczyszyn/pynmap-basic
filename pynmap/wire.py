@@ -174,7 +174,7 @@ class RawSockets:
             self._out.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
             # bez tego jądro odmawia wysłania pakietu na adres rozgłoszeniowy
             self._out.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-            for protocol in (*protocols, socket.IPPROTO_ICMP):
+            for order, protocol in enumerate((socket.IPPROTO_ICMP, *protocols)):
                 sock = self._open(protocol)
                 sock.setblocking(False)
                 # przy szybkim skanie domyślny bufor łatwo przepełnić
@@ -183,7 +183,7 @@ class RawSockets:
                     accept_only_icmp_types(sock, icmp_types)
                 else:
                     accept_only_ports(sock, *ports)
-                self._selector.register(sock, selectors.EVENT_READ)
+                self._selector.register(sock, selectors.EVENT_READ, order)
         except OSError:
             self.close()
             raise
@@ -196,7 +196,10 @@ class RawSockets:
         self._out.sendto(packet, (ip, 0))
 
     def receive(self, timeout_s: float) -> Iterator[bytes]:
-        for key, _mask in self._selector.select(max(0.0, timeout_s)):
+        ready = self._selector.select(max(0.0, timeout_s))
+        # Co przyszło pierwsze do różnych socketów, tego już nie wiadomo. Zaczynamy
+        # od ICMP, bo przy wykrywaniu hostów echo wychodzi przed pytaniami TCP.
+        for key, _mask in sorted(ready, key=lambda event: event[0].data):
             for _ in range(MAX_PACKETS_AT_ONCE):
                 try:
                     packet = key.fileobj.recv(65535)
