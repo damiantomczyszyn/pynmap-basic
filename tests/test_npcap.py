@@ -353,15 +353,21 @@ def test_card_npcap_was_detached_from(library):
     assert "„Intel(R) Wi-Fi 6” (No such device exists)" in wire.path_problem(Target(REMOTE))
 
 
-@pytest.mark.parametrize("stored, expected", [
-    (r"\Device\{CCCC}", "NPF_{CCCC}"), (r"\Device\NPF_{CCCC}", "NPF_{CCCC}"),
-    (r"\Device\{GONE}", "NPF_Loopback"), (None, "NPF_Loopback"),
+@pytest.mark.parametrize("stored, old, new", [
+    (r"\Device\{CCCC}", "NPF_{CCCC}", "NPF_Loopback"),
+    (r"\Device\NPF_{CCCC}", "NPF_{CCCC}", "NPF_Loopback"),
+    (r"\Device\{GONE}", None, "NPF_Loopback"),
+    (None, None, "NPF_Loopback"),
 ])
-def test_loopback_card_of_an_older_npcap(library, monkeypatch, stored, expected):
-    """Starsze wersje zapisywały jej nazwę w rejestrze, a po aktualizacji wpis bywa nieaktualny."""
+def test_loopback_card_of_old_and_new_npcap(library, monkeypatch, stored, old, new):
+    """Starsze wersje zapisywały jej nazwę w rejestrze, a po aktualizacji wpis tam zostaje."""
     library.cards.append("NPF_{CCCC}")
     monkeypatch.setitem(sys.modules, "winreg", registry(stored))
-    assert npcap.loopback_card() == expected
+    assert npcap.loopback_card() == new
+    library.cards.remove("NPF_Loopback")
+    npcap.loopback_card.cache_clear()
+    npcap._opening_problem.cache_clear()
+    assert npcap.loopback_card() == old
 
 
 def test_ethernet_neighbours_do_not_need_npcap(library, monkeypatch):

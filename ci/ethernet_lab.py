@@ -190,6 +190,7 @@ SCENARIOS = {
     f"-sS -p 22,80 {NEIGHBOUR} {SILENT} {HOST}": {
         NEIGHBOUR: (ARPED, {"22": CLOSED, "80": OPEN}, None), SILENT: (ARPED, ONLY_ARP, None),
         HOST: (UP, {"22": CLOSED, "80": OPEN}, None)},
+    f"-sT -p 22,80 {HOST}": {HOST: (UP, {"22": "closed conn-refused", "80": OPEN}, None)},
     f"-sA -p 22,80 {NEIGHBOUR}": {
         NEIGHBOUR: (ARPED, {"22": "unfiltered reset", "80": "unfiltered reset"}, None)},
     f"-sX -p 22,80 {HOST}": {

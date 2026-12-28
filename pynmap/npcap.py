@@ -324,8 +324,8 @@ def loopback_card() -> str | None:
     """
     Karta Npcapa, przez którą komputer rozmawia sam ze sobą; None, gdy jej nie ma.
 
-    Starsze wersje tworzyły ją na życzenie jako zwykłą kartę i zapisywały jej
-    nazwę w rejestrze (\\Device\\{GUID}). Dziś jest zawsze i ma stałą nazwę.
+    Dziś jest zawsze i ma stałą nazwę. Starsze wersje tworzyły ją na życzenie jako
+    zwykłą kartę i zapisywały jej nazwę w rejestrze (\\Device\\{GUID}).
     """
     import winreg
 
@@ -334,7 +334,7 @@ def loopback_card() -> str | None:
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
                             r"SYSTEM\CurrentControlSet\Services\npcap\Parameters") as key:
             name = winreg.QueryValueEx(key, "LoopbackAdapter")[0].rpartition("\\")[2]
-        names.insert(0, f"NPF_{name.removeprefix('NPF_')}")
+        names.append(f"NPF_{name.removeprefix('NPF_')}")
     except OSError:
         pass
     return next((name for name in names if _opening_problem(name) is None), None)

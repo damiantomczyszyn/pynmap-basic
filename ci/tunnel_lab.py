@@ -215,31 +215,41 @@ def start_network() -> None:
 # ---------------------------------------------------------------------------
 
 
-def traces(arguments: str, privileged: bool) -> dict[str, tuple[list[str | None], str | None]]:
-    """Trasy, które znalazł pynmap: cel -> (adresy, powód odmowy)."""
+Found = tuple[dict[str, str], list[str | None] | None, str | None]
+
+
+def scan(arguments: str, privileged: bool) -> dict[str, Found]:
+    """Co znalazł pynmap: cel -> (stany portów, adresy na trasie, powód odmowy po drodze)."""
     who = {}
     if not privileged and not WINDOWS:               # tam uprawnienia niczego nie zmieniają
         who = {"user": int(os.environ.get("SUDO_UID", 65534)),
                "group": int(os.environ.get("SUDO_GID", 65534)), "extra_groups": []}
     done = subprocess.run(
-        [sys.executable, "-X", "utf8", "-m", "pynmap", "-n", "--traceroute", "-oJ", "-",
-         *arguments.split()],
+        [sys.executable, "-X", "utf8", "-m", "pynmap", "-n", "-oJ", "-", *arguments.split()],
         cwd=ROOT, capture_output=True, encoding="utf-8", timeout=60, check=False, **who)
     if done.returncode:
         raise RuntimeError(done.stderr.strip()[-1000:])
     return {
-        host["ip"]: ([hop["ip"] for hop in host["trace"]["hops"]], host["trace"]["stopped_by"])
-        for host in json.loads(done.stdout)["hosts"] if "trace" in host
+        host["ip"]: (
+            {str(port["port"]): port["state"] for port in host["ports"]},
+            [hop["ip"] for hop in host["trace"]["hops"]] if "trace" in host else None,
+            host["trace"]["stopped_by"] if "trace" in host else None,
+        )
+        for host in json.loads(done.stdout)["hosts"] if host["up"]
     }
 
 
+ROUTE = [*ROUTERS, HOST]
 SCENARIOS = {
     # Drugi nie istnieje. Windows pyta o oba przez ARP, którego w tunelu nie ma
-    f"-sn {HOST} {NOWHERE}": {HOST: ([*ROUTERS, HOST], None)},
-    f"-p 22,80 {HOST}": {HOST: ([*ROUTERS, HOST], None)},
-    f"-sn {HOST} {NO_PING}": {
-        HOST: ([*ROUTERS, HOST], None), NO_PING: ([*ROUTERS, NO_PING], None)},
-    f"-sn -Pn {NOWHERE}": {NOWHERE: (list(ROUTERS), "host-unreach")},
+    f"-sn --traceroute {HOST} {NOWHERE}": {HOST: ({}, ROUTE, None)},
+    f"-p 22,80 --traceroute {HOST}": {HOST: ({"22": "closed", "80": "open"}, ROUTE, None)},
+    f"-sn --traceroute {HOST} {NO_PING}": {
+        HOST: ({}, ROUTE, None), NO_PING: ({}, [*ROUTERS, NO_PING], None)},
+    f"-sn -Pn --traceroute {NOWHERE}": {NOWHERE: ({}, list(ROUTERS), "host-unreach")},
+    # o zamkniętym porcie UDP wiadomo tylko tyle, ile system powie zwykłemu gniazdu
+    f"-sU -p 53 {HOST}": {HOST: ({"53": "closed"}, None, None)},
+    f"-sU -p 53 -Pn {NOWHERE}": {NOWHERE: ({"53": "filtered"}, None, None)},
 }
 
 
@@ -252,7 +262,7 @@ def main() -> int:
     def check(scenario: tuple[str, bool]) -> bool:
         arguments, privileged = scenario
         try:
-            found: object = traces(arguments, privileged)
+            found: object = scan(arguments, privileged)
         except (RuntimeError, KeyError, ValueError) as exc:
             found = exc
         right = found == SCENARIOS[arguments]
@@ -268,7 +278,7 @@ def main() -> int:
     start_network()
     with ThreadPoolExecutor(4) as pool:
         results = list(pool.map(check, planned))
-    print(f"{sum(results)} z {len(results)} tras zgodnych z prawdą")
+    print(f"{sum(results)} z {len(results)} skanów zgodnych z prawdą")
     return 0 if all(results) else 1
 
 
