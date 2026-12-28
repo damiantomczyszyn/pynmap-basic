@@ -117,6 +117,11 @@ def npcap_problem() -> str | None:
     )
 
 
+def npcap_version() -> str:
+    """Np. "Npcap version 1.79, based on libpcap version 1.10.4"."""
+    return _text(_library().pcap_lib_version())
+
+
 def _text(message: bytes) -> str:
     return message.decode(locale.getpreferredencoding(False), "replace")
 

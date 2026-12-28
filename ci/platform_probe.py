@@ -9,10 +9,11 @@ wprost, a na końcu skanuje porty, których stan sam ustawił.
 
     python3 ci/platform_probe.py
 
-Nie wymaga uprawnień administratora. Poza localhost wysyła najwyżej jedno
-pytanie ARP do routera (tylko na Windowsie). Jako root na Linuksie sprawdza też
--sS, a gdzie indziej to, czy -sS odmawia. Kod wyjścia 1 znaczy, że skaner podał
-nieprawdziwy stan portu albo że nie działa echo, na którym opiera się --traceroute.
+Nie wymaga uprawnień administratora. Poza localhost wysyła najwyżej kilka pytań
+ARP do routera (tylko na Windowsie). Jako root na Linuksie i na Windowsie
+z Npcapem sprawdza też -sS, a gdzie indziej to, czy -sS odmawia. Kod wyjścia 1
+znaczy, że skaner podał nieprawdziwy stan portu albo że nie działa echo, na
+którym opiera się --traceroute, lub Npcap.
 """
 
 from __future__ import annotations
@@ -32,7 +33,9 @@ from collections import Counter
 # uruchamiany jako `python3 ci/platform_probe.py`, więc sys.path[0] to ci/
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from pynmap.discovery import discover                                   # noqa: E402
 from pynmap.engine import ScanOptions, max_sockets_allowed               # noqa: E402
+from pynmap.npcap import loopback_card, npcap_problem, npcap_version     # noqa: E402
 from pynmap.route_probes import ECHO, Probe, ask                       # noqa: E402
 from pynmap.scan_connect import connect_scan                           # noqa: E402
 from pynmap.scan_raw import syn_scan                                   # noqa: E402
@@ -43,8 +46,9 @@ from pynmap.winsock import (                                           # noqa: E
     arp_lookup,
     best_route,
     disable_syn_retransmissions,
+    network_card,
 )
-from pynmap.wire import RawSocketError, raw_scan_available             # noqa: E402
+from pynmap.wire import RawSocketError, path_problem, raw_scan_available  # noqa: E402
 
 LOCAL = "127.0.0.1"
 LINGER_RST = struct.pack("hh" if sys.platform == "win32" else "ii", 1, 0)
@@ -280,16 +284,31 @@ def check_echo() -> bool:
     return answered or sys.platform.startswith("linux")      # tam są jeszcze inne sposoby
 
 
-def show_system_arp() -> None:
-    """Tak na Windowsie znajdujemy urządzenia, które nie odpowiadają na TCP."""
-    section("ARP przez system")
+def check_windows_arp() -> bool:
+    """Tak na Windowsie znajdujemy sąsiadów: przez Npcapa, a bez niego przez system."""
+    section("Npcap i ARP")
+    problem = npcap_problem()
+    line("Npcap", problem or npcap_version())
+    if not problem:
+        line("skan samego siebie", path_problem(Target(ip=LOCAL)) or loopback_card())
     route = best_route("192.0.2.1")
     if route is None or route.direct:
         line("router", "brak trasy domyślnej, nie ma kogo zapytać")
-        return
+        return True
     mac = arp_lookup(route.next_hop)
     # tylko producent karty: ten wynik bywa wklejany w publiczne miejsca
-    line("odpowiedź routera", f"{mac[:8]}:.." if mac else "BRAK")
+    line("router odpowiada systemowi", f"{mac[:8]}:.." if mac else "NIE")
+    if problem:
+        return True
+    router = Target(ip=route.next_hop)
+    problem = path_problem(router)
+    line("karta do routera", f"{network_card(route.card)}{problem and f': {problem}' or ''}")
+    if problem or not mac:
+        return True                      # zostaje -sT, które działa bez Npcapa
+    discover([router], ScanOptions(timing=TIMING_TEMPLATES[4]))
+    line("router odpowiada Npcapowi", f"{router.mac[:8]}:.., {router.rtt.srtt / 1000:.1f} ms"
+         if router.mac else "NIE")
+    return router.mac == mac
 
 
 # ---------------------------------------------------------------------------
@@ -342,15 +361,16 @@ def main() -> int:
     show_connect_behaviour()
     show_udp_behaviour()
     show_raw_sockets()
-    if sys.platform == "win32":
-        show_system_arp()
+    arp_works = sys.platform != "win32" or check_windows_arp()
     echo_works = check_echo()
 
     section("skaner kontra rzeczywistość")
     truthful = check_scanner("-sT", connect_scan)
     truthful &= check_scanner("-sU", udp_scan, udp_ports)
     truthful &= check_scanner("-sU -g", udp_scan, udp_ports, closed_port(socket.SOCK_DGRAM))
-    if raw_scan_available():
+    if raw_scan_available() and path_problem(Target(ip=LOCAL)):
+        line("-sS", f"odmowa: {syn_scan([Target(ip=LOCAL)], ScanOptions(ports=[80]))[0].skip_reason}")
+    elif raw_scan_available():
         truthful &= check_scanner("-sS", syn_scan)
     else:
         try:
@@ -365,7 +385,9 @@ def main() -> int:
           else "\nSKANER PODAJE NIEPRAWDZIWE STANY PORTÓW na tym systemie.")
     if not echo_works:
         print("ECHO ICMP NIE DZIAŁA, więc --traceroute nie pokaże routerów.")
-    return 0 if truthful and echo_works else 1
+    if not arp_works:
+        print("NPCAP NIE WIDZI ODPOWIEDZI Z SIECI, więc zostaje -sT.")
+    return 0 if truthful and echo_works and arp_works else 1
 
 
 if __name__ == "__main__":

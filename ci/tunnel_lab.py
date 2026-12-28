@@ -68,29 +68,38 @@ def icmp(source: str, kind: int, code: int, rest: bytes, data: bytes, ttl: int =
                   struct.pack("!BBH", kind, code, total) + rest + data, ttl)
 
 
-def answer(sent: bytes) -> bytes | None:
+def answer(sent: bytes, routers: tuple[str | None, ...] = ROUTERS) -> bytes | None:
     """Co odpowiedziałaby sieć na ten pakiet."""
     ip = parse_ip_header(sent)
     if ip is None:
         return None
     body, quote = sent[ip.header_len:], sent[:ip.header_len + 8]
-    if ip.ttl <= len(ROUTERS):
-        router = ROUTERS[ip.ttl - 1]
+    if ip.ttl <= len(routers):
+        router = routers[ip.ttl - 1]
         return router and icmp(router, 11, 0, bytes(4), quote, 65 - ip.ttl)
     if ip.dst == NOWHERE:
-        return icmp(ROUTERS[-1], 3, 1, bytes(4), quote, 62)
+        return icmp(routers[-1], 3, 1, bytes(4), quote, 62)
 
-    ttl = 64 - len(ROUTERS)
+    ttl = 64 - len(routers)
     if ip.proto == socket.IPPROTO_ICMP and ip.dst != NO_PING:
         query = parse_icmp_header(body)
         return icmp(ip.dst, 0, 0, query.rest, body[8:], ttl) if query.type == 8 else None
     if ip.proto == socket.IPPROTO_UDP:
         return icmp(ip.dst, 3, 3, bytes(4), quote, ttl)
     tcp = parse_tcp_header(body) if ip.proto == socket.IPPROTO_TCP else None
-    if tcp is None or not tcp.flags & TcpFlags.SYN:
+    if tcp is None or tcp.flags & TcpFlags.RST:
         return None
-    flags = TcpFlags.ACK | (TcpFlags.SYN if tcp.dport in OPEN_PORTS else TcpFlags.RST)
-    fields = tcp.dport, tcp.sport, 1000, (tcp.seq + 1) % 2**32, 5 << 4, int(flags), 1024
+    # RFC 9293, 3.10.7: port otwarty milczy na segment bez SYN i ACK, zamknięty nigdy
+    if tcp.dport in OPEN_PORTS and not tcp.flags & (TcpFlags.SYN | TcpFlags.ACK):
+        return None
+    accepts = tcp.dport in OPEN_PORTS and not tcp.flags & TcpFlags.ACK
+    flags = TcpFlags.SYN | TcpFlags.ACK if accepts else TcpFlags.RST
+    seq, ack = 1000, (tcp.seq + 1) % 2**32
+    if tcp.flags & TcpFlags.ACK:
+        seq, ack = tcp.ack, 0
+    elif not accepts:
+        seq, flags = 0, flags | TcpFlags.ACK
+    fields = tcp.dport, tcp.sport, seq, ack, 5 << 4, int(flags), 1024 if accepts else 0
     pseudo = socket.inet_aton(ip.dst) + socket.inet_aton(ip.src) + struct.pack("!HH", ip.proto, 20)
     total = checksum(pseudo + struct.pack("!HHIIBBHHH", *fields, 0, 0))
     return packet(ip.dst, ip.proto, struct.pack("!HHIIBBHHH", *fields, total, 0), ttl)
