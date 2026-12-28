@@ -323,17 +323,18 @@ def show_refusal_from_another_computer(ip: str) -> None:
     port = 40125                         # tu raczej nikt nie słucha; o ten pyta też -PU
     with socket.socket(type=socket.SOCK_DGRAM) as sock:
         sock.settimeout(1)
-        sock.connect((ip, port))
-        sock.send(b"")
         try:
+            sock.connect((ip, port))
+            sock.send(b"")
             sock.recv(1)
             heard = "odpowiedź"
         except TimeoutError:
             heard = "cisza"
         except OSError as exc:
             heard = errno.errorcode.get(exc.errno, exc.errno)
-    result, = udp_scan([Target(ip=ip)], ScanOptions(ports=[port]))[0].results
-    line("port UDP routera", f"dla gniazda: {heard}, dla skanera: {result.state} ({result.reason})")
+    report, = udp_scan([Target(ip=ip)], ScanOptions(ports=[port]))
+    seen = report.skip_reason or [f"{port.state} ({port.reason})" for port in report.results][0]
+    line("port UDP routera", f"dla gniazda: {heard}, dla skanera: {seen}")
 
 
 # ---------------------------------------------------------------------------

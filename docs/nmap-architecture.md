@@ -301,6 +301,11 @@ zabindowany, więc gdy przyjdzie `SYN/ACK`, jądro samo odpowiada `RST`
 i półotwarte połączenie znika. nmap opiera się na tym samym
 zachowaniu — to nie przeoczenie, a świadoma decyzja.
 
+Na Windowsie jest inaczej, bo zapora w ustawieniach domyślnych ten `RST`
+zatrzymuje (zmierzone na Windows Server 2025: z zaporą nie wyszedł ani razu, bez
+niej za każdym razem). Cel trzyma tam połączenie, aż minie jego własny limit,
+zwykle kilkadziesiąt sekund. `-sT` zamyka połączenia sam, więc go to nie dotyczy.
+
 ---
 
 ## 7. Co przeczytać, w jakiej kolejności

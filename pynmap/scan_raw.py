@@ -281,9 +281,10 @@ class RawScanner(UltraScan):
         state, reason = verdict
         self._answer(host, probe, state, reason, now, reason_ttl=ip.ttl)
 
-        # RST-a nie wysyłamy ręcznie: nasz port źródłowy nie jest zabindowany,
-        # więc jądro samo odpowie RST-em na SYN/ACK i na wpół otwarte
-        # połączenie zniknie. Na tym samym opiera się nmap.
+        # RST-a nie wysyłamy sami, tak jak nmap: nasz port źródłowy nie jest
+        # zabindowany, więc na SYN/ACK odpowiada nim system i na wpół otwarte
+        # połączenie znika. Zapora Windows ten RST zatrzymuje, więc tam cel
+        # porzuca połączenie dopiero po własnym limicie czasu.
 
     def _interpret(self, probe: Probe, tcp: TCPHeader) -> tuple[PortState, Reason] | None:
         """Co flagi odpowiedzi mówią o porcie."""
