@@ -6,6 +6,7 @@ pomijane. Obsługę Npcapa na sztucznej bibliotece sprawdza test_npcap.py.
 """
 
 import contextlib
+import os
 import socket
 import sys
 import time
@@ -48,6 +49,20 @@ def receive(wire, matching, timeout_s=2.0):
     return None
 
 
+def answers_about(number, packets):
+    """
+    Protokoły odpowiedzi z tego portu TCP i na echo o tym numerze, w kolejności odbioru.
+
+    Resztę pomijamy, bo na pętli lokalnej słychać też echo innych programów.
+    """
+    for packet in packets:
+        ip = parse_ip_header(packet)
+        body = packet[ip.header_len:]
+        if number == (parse_tcp_header(body).sport if ip.proto == socket.IPPROTO_TCP
+                      else int.from_bytes(parse_icmp_header(body).rest[:2], "big")):
+            yield ip.proto
+
+
 @raw_packets
 def test_segment_goes_out_and_the_answer_comes_back(wire, listener, closed_port):
     for port, flags in ((listener, TcpFlags.SYN | TcpFlags.ACK),
@@ -62,22 +77,44 @@ def test_segment_goes_out_and_the_answer_comes_back(wire, listener, closed_port)
 @linux_raw_packets
 def test_icmp_is_read_first(wire, closed_port):
     """Każdy protokół ma tu własny socket, a o kolejności nie może decydować epoll."""
-    wire.send(build_tcp_probe(LOCAL, LOCAL, 40007, closed_port, 1000, TcpFlags.SYN), LOCAL)
-    wire.send(build_icmp_query(LOCAL, LOCAL, 8, 7777), LOCAL)
+    for _ in range(2):
+        wire.send(build_tcp_probe(LOCAL, LOCAL, 40007, closed_port, 1000, TcpFlags.SYN), LOCAL)
+    wire.send(build_icmp_query(LOCAL, LOCAL, 8, closed_port), LOCAL)
     time.sleep(0.05)
-    assert [parse_ip_header(packet).proto for packet in wire.receive(1)] == [
-        socket.IPPROTO_ICMP, socket.IPPROTO_TCP]
+    assert list(answers_about(closed_port, wire.receive(1))) == [
+        socket.IPPROTO_ICMP, socket.IPPROTO_TCP, socket.IPPROTO_TCP]
+
+
+@linux_raw_packets
+def test_answer_to_echo_is_never_overtaken(closed_port, monkeypatch):
+    """Host odpowiada na echo i na SYN akurat wtedy, gdy czytamy socket TCP."""
+    syn = build_tcp_probe(LOCAL, LOCAL, 40007, closed_port, 1000, TcpFlags.SYN)
+    questions = [build_icmp_query(LOCAL, LOCAL, 8, closed_port), syn]
+
+    class Interrupted(socket.socket):
+        def recv(self, size):
+            packet = super().recv(size)
+            while self.proto == socket.IPPROTO_TCP and questions:
+                wire.send(questions.pop(0), LOCAL)
+            return packet
+
+    monkeypatch.setattr(module.socket, "socket", Interrupted)
+    wire = open_wire([], (socket.IPPROTO_TCP,), (40000, 40031), (0,))
+    with contextlib.closing(wire):
+        wire.send(syn, LOCAL)
+        seen = [found for _ in range(3) for found in answers_about(closed_port, wire.receive(0.2))]
+    assert sorted(seen) == [socket.IPPROTO_ICMP, socket.IPPROTO_TCP, socket.IPPROTO_TCP]
+    assert seen[2] == socket.IPPROTO_TCP, "druga odpowiedź TCP wyprzedziła odpowiedź na echo"
 
 
 @raw_packets
 def test_only_wanted_icmp_types_come_back(wire):
     """Na pętli lokalnej widać i pytanie (typ 8), i odpowiedź (typ 0). Pytania nie chcemy."""
-    wire.send(build_icmp_query(LOCAL, LOCAL, 8, 7777), LOCAL)
-    seen = []
-    assert receive(wire, lambda ip, body: (
-        ip.proto == socket.IPPROTO_ICMP and not seen.append(parse_icmp_header(body).type)
-        and parse_icmp_header(body).rest[:2] == (7777).to_bytes(2, "big")))
-    assert set(seen) <= {0, 3}
+    number = (os.getpid() & 0xFFFF).to_bytes(2, "big")       # po nim poznamy własne pakiety
+    wire.send(build_icmp_query(LOCAL, LOCAL, 8, int.from_bytes(number, "big")), LOCAL)
+    answer = receive(wire, lambda ip, body: (
+        ip.proto == socket.IPPROTO_ICMP and parse_icmp_header(body).rest[:2] == number))
+    assert parse_icmp_header(answer[20:]).type == 0
 
 
 @raw_packets

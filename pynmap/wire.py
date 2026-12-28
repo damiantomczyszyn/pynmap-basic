@@ -13,6 +13,7 @@ nmap ma to samo podzielone między libdnet (wysyłka) i libpcap (odbiór).
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import select
 import selectors
@@ -196,13 +197,14 @@ class RawSockets:
         self, protocols: tuple[int, ...], ports: tuple[int, int], icmp_types: tuple[int, ...]
     ):
         self._sockets: list[socket.socket] = []
+        self._inputs: list[socket.socket] = []               # najpierw ICMP
         self._selector = selectors.DefaultSelector()
         try:
             self._out = self._open(socket.IPPROTO_RAW)
             self._out.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
             # bez tego jądro odmawia wysłania pakietu na adres rozgłoszeniowy
             self._out.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-            for order, protocol in enumerate((socket.IPPROTO_ICMP, *protocols)):
+            for protocol in (socket.IPPROTO_ICMP, *protocols):
                 sock = self._open(protocol)
                 sock.setblocking(False)
                 # przy szybkim skanie domyślny bufor łatwo przepełnić
@@ -211,7 +213,8 @@ class RawSockets:
                     accept_only_icmp_types(sock, icmp_types)
                 else:
                     accept_only_ports(sock, *ports)
-                self._selector.register(sock, selectors.EVENT_READ, order)
+                self._selector.register(sock, selectors.EVENT_READ)
+                self._inputs.append(sock)
         except OSError:
             self.close()
             raise
@@ -224,21 +227,28 @@ class RawSockets:
         self._out.sendto(packet, (ip, 0))
 
     def receive(self, timeout_s: float) -> Iterator[bytes]:
-        ready = self._selector.select(max(0.0, timeout_s))
-        # Co przyszło pierwsze do różnych socketów, tego już nie wiadomo. Zaczynamy
-        # od ICMP, bo przy wykrywaniu hostów echo wychodzi przed pytaniami TCP.
-        for key, _mask in sorted(ready, key=lambda event: event[0].data):
-            for _ in range(MAX_PACKETS_AT_ONCE):
-                try:
-                    packet = key.fileobj.recv(65535)
-                except OSError:
-                    break                # zwykle BlockingIOError: bufor opróżniony
-                yield packet
+        if not self._selector.select(max(0.0, timeout_s)):
+            return
+        # Co przyszło pierwsze do różnych socketów, tego już nie wiadomo. Przy wykrywaniu
+        # hostów echo wychodzi przed pytaniami TCP, więc ICMP oddajemy na początku. Czytamy
+        # je na końcu, bo mogło przyjść w trakcie czytania TCP, a i tak przed odpowiedzią TCP.
+        waiting = [_read_waiting(sock) for sock in reversed(self._inputs)]
+        for packets in reversed(waiting):
+            yield from packets
 
     def close(self) -> None:
         self._selector.close()
         for sock in self._sockets:
             sock.close()
+
+
+def _read_waiting(sock: socket.socket) -> list[bytes]:
+    """Pakiety, które już czekają w sockecie."""
+    packets: list[bytes] = []
+    with contextlib.suppress(OSError):           # zwykle BlockingIOError: więcej nie ma
+        while len(packets) < MAX_PACKETS_AT_ONCE:
+            packets.append(sock.recv(65535))
+    return packets
 
 
 class ArpSocket:

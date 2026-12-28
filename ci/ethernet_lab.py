@@ -182,7 +182,9 @@ SCENARIOS = {
     "-sn 198.18.0.0/24": {
         ME: ("localhost-response", {}, None), NEIGHBOUR: (ARPED, {}, None),
         SILENT: (ARPED, {}, None), ROUTERS[0]: (ARPED, {}, None)},
-    f"-sn --disable-arp-ping {NEIGHBOUR} {NOBODY}": {NEIGHBOUR: (UP, {}, None)},
+    # -PE, bo pierwszy pakiet do sąsiada czeka w jądrze na jego adres MAC i kolejny umie go
+    # wyprzedzić. Przy czterech domyślnych pytaniach pierwszy bywa więc RST, a nie echo.
+    f"-sn -PE --disable-arp-ping {NEIGHBOUR} {NOBODY}": {NEIGHBOUR: (UP, {}, None)},
     f"-sn -PE {HOST} {NO_PING} {NOWHERE}": {HOST: (UP, {}, None)},
     f"-sn -PS22 {NO_PING}": {NO_PING: ("reset", {}, None)},
     # własny adres: te pakiety nie wychodzą na kartę, tylko wracają pętlą lokalną
