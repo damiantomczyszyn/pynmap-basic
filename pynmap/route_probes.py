@@ -4,7 +4,7 @@ Jedna sonda do śledzenia trasy: jak ją wysłać i jak poznać, kto odpowiedzia
 O tym, o co i kiedy pytać, decyduje traceroute.py. Tutaj jest tylko to, co
 zależy od systemu i uprawnień:
 
-    RawTransport      Linux z CAP_NET_RAW: własne pakiety TCP, UDP i ICMP, jak w nmapie
+    RawTransport      własne pakiety TCP, UDP i ICMP, jak w nmapie; którędy, wie wire.py
     ThreadTransport   bez uprawnień: zwykłe wywołanie systemowe, które czeka na odpowiedź
         Linux           dowolne gniazdo z ustawionym TTL; o tym, który router wyrzucił
                         pakiet, jądro mówi w kolejce błędów
@@ -18,14 +18,12 @@ import errno
 import itertools
 import os
 import queue
-import selectors
 import socket
 import struct
 import sys
 import threading
 from dataclasses import dataclass, field
 
-from .bpf import accept_only_icmp_types, accept_only_ports
 from .constants import Reason, TcpFlags
 from .engine import ScanOptions, clock, pick_source_port
 from .scan_udp import read_datagram, read_icmp_error, want_icmp_details
@@ -48,6 +46,7 @@ from .tcpip import (
 from .trace import RECEIVED, SENT
 from .udp_payloads import payloads_for
 from .winsock import disable_syn_retransmissions, icmp_echo
+from .wire import open_wire
 
 # Tyle czekamy na router albo cel (traceroute.cc: PROBE_TIMEOUT)
 ANSWER_TIMEOUT_S = 1.0
@@ -99,12 +98,12 @@ class Answer:
 
 
 # ---------------------------------------------------------------------------
-# Linux z CAP_NET_RAW
+# Własne pakiety
 # ---------------------------------------------------------------------------
 
 
 class RawTransport:
-    """Pakiety budujemy sami, a odpowiedzi czytamy z surowych socketów."""
+    """Pakiety budujemy sami i sami poznajemy, na który przyszła odpowiedź."""
 
     max_waiting = 1000                   # sonda zajmuje tu tylko miejsce w słowniku
 
@@ -115,33 +114,20 @@ class RawTransport:
         self._numbers = itertools.count()
         # (cel, protokół, numer z pakietu) -> sonda i chwila wysłania
         self._sent: dict[tuple[str, str, int], tuple[Probe, float]] = {}
-        self._selector = selectors.DefaultSelector()
-        self._open_sockets()
-
-    def _open_sockets(self) -> None:
-        self._out = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
-        self._out.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
-        for protocol in (IPPROTO_TCP, IPPROTO_UDP, IPPROTO_ICMP):
-            sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, protocol)
-            sock.setblocking(False)
-            if protocol == IPPROTO_ICMP:
-                accept_only_icmp_types(
-                    sock, (_ECHO_REPLY, 3, _TIME_EXCEEDED, _TIMESTAMP_REPLY))
-            else:
-                accept_only_ports(sock, self._first_port, self._first_port + _SOURCE_PORTS - 1)
-            self._selector.register(sock, selectors.EVENT_READ)
+        self._wire = open_wire(
+            (IPPROTO_TCP, IPPROTO_UDP),
+            (self._first_port, self._first_port + _SOURCE_PORTS - 1),
+            (_ECHO_REPLY, 3, _TIME_EXCEEDED, _TIMESTAMP_REPLY),
+        )
 
     def close(self) -> None:
-        for key in list(self._selector.get_map().values()):
-            key.fileobj.close()
-        self._selector.close()
-        self._out.close()
+        self._wire.close()
 
     def send(self, probe: Probe) -> None:
         packet, number = self._build(probe)
         self._sent[probe.target.ip, probe.questions[0].protocol, number] = probe, clock()
         try:
-            self._out.sendto(packet, (probe.target.ip, 0))
+            self._wire.send(packet, probe.target.ip)
         except OSError:
             return                       # pełny bufor albo reguła firewalla: jak zgubiony pakiet
         if self._trace:
@@ -168,17 +154,12 @@ class RawTransport:
     def wait(self, timeout_s: float) -> list[Answer]:
         """Odpowiedzi, które przyszły; czeka na pierwszą najwyżej tyle sekund."""
         answers = []
-        for key, _mask in self._selector.select(max(0.0, timeout_s)):
-            for _ in range(self.max_waiting):
-                try:
-                    packet = key.fileobj.recv(65535)
-                except OSError:
-                    break                # bufor opróżniony
-                answer = self._recognise(packet, clock())
-                if answer:
-                    answers.append(answer)
-                    if self._trace:
-                        self._trace.packet(RECEIVED, packet)
+        for packet in self._wire.receive(timeout_s):
+            answer = self._recognise(packet, clock())
+            if answer:
+                answers.append(answer)
+                if self._trace:
+                    self._trace.packet(RECEIVED, packet)
         return answers
 
     def _recognise(self, packet: bytes, now: float) -> Answer | None:

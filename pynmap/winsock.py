@@ -7,11 +7,17 @@ indziej zwracają odpowiedź "nie umiem": False albo None.
 
 from __future__ import annotations
 
+import functools
 import socket
 import struct
 import sys
+import uuid
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from typing import NamedTuple
 
 from .constants import Reason
+from .targets import ask_in_background
 
 # mstcpip.h: ustawia RTT i liczbę ponowień SYN dla jednego gniazda
 _SIO_TCP_INITIAL_RTO = 0x98000011
@@ -55,7 +61,18 @@ def disable_syn_retransmissions(sock: socket.socket) -> bool:
     return status == 0
 
 
-_ROUTE_DIRECT = 3    # MIB_IPROUTE_TYPE_DIRECT
+# ---------------------------------------------------------------------------
+# Trasy, karty sieciowe i ARP
+# ---------------------------------------------------------------------------
+
+_ROUTE_DIRECT = 3                    # MIB_IPROUTE_TYPE_DIRECT
+_ETHERNET, _LOOPBACK, _WIFI = 6, 24, 71      # ipifcons.h: IF_TYPE_*
+
+
+class BestRoute(NamedTuple):
+    direct: bool                     # czy bez routera
+    next_hop: str                    # adres routera, a bez niego samego celu
+    card: int                        # numer karty dla network_card()
 
 
 def _in_addr(ip: str):
@@ -64,11 +81,8 @@ def _in_addr(ip: str):
     return ctypes.c_ulong(struct.unpack("=L", socket.inet_aton(ip))[0])
 
 
-def best_route(ip: str) -> tuple[bool, str] | None:
-    """
-    Którędy system wyśle pakiet na ten adres IPv4: (czy bez routera, następny
-    skok). None, gdy nie ma trasy.
-    """
+def best_route(ip: str) -> BestRoute | None:
+    """Którędy system wyśle pakiet na ten adres IPv4; None, gdy nie ma trasy."""
     if sys.platform != "win32":
         return None
 
@@ -77,7 +91,56 @@ def best_route(ip: str) -> tuple[bool, str] | None:
     row = (ctypes.c_ulong * 14)()    # MIB_IPFORWARDROW: 14 pól DWORD
     if ctypes.windll.iphlpapi.GetBestRoute(_in_addr(ip), ctypes.c_ulong(0), ctypes.byref(row)):
         return None
-    return row[5] == _ROUTE_DIRECT, socket.inet_ntoa(struct.pack("=L", row[3]))
+    direct = row[5] == _ROUTE_DIRECT
+    return BestRoute(direct, ip if direct else socket.inet_ntoa(struct.pack("=L", row[3])), row[4])
+
+
+@dataclass(frozen=True)
+class NetworkCard:
+    name: str                        # np. "Intel(R) Wi-Fi 6 AX201 160MHz"
+    guid: str                        # np. "{4D36E972-E325-11CE-BFC1-08002BE10318}"
+    kind: int
+    mac: bytes
+
+    def __str__(self) -> str:
+        return self.name
+
+    @property
+    def is_ethernet(self) -> bool:
+        """Wi-Fi też: sterownik podaje je systemowi jako Ethernet."""
+        return self.kind in (_ETHERNET, _WIFI) and len(self.mac) == 6
+
+    @property
+    def is_loopback(self) -> bool:
+        return self.kind == _LOOPBACK
+
+
+@functools.cache
+def network_card(number: int) -> NetworkCard | None:
+    """Karta o numerze, który podaje best_route()."""
+    if sys.platform != "win32":
+        return None
+
+    import ctypes
+
+    api = ctypes.windll.iphlpapi
+    row = bytearray(860)             # MIB_IFROW: 256 znaków nazwy, liczby, 256 bajtów opisu
+    struct.pack_into("=L", row, 512, number)
+    luid, guid = ctypes.c_uint64(), (ctypes.c_ubyte * 16)()
+    if (
+        api.GetIfEntry((ctypes.c_ubyte * len(row)).from_buffer(row))
+        or api.ConvertInterfaceIndexToLuid(ctypes.c_ulong(number), ctypes.byref(luid))
+        or api.ConvertInterfaceLuidToGuid(ctypes.byref(luid), ctypes.byref(guid))
+    ):
+        return None
+    kind, _mtu, _speed, mac_length = struct.unpack_from("=4L", row, 516)
+    name_length, = struct.unpack_from("=L", row, 600)
+    return NetworkCard(
+        name=bytes(row[604:604 + name_length]).rstrip(b"\0").decode("mbcs", "replace"),
+        guid=f"{{{uuid.UUID(bytes_le=bytes(guid))}}}".upper(),
+        kind=kind,
+        mac=bytes(row[532:532 + mac_length]),
+    )
 
 
 def arp_lookup(ip: str) -> str | None:
@@ -85,7 +148,8 @@ def arp_lookup(ip: str) -> str | None:
     Adres MAC hosta z sieci lokalnej albo None, gdy nikt nie odpowiada.
 
     Własnej ramki ARP bez Npcapa nie wyślemy, ale SendARP() robi to w naszym
-    imieniu. Czeka na odpowiedź do kilku sekund.
+    imieniu. Czeka na odpowiedź do kilku sekund, a adres, który system już
+    zna, podaje od razu.
     """
     if sys.platform != "win32":
         return None
@@ -101,6 +165,38 @@ def arp_lookup(ip: str) -> str | None:
         return None
     return ":".join(f"{byte:02X}" for byte in mac[:6])
 
+
+# Ile pytań ARP naraz zadajemy systemowi i ile najdłużej trwa jedno
+_ARP_WORKERS = 256
+_ARP_ANSWER_S = 4.0
+
+
+def arp_lookup_all(ips: Iterable[str]) -> Callable[[], dict[str, str]]:
+    """
+    Pyta o wszystkie adresy naraz i od razu wraca.
+
+    Zwraca funkcję, która czeka na odpowiedzi i podaje {adres IP: adres MAC}.
+    """
+    ips = list(dict.fromkeys(ips))
+    found: dict[str, str] = {}
+
+    def ask(ip: str) -> None:
+        mac = arp_lookup(ip)
+        if mac:
+            found[ip] = mac
+
+    wait = ask_in_background(ips, ask, _ARP_WORKERS)
+
+    def collect() -> dict[str, str]:
+        wait(_ARP_ANSWER_S * (len(ips) // _ARP_WORKERS + 1))
+        return dict(found)
+
+    return collect
+
+
+# ---------------------------------------------------------------------------
+# Echo ICMP
+# ---------------------------------------------------------------------------
 
 # ipexport.h: status odpowiedzi na echo. Reszta kodów nie mówi nic o trasie.
 _ECHO_STATUS = {

@@ -25,9 +25,10 @@ from .engine import HostReport, ScanOptions, ScanReport
 from .output import VERSION
 from .ports import PortList, parse_port_spec
 from .scan_connect import connect_scan
-from .scan_raw import RawSocketError, raw_scan, syn_scan
+from .scan_raw import raw_scan, syn_scan
 from .services import ServiceDB
 from .targets import Target, expand_specs
+from .wire import RawSocketError
 
 __version__ = VERSION
 

@@ -29,12 +29,13 @@ from collections import defaultdict
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from pynmap.constants import PortState, ScanType          # noqa: E402
-from pynmap.engine import ScanOptions, raw_scan_available  # noqa: E402
+from pynmap.engine import ScanOptions                      # noqa: E402
 from pynmap.scan_connect import connect_scan              # noqa: E402
-from pynmap.scan_raw import RawSocketError, syn_scan      # noqa: E402
+from pynmap.scan_raw import syn_scan                      # noqa: E402
 from pynmap.services import ServiceDB                     # noqa: E402
 from pynmap.targets import Target                          # noqa: E402
 from pynmap.timing import TIMING_TEMPLATES                 # noqa: E402
+from pynmap.wire import RawSocketError, raw_scan_available  # noqa: E402
 
 SCAN_LABELS = {"sT": ScanType.CONNECT, "sS": ScanType.SYN}
 

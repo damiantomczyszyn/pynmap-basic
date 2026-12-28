@@ -5,7 +5,7 @@ import struct
 
 import pytest
 
-from pynmap import discovery
+from pynmap import discovery, winsock
 from pynmap.constants import Reason, TcpFlags
 from pynmap.discovery import (
     DEFAULT_CONNECT_PORTS,
@@ -18,13 +18,14 @@ from pynmap.discovery import (
     build_arp_request,
     connect_ports,
     discover,
-    local_interface,
     parse_arp_reply,
 )
-from pynmap.engine import Launch, ScanOptions, raw_scan_available
+from pynmap.engine import Launch, ScanOptions
 from pynmap.targets import Target
 from pynmap.tcpip import build_ip_header, parse_ip_header, parse_tcp_header
 from pynmap.timing import TIMING_TEMPLATES
+from pynmap.winsock import BestRoute
+from pynmap.wire import raw_scan_available
 
 requires_raw = pytest.mark.skipif(
     not raw_scan_available(), reason="wymaga Linuksa z CAP_NET_RAW (uruchom jako root)"
@@ -37,17 +38,19 @@ OPTS = ScanOptions(timing=TIMING_TEMPLATES[4])
 
 
 class _Wire:
+    """Kabel, który tylko zapamiętuje wysłane pakiety."""
+
     def __init__(self):
         self.packets = []
 
-    def sendto(self, packet, _address):
+    def send(self, packet, _ip):
         self.packets.append(packet)
 
 
 def _raw_ping(*questions):
-    """RawPing bez gniazd; zwraca (skaner, host, cel) po wysłaniu wszystkich pytań."""
+    """RawPing bez uprawnień; zwraca (skaner, host, cel) po wysłaniu wszystkich pytań."""
     scanner = RawPing(discovery._ping_options(OPTS, questions))
-    scanner._send_sock = _Wire()
+    scanner._wire = _Wire()
     scanner.opts.source_ip = MY
     target = Target(ip=CEL)
     host = scanner._make_host(target)
@@ -80,7 +83,7 @@ def _conclude(scanner, host):
 def test_default_probes_ask_four_different_questions():
     scanner, _host, _target = _raw_ping(*DEFAULT_PROBES)
     seen = []
-    for packet in scanner._send_sock.packets:
+    for packet in scanner._wire.packets:
         ip = parse_ip_header(packet)
         rest = packet[ip.header_len:]
         if ip.proto == socket.IPPROTO_ICMP:
@@ -99,7 +102,7 @@ def test_icmp_reply_means_up_and_ends_the_questions(question, icmp_type, reason)
     scanner, host, target = _raw_ping(question, SYN443, ACK80)
     probe = host.find_probes(question)[0]
     reply = _icmp(icmp_type, 0, struct.pack("!HH", probe.seq, 0))
-    scanner._handle_icmp_packet(reply, now=probe.sent_at + 0.02)
+    scanner._handle_packet(reply, now=probe.sent_at + 0.02)
 
     assert host.completed(), "po pierwszej odpowiedzi nie ma o co pytać"
     assert host.group.in_flight == 0
@@ -118,7 +121,7 @@ def test_someone_elses_icmp_reply_is_ignored(wrong):
         struct.pack("!HH", ident ^ 1 if wrong == "ident" else ident, 0),
         src="192.0.2.9" if wrong == "host" else CEL,
     )
-    scanner._handle_icmp_packet(packet, now=1.0)
+    scanner._handle_packet(packet, now=1.0)
     assert host.in_flight == 1
 
 
@@ -127,7 +130,7 @@ def test_tcp_reply_means_up(flags, matched):
     scanner, host, target = _raw_ping(SYN443)
     probe = host.find_probes(SYN443)[0]
     answer = TcpFlags.RST | TcpFlags.ACK if flags == "rst" else TcpFlags.SYN | TcpFlags.ACK
-    scanner._handle_tcp_packet(
+    scanner._handle_packet(
         _tcp(443, probe.sport, answer, ack=probe.seq + 1), now=probe.sent_at
     )
     assert _conclude(scanner, host).up is matched
@@ -138,7 +141,7 @@ def test_syn_and_ack_to_the_same_port_are_told_apart():
     syn, ack = PingProbe(PingKind.SYN, 80), PingProbe(PingKind.ACK, 80)
     scanner, host, _target = _raw_ping(syn, ack)
     probe = host.find_probes(ack)[0]
-    scanner._handle_tcp_packet(
+    scanner._handle_packet(
         _tcp(80, probe.sport, TcpFlags.RST, seq=probe.ack), now=probe.sent_at
     )
     assert host.portlist.has_result(ack)
@@ -153,9 +156,9 @@ def test_icmp_error_proves_life_only_when_the_target_sent_it(question, source, u
     odpowiedział. Ten sam błąd od routera mówi tylko, że nie dotarliśmy.
     """
     scanner, host, target = _raw_ping(question)
-    packet = scanner._send_sock.packets[0]
+    packet = scanner._wire.packets[0]
     error = _icmp(3, 13, b"\0" * 4, body=packet[:28], src=source)
-    scanner._handle_icmp_packet(error, now=1.0)
+    scanner._handle_packet(error, now=1.0)
     _conclude(scanner, host)
     assert (target.up, target.up_reason) == (up, Reason.ADMINPROHIBITED)
 
@@ -198,50 +201,6 @@ def test_arp_request_and_reply():
     assert parse_arp_reply(reply[:30]) is None
 
 
-def _routes(*rows):
-    """/proc/net/route: adresy jako liczby w kolejności bajtów maszyny."""
-    import sys
-
-    def number(ip):
-        return f"{int.from_bytes(socket.inet_aton(ip), sys.byteorder):08X}"
-
-    lines = ["Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT"]
-    for iface, network, gateway, metric, mask in rows:
-        lines.append("\t".join([iface, number(network), number(gateway), "0001", "0", "0",
-                                str(metric), number(mask), "0", "0", "0"]))
-    return "\n".join(lines) + "\n"
-
-
-ROUTES = _routes(
-    ("eth0", "0.0.0.0", "192.168.1.1", 100, "0.0.0.0"),
-    ("eth0", "192.168.1.0", "0.0.0.0", 100, "255.255.255.0"),
-    ("wlan0", "192.168.1.0", "0.0.0.0", 600, "255.255.255.0"),
-    ("vpn0", "10.0.0.0", "0.0.0.0", 0, "255.0.0.0"),
-    ("eth0", "10.5.0.0", "192.168.1.9", 0, "255.255.0.0"),
-)
-
-
-@pytest.mark.parametrize(
-    "ip, interface",
-    [
-        ("192.168.1.77", "eth0"),    # niższa metryka wygrywa z wlan0
-        ("10.1.2.3", "vpn0"),
-        ("10.5.1.1", None),          # dłuższa maska, ale przez router
-        ("8.8.8.8", None),           # trasa domyślna
-    ],
-)
-def test_local_interface_follows_the_routing_table(ip, interface):
-    assert local_interface(ip, ROUTES) == interface
-
-
-def test_no_routing_table_means_no_arp(monkeypatch):
-    def missing(*_args, **_kwargs):
-        raise FileNotFoundError("/proc/net/route")
-
-    monkeypatch.setattr("builtins.open", missing)
-    assert local_interface("192.168.1.77") is None
-
-
 # ---------------------------------------------------------------------------
 # Wybór metody
 # ---------------------------------------------------------------------------
@@ -263,10 +222,9 @@ def methods(monkeypatch):
         monkeypatch.setattr(cls, "scan", record(cls.__name__))
     monkeypatch.setattr(discovery, "raw_scan_available", lambda: True)
     monkeypatch.setattr(discovery, "get_source_address", lambda _ip: "192.168.1.5")
-    monkeypatch.setattr(discovery, "local_interface",
+    monkeypatch.setattr(discovery, "ethernet_interface",
                         # rindex: jak prawdziwa funkcja, nie przyjmuje adresów IPv6
-                        lambda ip: {"192.168.1": "eth0", "10.8.0": "tun0"}.get(ip[:ip.rindex(".")]))
-    monkeypatch.setattr(discovery, "_speaks_arp", lambda interface: interface == "eth0")
+                        lambda ip: "eth0" if ip[:ip.rindex(".")] == "192.168.1" else None)
     return asked
 
 
@@ -330,9 +288,10 @@ def windows(methods, monkeypatch):
         return "AA:BB:CC:00:00:01" if ip == "192.168.1.20" else None
 
     monkeypatch.setattr(discovery, "raw_scan_available", lambda: False)
-    monkeypatch.setattr(discovery, "best_route",
-                        lambda ip: (ip[:ip.rindex(".")] == "192.168.1", "192.168.1.1"))
-    monkeypatch.setattr(discovery, "arp_lookup", arp_lookup)
+    monkeypatch.setattr(
+        discovery, "best_route", lambda ip: BestRoute(True, ip, 7)
+        if ip[:ip.rindex(".")] == "192.168.1" else BestRoute(False, "192.168.1.1", 7))
+    monkeypatch.setattr(winsock, "arp_lookup", arp_lookup)
     return asked
 
 

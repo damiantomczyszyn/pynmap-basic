@@ -15,7 +15,7 @@ import pytest
 from pynmap import route_probes as module
 from pynmap.constants import PortState, Protocol, Reason, ScanType, TcpFlags
 from pynmap.discovery import PingKind, PingProbe
-from pynmap.engine import HostReport, ScanOptions, raw_scan_available
+from pynmap.engine import HostReport, ScanOptions
 from pynmap.ports import PortList
 from pynmap.route_probes import (
     ECHO,
@@ -38,6 +38,7 @@ from pynmap.tcpip import (
 from pynmap.trace import PacketTrace
 from pynmap.traceroute import choose_questions
 from pynmap.udp_payloads import payloads_for
+from pynmap.wire import raw_scan_available
 
 TARGET, ROUTER, ME = "192.0.2.1", "198.51.100.1", "192.0.2.254"
 SYN, ACK = TcpFlags.SYN, TcpFlags.ACK
@@ -54,31 +55,33 @@ LINUX = sys.platform.startswith("linux")
 # ---------------------------------------------------------------------------
 
 
-class Offline(RawTransport):
-    """Transport bez surowych gniazd, więc i bez roota. Pamięta wysłane pakiety."""
+class Cable:
+    """Kabel, który zapamiętuje pakiety zamiast je wysyłać."""
 
-    error = None
-
-    def _open_sockets(self):
+    def __init__(self):
+        self.error = None
         self.packets = []
-        self._out = self
-        self._selector.close()
 
-    def sendto(self, packet, address):
+    def send(self, packet, ip):
         if self.error:
             raise self.error
-        assert address == (TARGET, 0)
+        assert ip == TARGET
         self.packets.append(packet)
+
+
+class Offline(RawTransport):
+    """Transport, który nie potrzebuje roota."""
 
     def packet(self, question, ttl=5, **fields):
         """Wysyła jedną sondę i zwraca ją razem z pakietem."""
         probe = Probe(Target(TARGET), (question,), ttl, source=ME, **fields)
         self.send(probe)
-        return probe, self.packets[-1]
+        return probe, self._wire.packets[-1]
 
 
 @pytest.fixture
-def raw():
+def raw(monkeypatch):
+    monkeypatch.setattr(module, "open_wire", lambda *_filter: Cable())
     return Offline(ScanOptions())
 
 
@@ -197,10 +200,10 @@ def test_garbage_never_breaks_the_receiver(raw):
 
 @pytest.mark.parametrize("error", [PermissionError(1, "firewall"), BlockingIOError(11, "pełno")])
 def test_packet_that_could_not_be_sent_is_like_a_lost_one(raw, error, capsys):
-    raw.error = error
+    raw._wire.error = error
     raw._trace = PacketTrace()
     raw.send(Probe(Target(TARGET), (ECHO,), 3, source=ME))
-    assert not raw.packets and not capsys.readouterr().err
+    assert not raw._wire.packets and not capsys.readouterr().err
 
 
 @pytest.mark.skipif(not raw_scan_available(), reason="wymaga Linuksa z CAP_NET_RAW")

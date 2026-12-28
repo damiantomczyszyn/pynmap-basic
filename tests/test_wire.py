@@ -1,0 +1,190 @@
+"""
+Testy „kabla”: czy surowe pakiety wychodzą, wracają i czy cudze zostają za drzwiami.
+
+Wymagają CAP_NET_RAW; bez niego są pomijane. Npcap ma osobny plik, test_npcap.py.
+"""
+
+import contextlib
+import socket
+import sys
+
+import pytest
+
+from pynmap import wire as module
+from pynmap.bpf import accept_only_ports
+from pynmap.constants import TcpFlags
+from pynmap.tcpip import (
+    build_icmp_query,
+    build_tcp_probe,
+    parse_icmp_header,
+    parse_ip_header,
+    parse_tcp_header,
+)
+from pynmap.wire import (
+    RawSocketError,
+    ethernet_interface,
+    local_interface,
+    open_wire,
+    raw_scan_available,
+)
+
+requires_raw = pytest.mark.skipif(
+    not raw_scan_available(), reason="wymaga surowych pakietów (na Linuksie: uruchom jako root)"
+)
+only_linux = pytest.mark.skipif(
+    not sys.platform.startswith("linux") or not raw_scan_available(),
+    reason="wymaga Linuksa z CAP_NET_RAW (uruchom jako root)",
+)
+LOCAL = "127.0.0.1"
+
+
+@pytest.fixture
+def wire():
+    """Kabel, który przepuszcza TCP i UDP na porty 40000-40031 oraz odpowiedzi echo i błędy."""
+    opened = open_wire((socket.IPPROTO_TCP, socket.IPPROTO_UDP), (40000, 40031), (0, 3))
+    yield opened
+    opened.close()
+
+
+def receive(wire, matching, timeout_s=2.0):
+    """Pierwszy pakiet, który spełnia warunek; None, gdy żaden nie przyszedł."""
+    for _ in range(20):
+        for packet in wire.receive(timeout_s / 20):
+            ip = parse_ip_header(packet)
+            if matching(ip, packet[ip.header_len:]):
+                return packet
+    return None
+
+
+@requires_raw
+def test_segment_goes_out_and_the_answer_comes_back(wire, listener, closed_port):
+    for port, flags in ((listener, TcpFlags.SYN | TcpFlags.ACK),
+                        (closed_port, TcpFlags.RST | TcpFlags.ACK)):
+        wire.send(build_tcp_probe(LOCAL, LOCAL, 40007, port, 1000, TcpFlags.SYN), LOCAL)
+        answer = receive(wire, lambda ip, body, port=port: (
+            ip.proto == socket.IPPROTO_TCP and parse_tcp_header(body).sport == port))
+        tcp = parse_tcp_header(answer[20:])
+        assert (tcp.dport, tcp.flags, tcp.ack) == (40007, flags, 1001)
+
+
+@requires_raw
+def test_only_wanted_icmp_types_come_back(wire):
+    """Na pętli lokalnej widać i pytanie (typ 8), i odpowiedź (typ 0). Pytania nie chcemy."""
+    wire.send(build_icmp_query(LOCAL, LOCAL, 8, 7777), LOCAL)
+    seen = []
+    assert receive(wire, lambda ip, body: (
+        ip.proto == socket.IPPROTO_ICMP and not seen.append(parse_icmp_header(body).type)
+        and parse_icmp_header(body).rest[:2] == (7777).to_bytes(2, "big")))
+    assert set(seen) <= {0, 3}
+
+
+@requires_raw
+def test_conversations_of_other_programs_stay_out(wire, listener):
+    with socket.create_connection((LOCAL, listener)) as client:
+        ours = client.getsockname()[1]
+        assert receive(wire, lambda ip, body: ip.proto == socket.IPPROTO_TCP and ours in (
+            parse_tcp_header(body).sport, parse_tcp_header(body).dport), timeout_s=0.2) is None
+
+
+@only_linux
+def test_kernel_filter_lets_through_only_our_ports(listener):
+    """
+    Filtr działa w jądrze, więc jego błąd wyglądałby jak cisza ze wszystkich
+    portów. Sprawdzamy na żywym ruchu, co dociera do gniazda.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP) as raw:
+        assert accept_only_ports(raw, listener, listener)
+        # co przyszło przed założeniem filtra, czeka już w kolejce gniazda
+        raw.setblocking(False)
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                raw.recv(4096)
+        raw.settimeout(1.0)
+        with socket.create_connection((LOCAL, listener)):
+            seen = [raw.recv(4096) for _ in range(2)]   # SYN i ACK klienta
+        ports = {parse_tcp_header(data[20:]).dport for data in seen}
+    assert ports == {listener}
+
+
+@only_linux
+def test_nothing_stays_open_when_the_system_refuses_halfway(monkeypatch):
+    """Zabrakło deskryptorów na trzeci socket: dwa pierwsze trzeba oddać."""
+    opened = []
+
+    class Limited(socket.socket):
+        def __init__(self, *args):
+            if len(opened) == 2:
+                raise OSError(24, "Too many open files")
+            super().__init__(*args)
+            opened.append(self)
+
+    monkeypatch.setattr(module, "raw_problem", lambda: None)
+    monkeypatch.setattr(module.socket, "socket", Limited)
+    with pytest.raises(RawSocketError, match="Too many open files"):
+        open_wire((socket.IPPROTO_TCP,), (40000, 40031), (3,))
+    assert [sock.fileno() for sock in opened] == [-1, -1]
+
+
+# ---------------------------------------------------------------------------
+# Kto jest w tej samej sieci
+# ---------------------------------------------------------------------------
+
+
+def _routes(*rows):
+    """/proc/net/route: adresy jako liczby w kolejności bajtów maszyny."""
+    def number(ip):
+        return f"{int.from_bytes(socket.inet_aton(ip), sys.byteorder):08X}"
+
+    lines = ["Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT"]
+    for iface, network, gateway, metric, mask in rows:
+        lines.append("\t".join([iface, number(network), number(gateway), "0001", "0", "0",
+                                str(metric), number(mask), "0", "0", "0"]))
+    return "\n".join(lines) + "\n"
+
+
+ROUTES = _routes(
+    ("eth0", "0.0.0.0", "192.168.1.1", 100, "0.0.0.0"),
+    ("eth0", "192.168.1.0", "0.0.0.0", 100, "255.255.255.0"),
+    ("wlan0", "192.168.1.0", "0.0.0.0", 600, "255.255.255.0"),
+    ("vpn0", "10.0.0.0", "0.0.0.0", 0, "255.0.0.0"),
+    ("eth0", "10.5.0.0", "192.168.1.9", 0, "255.255.0.0"),
+)
+
+
+@pytest.mark.parametrize(
+    "ip, interface",
+    [
+        ("192.168.1.77", "eth0"),    # niższa metryka wygrywa z wlan0
+        ("10.1.2.3", "vpn0"),
+        ("10.5.1.1", None),          # dłuższa maska, ale przez router
+        ("8.8.8.8", None),           # trasa domyślna
+    ],
+)
+def test_local_interface_follows_the_routing_table(ip, interface):
+    assert local_interface(ip, ROUTES) == interface
+
+
+def test_no_routing_table_means_no_arp(monkeypatch):
+    def missing(*_args, **_kwargs):
+        raise FileNotFoundError("/proc/net/route")
+
+    monkeypatch.setattr("builtins.open", missing)
+    assert local_interface("192.168.1.77") is None
+
+
+@pytest.mark.parametrize("kind, flags, ethernet", [
+    ("1", "0x1003", True),        # zwykła karta
+    ("1", "0x1083", False),       # typ ten sam, ale bez ARP (np. dummy)
+    ("65534", "0x1091", False),   # tunel
+    (None, None, False),          # karta właśnie zniknęła
+])
+def test_only_ethernet_has_neighbours(tmp_path, monkeypatch, kind, flags, ethernet):
+    if kind:
+        (tmp_path / "eth7").mkdir()
+        (tmp_path / "eth7" / "type").write_text(f"{kind}\n")
+        (tmp_path / "eth7" / "flags").write_text(f"{flags}\n")
+    monkeypatch.setattr(module, "_NETWORK_CARDS", tmp_path)
+    monkeypatch.setattr(module, "local_interface", lambda _ip: "eth7")
+    module._is_ethernet.cache_clear()
+    assert ethernet_interface("192.168.1.77") == ("eth7" if ethernet else None)
+    module._is_ethernet.cache_clear()

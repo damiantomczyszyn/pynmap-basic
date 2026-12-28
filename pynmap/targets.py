@@ -26,13 +26,15 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from itertools import product
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 
 from .constants import Reason
 from .timing import TimeoutInfo
 
 if TYPE_CHECKING:
     from .discovery import PingProbe
+
+_Subject = TypeVar("_Subject")
 
 
 class TargetSpecError(ValueError):
@@ -312,28 +314,28 @@ def _safe_name(name: str) -> str:
 
 
 def ask_in_background(
-    targets: Iterable[Target], ask: Callable[[Target], None], workers: int
+    subjects: Iterable[_Subject], ask: Callable[[_Subject], None], workers: int
 ) -> Callable[[float], None]:
     """
-    Wywołuje ask(cel) dla każdego celu w wątkach i od razu wraca.
+    Wywołuje ask() dla każdego elementu w wątkach i od razu wraca.
 
     Dla pytań, na które system odpowiada po sekundach i których nie da się
     przerwać (DNS, ARP). Zwraca funkcję, która czeka na odpowiedzi najwyżej
     podaną liczbę sekund, a potem nie zadaje już nowych pytań. Wątki są typu
     "daemon", żeby żadne pytanie nie wstrzymało wyjścia z programu.
     """
-    pending: queue.SimpleQueue[Target] = queue.SimpleQueue()
-    for target in targets:
-        pending.put(target)
+    pending: queue.SimpleQueue[_Subject] = queue.SimpleQueue()
+    for subject in subjects:
+        pending.put(subject)
     given_up = threading.Event()
 
     def work() -> None:
         while not given_up.is_set():
             try:
-                target = pending.get_nowait()
+                subject = pending.get_nowait()
             except queue.Empty:
                 return
-            ask(target)
+            ask(subject)
 
     threads = [
         threading.Thread(target=work, daemon=True) for _ in range(min(workers, pending.qsize()))

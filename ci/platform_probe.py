@@ -32,14 +32,10 @@ from collections import Counter
 # uruchamiany jako `python3 ci/platform_probe.py`, więc sys.path[0] to ci/
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from pynmap.engine import (                                             # noqa: E402
-    ScanOptions,
-    max_sockets_allowed,
-    raw_scan_available,
-)
+from pynmap.engine import ScanOptions, max_sockets_allowed               # noqa: E402
 from pynmap.route_probes import ECHO, Probe, ask                       # noqa: E402
 from pynmap.scan_connect import connect_scan                           # noqa: E402
-from pynmap.scan_raw import RawSocketError, syn_scan                   # noqa: E402
+from pynmap.scan_raw import syn_scan                                   # noqa: E402
 from pynmap.scan_udp import udp_scan                                   # noqa: E402
 from pynmap.targets import Target                                      # noqa: E402
 from pynmap.timing import TIMING_TEMPLATES                             # noqa: E402
@@ -48,6 +44,7 @@ from pynmap.winsock import (                                           # noqa: E
     best_route,
     disable_syn_retransmissions,
 )
+from pynmap.wire import RawSocketError, raw_scan_available             # noqa: E402
 
 LOCAL = "127.0.0.1"
 LINGER_RST = struct.pack("hh" if sys.platform == "win32" else "ii", 1, 0)
@@ -286,11 +283,11 @@ def check_echo() -> bool:
 def show_system_arp() -> None:
     """Tak na Windowsie znajdujemy urządzenia, które nie odpowiadają na TCP."""
     section("ARP przez system")
-    direct, router = best_route("192.0.2.1") or (False, None)
-    if router is None or direct:
+    route = best_route("192.0.2.1")
+    if route is None or route.direct:
         line("router", "brak trasy domyślnej, nie ma kogo zapytać")
         return
-    mac = arp_lookup(router)
+    mac = arp_lookup(route.next_hop)
     # tylko producent karty: ten wynik bywa wklejany w publiczne miejsca
     line("odpowiedź routera", f"{mac[:8]}:.." if mac else "BRAK")
 

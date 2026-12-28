@@ -17,11 +17,18 @@ from pathlib import Path
 import pytest
 
 from pynmap.constants import WINDOWS_MAX_SOCKETS, PortState, Reason
-from pynmap.engine import ScanOptions, raw_scan_available
+from pynmap.engine import ScanOptions
 from pynmap.scan_connect import connect_scan
-from pynmap.scan_raw import RawSocketError, raw_socket_hint, syn_scan
+from pynmap.scan_raw import syn_scan
 from pynmap.targets import Target
-from pynmap.winsock import arp_lookup, best_route, disable_syn_retransmissions
+from pynmap.winsock import (
+    arp_lookup,
+    arp_lookup_all,
+    best_route,
+    disable_syn_retransmissions,
+    network_card,
+)
+from pynmap.wire import RawSocketError, raw_problem, raw_scan_available
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -47,13 +54,6 @@ def as_platform(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_linux_hint_mentions_setcap(as_platform):
-    as_platform("linux")
-    hint = raw_socket_hint()
-    assert "setcap" in hint
-    assert "-sT" in hint
-
-
 @pytest.mark.parametrize("platform, tool", [("win32", "Npcap"), ("darwin", "/dev/bpf"),
                                             ("freebsd14", "/dev/bpf")])
 def test_no_privilege_helps_outside_linux(as_platform, platform, tool):
@@ -64,14 +64,14 @@ def test_no_privilege_helps_outside_linux(as_platform, platform, tool):
     obu bezużyteczna, a skan musi odmówić, zanim cokolwiek wyśle.
     """
     as_platform(platform)
-    hint = raw_socket_hint()
-    assert "setcap" not in hint
-    assert "sudo" not in hint
-    assert tool in hint
-    assert "-sT" in hint
+    problem = raw_problem()
+    assert "setcap" not in problem
+    assert "sudo" not in problem
+    assert tool in problem
+    assert "-sT" in problem
 
     assert raw_scan_available() is False
-    with pytest.raises(RawSocketError, match="tylko na Linuksie"):
+    with pytest.raises(RawSocketError, match=f"-sS nie zadziała, bo .*{tool}"):
         syn_scan([Target(ip="127.0.0.1")], ScanOptions(ports=[80]))
 
 
@@ -81,8 +81,10 @@ def test_root_without_the_capability_gets_a_connect_scan(monkeypatch):
         raise PermissionError(errno.EPERM, "Operation not permitted")
 
     monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr("pynmap.engine.socket.socket", refuse)
+    monkeypatch.setattr("pynmap.wire.socket.socket", refuse)
     assert raw_scan_available() is False
+    with pytest.raises(RawSocketError, match="(?s)-sS nie zadziała, bo .*setcap.*-sT"):
+        syn_scan([Target(ip="127.0.0.1")], ScanOptions(ports=[80]))
 
 
 # ---------------------------------------------------------------------------
@@ -124,11 +126,26 @@ def test_windows_reaches_the_router_through_system_arp():
     route = best_route("192.0.2.1")
     if route is None:
         pytest.skip("maszyna nie ma trasy domyślnej")
-    direct, router = route
-    assert not direct
-    assert best_route(router) is not None and best_route(router)[0]
-    mac = arp_lookup(router)
+    assert not route.direct
+    assert best_route(route.next_hop) == (True, route.next_hop, route.card)
+    mac = arp_lookup(route.next_hop)
     assert mac is not None and re.fullmatch("([0-9A-F]{2}:){5}[0-9A-F]{2}", mac)
+    # Tylko ten router odpowiada; adresu z sieci do dokumentacji nie ma nigdzie
+    assert arp_lookup_all([route.next_hop, "192.0.2.1"])() == {route.next_hop: mac}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="dotyczy tylko Windowsa")
+def test_windows_describes_its_network_cards():
+    loopback = network_card(best_route("127.0.0.1").card)
+    assert loopback.is_loopback and not loopback.is_ethernet and loopback.name
+    assert re.fullmatch("{[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}}", loopback.guid)
+    route = best_route("192.0.2.1")
+    if route is None:
+        pytest.skip("maszyna nie ma trasy domyślnej")
+    card = network_card(route.card)
+    assert card.is_ethernet and len(card.mac) == 6 and any(card.mac)
+    assert card.name and card.guid != loopback.guid
+    assert network_card(987654) is None
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="dotyczy pozostałych systemów")
@@ -136,7 +153,9 @@ def test_windows_functions_do_nothing_elsewhere():
     with socket.socket() as sock:
         assert disable_syn_retransmissions(sock) is False
     assert best_route("192.0.2.1") is None
+    assert network_card(1) is None
     assert arp_lookup("192.0.2.1") is None
+    assert arp_lookup_all(["192.0.2.1"])() == {}
 
 
 # ---------------------------------------------------------------------------

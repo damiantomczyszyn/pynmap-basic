@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 
 from .constants import Protocol, ScanType, TcpFlags
 from .discovery import PingKind, PingProbe
-from .engine import ScanOptions, ScanReport, raw_scan_available
+from .engine import ScanOptions, ScanReport
 from .output import (
     VERSION,
     GrepableFormat,
@@ -36,12 +36,13 @@ from .output import (
 )
 from .ports import PortSpecError, parse_port_spec
 from .progress import Progress, keyboard
-from .scan_raw import RawSocketError, check_raw_access
+from .scan_raw import check_raw_access
 from .services import ServiceDB, ServiceDBError
 from .session import Plan, run
 from .targets import TargetSpecError, iter_targets, read_target_file
 from .timing import TIMING_TEMPLATES, TimingTemplate, seconds
 from .trace import PacketTrace
+from .wire import RawSocketError, raw_scan_available
 
 if TYPE_CHECKING:
     from .script_engine import ScriptOptions

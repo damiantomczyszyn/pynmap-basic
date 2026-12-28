@@ -21,24 +21,18 @@ otwartego portu od firewalla. -sM liczy na to samo w części systemów BSD.
 Windows odpowiada RST w obu przypadkach, więc wychodzi cały zamknięty.
 -sA nie szuka otwartych portów, tylko sprawdza, które przepuszcza firewall.
 
-nmap wysyła pakiety przez libdnet i słucha przez libpcap. Tutaj robią to
-surowe sockety, więc nie ma zależności, ale działa to tylko na Linuksie
-i tylko z CAP_NET_RAW (powody: raw_socket_hint()).
-
 Kolejkowaniem portów, retransmisjami i tempem zajmuje się UltraScan
-(engine.py). Tutaj jest tylko to, co dotyczy pakietów.
+(engine.py), a tym, którędy pakiety wychodzą i wracają, wire.py. Tutaj jest
+tylko ich treść.
 """
 
 from __future__ import annotations
 
 import errno
 import os
-import selectors
 import socket
-import sys
 from dataclasses import dataclass
 
-from .bpf import accept_only_icmp_types, accept_only_ports
 from .constants import PROBE_MSS, PROBE_WINDOW, PortState, Reason, ScanType, TcpFlags
 from .engine import (
     NO_ROUTE,
@@ -53,6 +47,7 @@ from .engine import (
 )
 from .targets import Target
 from .tcpip import (
+    ICMP_HEADER_LEN,
     ICMPHeader,
     IcmpQuote,
     IPHeader,
@@ -68,6 +63,7 @@ from .tcpip import (
 )
 from .timing import ScanPerformanceVars
 from .trace import RECEIVED, SENT
+from .wire import RawSocketError, Wire, open_wire
 
 
 @dataclass(frozen=True)
@@ -92,11 +88,6 @@ RAW_SCANS: dict[ScanType, RawScan] = {
         TcpFlags.FIN | TcpFlags.ACK, PortState.CLOSED, PortState.OPEN_FILTERED
     ),
 }
-
-RECV_BUFSIZE = 65535
-
-# Ile pakietów czytamy z jednego gniazda, zanim wrócimy do pętli.
-MAX_PACKETS_PER_POLL = 4096
 
 # Numer próby kodujemy w porcie źródłowym, jak nmap: port + 0..15 to kolejne
 # próby, port + 16..31 to pingi czasowe. Cel widzi każdą próbę jako nowe
@@ -124,47 +115,10 @@ _SEND_BUSY = {errno.ENOBUFS, errno.EAGAIN, errno.EWOULDBLOCK}
 OFTEN_SPOOFED = frozenset({25, 113, 135, 139, 445})
 
 
-class RawSocketError(RuntimeError):
-    """Brak uprawnień lub wsparcia dla surowych socketów."""
-
-
-def raw_socket_hint() -> str:
-    """
-    Co zrobić, gdy skan surowymi pakietami nie działa — zależnie od systemu.
-
-    Tylko na Linuksie brakuje uprawnień. Gdzie indziej surowe sockety nie
-    wystarczą nikomu, więc rada "uruchom jako root" prowadziłaby w ślepy
-    zaułek albo, jak na macOS, do skanu, w którym każdy port jest filtered.
-    """
-    if sys.platform == "win32":
-        reason = (
-            "Windows blokuje wysyłanie segmentów TCP przez surowe sockety "
-            "(od XP SP2), także Administratorowi. nmap używa tu sterownika Npcap."
-        )
-    elif not sys.platform.startswith("linux"):
-        reason = (
-            "Jądro macOS i systemów BSD nie przekazuje odebranych segmentów TCP "
-            "surowym socketom, także rootowi, więc skaner nie zobaczyłby żadnej "
-            "odpowiedzi. nmap czyta tu pakiety przez /dev/bpf."
-        )
-    else:
-        return (
-            "Uruchom jako root albo nadaj uprawnienie: "
-            "sudo setcap cap_net_raw+ep \"$(readlink -f \"$(which python3)\")\". "
-            "Alternatywa bez roota: -sT (connect scan)."
-        )
-    return f"{reason} Użyj -sT (connect scan), który na tym systemie działa normalnie."
-
-
 class RawScanner(UltraScan):
-    """
-    Sondy to surowe pakiety TCP.
+    """Sondy to surowe pakiety TCP."""
 
-    Trzy sockety: jeden do wysyłania (IPPROTO_RAW + IP_HDRINCL), dwa do
-    odbioru (IPPROTO_TCP i IPPROTO_ICMP).
-    """
-
-    # surowy socket odbiera wszystko, więc odpowiedź po timeoucie też widać
+    # słuchamy wszystkiego, więc odpowiedź po timeoucie też widać
     late_replies = True
     # które komunikaty ICMP nas interesują: unreachable i przekroczony TTL
     icmp_types: tuple[int, ...] = (3, 11)
@@ -177,75 +131,28 @@ class RawScanner(UltraScan):
         self.source_port = pick_source_port(opts.source_port)
         self.ttl = opts.ttl or 64
         self._hosts: dict[str, HostScanStats] = {}
-
-        self._send_sock: socket.socket | None = None
-        self._tcp_sock: socket.socket | None = None
-        self._icmp_sock: socket.socket | None = None
-        self._selector = selectors.DefaultSelector()
+        self._wire: Wire | None = None
 
     # -- cykl życia ---------------------------------------------------------
 
-    def _open_sockets(self) -> None:
-        if not sys.platform.startswith("linux"):
-            # Gniazda by się otworzyły, ale skan albo wywróciłby się przy
-            # wysyłce (Windows), albo skłamał (macOS). Lepiej odmówić od razu.
-            raise RawSocketError(
-                f"Skan {self.opts.scan_type.option} działa tylko na Linuksie. "
-                f"{raw_socket_hint()}"
-            )
+    def open(self) -> None:
+        """Rzuca RawSocketError, gdy tu nie da się wysyłać surowych pakietów."""
+        ports = self.source_port, self.source_port + 2 * _TRIES_PER_PORT_RANGE - 1
         try:
-            self._send_sock = socket.socket(
-                socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW
-            )
-            self._send_sock.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
-            # bez tego jądro odmawia wysłania pakietu na adres rozgłoszeniowy
-            self._send_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-            self._tcp_sock = socket.socket(
-                socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP
-            )
-            self._icmp_sock = socket.socket(
-                socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP
-            )
-        except OSError as exc:
-            self._close_sockets()
-            if exc.errno in (errno.EPERM, errno.EACCES):
-                raise RawSocketError(
-                    f"Skan {self.opts.scan_type.option} wymaga uprawnień do surowych "
-                    f"socketów (CAP_NET_RAW). {raw_socket_hint()}"
-                ) from exc
-            raise RawSocketError(f"Nie udało się otworzyć surowych socketów: {exc}") from exc
+            self._wire = open_wire((socket.IPPROTO_TCP,), ports, self.icmp_types)
+        except RawSocketError as exc:
+            raise RawSocketError(
+                f"{self.opts.scan_type.option} nie zadziała, bo {exc}") from exc
 
-        accept_only_ports(
-            self._tcp_sock, self.source_port, self.source_port + 2 * _TRIES_PER_PORT_RANGE - 1
-        )
-        accept_only_icmp_types(self._icmp_sock, self.icmp_types)
-        for sock, handler in (
-            (self._tcp_sock, self._handle_tcp_packet),
-            (self._icmp_sock, self._handle_icmp_packet),
-        ):
-            sock.setblocking(False)
-            try:
-                # przy szybkim skanie domyślny bufor łatwo przepełnić
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 21)
-            except OSError:
-                pass
-            self._selector.register(sock, selectors.EVENT_READ, handler)
-
-    def _close_sockets(self) -> None:
-        self._selector.close()
-        for sock in (self._send_sock, self._tcp_sock, self._icmp_sock):
-            if sock is not None:
-                sock.close()
-        self._send_sock = self._tcp_sock = self._icmp_sock = None
-
-    # -- API ----------------------------------------------------------------
+    def close(self) -> None:
+        self._wire.close()
 
     def scan(self, targets: list[Target]) -> list[HostReport]:
-        self._open_sockets()
+        self.open()
         try:
             return self._run([self._make_host(t) for t in targets])
         finally:
-            self._close_sockets()
+            self.close()
 
     def _make_host(self, target: Target) -> HostScanStats:
         host = super()._make_host(target)
@@ -312,7 +219,7 @@ class RawScanner(UltraScan):
         packet = self._build_packet(host, probe)
         probe.sent_at = clock()
         try:
-            self._send_sock.sendto(packet, (host.target.ip, 0))
+            self._wire.send(packet, host.target.ip)
         except OSError as exc:
             return self._send_failed(host, port, exc)
         host.register_sent(probe, probe.sent_at)
@@ -327,7 +234,7 @@ class RawScanner(UltraScan):
         if reason is None:
             # Cokolwiek innego dotyczy hosta, nie portu. Wyjątek zabiłby tu
             # cały skan, razem z wynikami pozostałych celów.
-            self._skip_host(host, f"sendto(): {exc.strerror or exc}")
+            self._skip_host(host, f"nie udało się wysłać pakietu: {exc.strerror or exc}")
             return Launch.HOST_LOST
         host.portlist.update_state(port, PortState.FILTERED, reason=reason)
         return Launch.SENT
@@ -335,38 +242,39 @@ class RawScanner(UltraScan):
     # -- odbiór -------------------------------------------------------------
 
     def _poll(self, timeout: float) -> None:
-        for key, _mask in self._selector.select(timeout):
-            for _ in range(MAX_PACKETS_PER_POLL):
-                try:
-                    data = key.fileobj.recv(RECV_BUFSIZE)
-                except OSError:
-                    break   # zwykle BlockingIOError: bufor opróżniony
-                now = clock()
-                if self.opts.trace and not self._is_foreign(data):
-                    self.opts.trace.packet(RECEIVED, data)
-                key.data(data, now)
+        for packet in self._wire.receive(timeout):
+            self._handle_packet(packet, clock())
 
-    def _is_foreign(self, data: bytes) -> bool:
-        """Segment z cudzej rozmowy, której port przypadkiem mieści się w naszym zakresie."""
-        ip = parse_ip_header(data)
-        return (ip is not None and ip.proto == socket.IPPROTO_TCP
-                and self._host_at(ip.src) is None)
+    def _handle_packet(self, packet: bytes, now: float) -> None:
+        ip = parse_ip_header(packet)
+        if ip is None:
+            return
+        body = packet[ip.header_len:]
+        if ip.proto == socket.IPPROTO_ICMP:
+            self._trace_received(packet)
+            icmp = parse_icmp_header(body)
+            if icmp is not None:
+                self._handle_icmp(ip, icmp, body[ICMP_HEADER_LEN:], now)
+        elif ip.proto == socket.IPPROTO_TCP:
+            host = self._host_at(ip.src)
+            if host is None:
+                return   # cudza rozmowa, której port mieści się w naszym zakresie
+            self._trace_received(packet)
+            tcp = parse_tcp_header(body)
+            if tcp is not None:
+                self._handle_tcp(host, ip, tcp, now)
+
+    def _trace_received(self, packet: bytes) -> None:
+        if self.opts.trace:
+            self.opts.trace.packet(RECEIVED, packet)
 
     def _probes_to(self, host: HostScanStats, port: int) -> list[Probe]:
         """Sondy TCP do danego portu, na które może przyjść odpowiedź."""
         return host.find_probes(port)
 
-    def _handle_tcp_packet(self, data: bytes, now: float) -> None:
-        ip = parse_ip_header(data)
-        if ip is None or ip.proto != socket.IPPROTO_TCP:
-            return
-        host = self._host_at(ip.src)
-        if host is None:
-            return
-        tcp = parse_tcp_header(data[ip.header_len:])
-        if tcp is None:
-            return
-
+    def _handle_tcp(
+        self, host: HostScanStats, ip: IPHeader, tcp: TCPHeader, now: float
+    ) -> None:
         probe = self._match_probe(self._probes_to(host, tcp.sport), tcp)
         verdict = self._interpret(probe, tcp) if probe else None
         if verdict is None:
@@ -397,8 +305,8 @@ class RawScanner(UltraScan):
         """
         Wybiera sondę, na którą przyszła ta odpowiedź.
 
-        Surowy socket odbiera cały ruch TCP wchodzący na maszynę, więc same
-        adresy nie wystarczą: porty muszą się zgadzać, a odpowiedź powinna
+        Słuchamy całego ruchu TCP wchodzącego na maszynę, więc same adresy
+        nie wystarczą: porty muszą się zgadzać, a odpowiedź powinna
         potwierdzać nasz numer sekwencyjny.
         """
         unproven = None
@@ -406,10 +314,9 @@ class RawScanner(UltraScan):
             if tcp.dport != probe.sport:
                 continue
             if tcp.flags == probe.flags and tcp.seq == probe.seq:
-                # Nasz własny pakiet. Na pętli lokalnej wraca on na surowy
-                # socket jak odpowiedź, a gdy badany port jest równy
-                # źródłowemu, zgadzają się też porty: zamknięty port
-                # wychodził jako open.
+                # Nasz własny pakiet. Na pętli lokalnej wraca on jak
+                # odpowiedź, a gdy badany port jest równy źródłowemu,
+                # zgadzają się też porty: zamknięty port wychodził jako open.
                 continue
             if tcp.flags & TcpFlags.ACK and tcp.ack == (probe.seq + 1) & 0xFFFFFFFF:
                 return probe
@@ -422,14 +329,6 @@ class RawScanner(UltraScan):
                 # z błędnym ACK odrzucamy: może dotyczyć innego połączenia.
                 unproven = probe
         return unproven
-
-    def _handle_icmp_packet(self, data: bytes, now: float) -> None:
-        ip = parse_ip_header(data)
-        if ip is None or ip.proto != socket.IPPROTO_ICMP:
-            return
-        icmp = parse_icmp_header(data[ip.header_len:])
-        if icmp is not None:
-            self._handle_icmp(ip, icmp, data[ip.header_len + 8:], now)
 
     def _handle_icmp(self, ip: IPHeader, icmp: ICMPHeader, body: bytes, now: float) -> None:
         reason = icmp_error_reason(icmp.type, icmp.code)
@@ -470,8 +369,8 @@ class RawScanner(UltraScan):
 def check_raw_access(scan_type: ScanType) -> None:
     """Rzuca RawSocketError, jeśli taki skan nie ma szans się udać."""
     scanner = RawScanner(ScanOptions(scan_type=scan_type))
-    scanner._open_sockets()
-    scanner._close_sockets()
+    scanner.open()
+    scanner.close()
 
 
 def raw_scan(targets: list[Target], opts: ScanOptions) -> list[HostReport]:

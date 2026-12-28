@@ -9,7 +9,7 @@ początku wie, jak długo czekać.
 To ten sam silnik co skan portów (UltraScan), tylko zamiast portów kolejkuje
 sondy, a pierwsza odpowiedź kończy pracę nad hostem. Trzy sposoby pytania:
 
-    ArpPing      sieć lokalna, Linux z CAP_NET_RAW. Na ARP host musi
+    ArpPing      sieć lokalna, własne ramki ARP. Na ARP host musi
                  odpowiedzieć, żeby w ogóle działać w sieci, więc firewall
                  go nie ukryje.
     RawPing      dalej niż sieć lokalna: ICMP echo (-PE), ICMP timestamp
@@ -24,15 +24,12 @@ sondy, a pierwsza odpowiedź kończy pracę nad hostem. Trzy sposoby pytania:
 from __future__ import annotations
 
 import errno
-import select
 import socket
 import struct
-import sys
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from enum import Enum
-from pathlib import Path
 
 from .constants import PortState, Reason, ScanType, TcpFlags
 from .engine import (
@@ -43,15 +40,15 @@ from .engine import (
     ScanOptions,
     UltraScan,
     clock,
-    raw_scan_available,
 )
 from .scan_connect import ConnectScanner
 from .scan_raw import RawScanner
 from .scan_udp import UdpScanner
-from .targets import Target, ask_in_background
+from .targets import Target
 from .tcpip import build_icmp_query, get_source_address, random_seq
 from .trace import RECEIVED, SENT
-from .winsock import arp_lookup, best_route
+from .winsock import arp_lookup_all, best_route
+from .wire import ETH_P_ARP, ArpWire, ethernet_interface, open_arp, raw_scan_available
 
 
 class PingKind(str, Enum):
@@ -157,7 +154,7 @@ class UdpPing(_StopAtFirstAnswer, UdpScanner):
 
 
 class RawPing(_StopAtFirstAnswer, RawScanner):
-    """ICMP i TCP przez surowe sockety. Elementem kolejki jest PingProbe."""
+    """Surowe pakiety ICMP i TCP. Elementem kolejki jest PingProbe."""
 
     icmp_types = (0, 3, 11, 14)
 
@@ -216,8 +213,6 @@ class RawPing(_StopAtFirstAnswer, RawScanner):
 # ARP
 # ---------------------------------------------------------------------------
 
-_ETH_P_ARP = 0x0806
-_ARPHRD_ETHER = 1
 _ARP_REQUEST, _ARP_REPLY = 1, 2
 _ARP_HEADER = struct.Struct("!HHBBH6s4s6s4s")
 
@@ -225,7 +220,7 @@ _ARP_HEADER = struct.Struct("!HHBBH6s4s6s4s")
 def build_arp_request(source_mac: bytes, source_ip: str, target_ip: str) -> bytes:
     """Ramka ethernetowa z pytaniem "kto ma target_ip?" do wszystkich."""
     return (
-        b"\xff" * 6 + source_mac + struct.pack("!H", _ETH_P_ARP)
+        b"\xff" * 6 + source_mac + struct.pack("!H", ETH_P_ARP)
         + _ARP_HEADER.pack(
             1, 0x0800, 6, 4, _ARP_REQUEST,
             source_mac, socket.inet_aton(source_ip),
@@ -247,7 +242,7 @@ def parse_arp_reply(frame: bytes) -> tuple[str, str] | None:
 
 
 class ArpPing(_StopAtFirstAnswer, UltraScan):
-    """Pytania ARP w jednej sieci lokalnej, przez gniazdo AF_PACKET."""
+    """Pytania ARP w jednej sieci lokalnej."""
 
     late_replies = True
 
@@ -262,14 +257,14 @@ class ArpPing(_StopAtFirstAnswer, UltraScan):
         # Zostają tu też hosty ukończone, bo jeden z nich bywa pingowany.
         # Druga odpowiedź tego samego hosta nic nie zmienia.
         self._hosts: dict[str, HostScanStats] = {}
-        self._sock: socket.socket | None = None
-        self._mac = b""
+        self._wire: ArpWire | None = None
 
     def scan(self, targets: list[Target]) -> None:
-        with _arp_socket(self.interface) as sock:
-            self._sock = sock
-            self._mac = sock.getsockname()[4]
+        self._wire = open_arp(self.interface)
+        try:
             self._run([self._make_host(target) for target in targets])
+        finally:
+            self._wire.close()
 
     def _make_host(self, target: Target) -> HostScanStats:
         host = super()._make_host(target)
@@ -282,9 +277,9 @@ class ArpPing(_StopAtFirstAnswer, UltraScan):
 
     def _launch(self, host, port, tryno, ping=False):
         probe = Probe(port=port, tryno=tryno, sent_at=clock(), ping=ping)
-        request = build_arp_request(self._mac, host.source_ip, host.target.ip)
+        request = build_arp_request(self._wire.mac, host.source_ip, host.target.ip)
         try:
-            self._sock.send(request)
+            self._wire.send(request)
         except OSError as exc:
             if exc.errno in (errno.ENOBUFS, errno.EAGAIN):
                 return Launch.DEFERRED
@@ -299,9 +294,7 @@ class ArpPing(_StopAtFirstAnswer, UltraScan):
         return 40
 
     def _poll(self, timeout: float) -> None:
-        while select.select([self._sock], [], [], timeout)[0]:
-            timeout = 0.0
-            frame = self._sock.recv(2048)
+        for frame in self._wire.receive(timeout):
             reply = parse_arp_reply(frame)
             host = self._hosts.get(reply[0]) if reply else None
             if host is None:
@@ -316,88 +309,6 @@ class ArpPing(_StopAtFirstAnswer, UltraScan):
                 self._answer(host, probes[-1], PortState.OPEN, Reason.ARPRESPONSE, clock())
 
 
-def _arp_socket(interface: str) -> socket.socket:
-    sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(_ETH_P_ARP))
-    try:
-        sock.bind((interface, _ETH_P_ARP))
-    except OSError:
-        sock.close()
-        raise
-    return sock
-
-
-def _speaks_arp(interface: str) -> bool:
-    """Tunele i pętla lokalna nie mają adresów MAC, więc nie ma kogo pytać."""
-    try:
-        with _arp_socket(interface) as sock:
-            *_, hardware_type, mac = sock.getsockname()
-    except OSError:
-        return False
-    return hardware_type == _ARPHRD_ETHER and any(mac)
-
-
-def local_interface(ip: str, routes: str | None = None) -> str | None:
-    """
-    Interfejs, przez który adres jest osiągalny bez routera; None, gdy nie jest.
-
-    Czyta /proc/net/route i wybiera trasę o najdłuższej masce, a przy równej
-    o najniższej metryce, jak jądro.
-    """
-    if routes is None:
-        try:
-            with open("/proc/net/route", encoding="ascii") as handle:
-                routes = handle.read()
-        except OSError:
-            return None
-
-    address = int.from_bytes(socket.inet_aton(ip), "big")
-    best: tuple[int, int, str, bool] | None = None
-    for line in routes.splitlines()[1:]:
-        fields = line.split()
-        # jądro drukuje adresy jako liczby w kolejności bajtów maszyny
-        network, gateway, mask = (
-            int.from_bytes(int(fields[i], 16).to_bytes(4, sys.byteorder), "big")
-            for i in (1, 2, 7)
-        )
-        if address & mask != network:
-            continue
-        candidate = (mask, -int(fields[6]), fields[0], gateway == 0)
-        if best is None or candidate[:2] > best[:2]:
-            best = candidate
-    return best[2] if best and best[3] else None
-
-
-_ETHERNET, _NO_ARP = 1, 0x80             # /sys/class/net/<interfejs>/type i flags (IFF_NOARP)
-
-
-def crosses_no_router(target: Target) -> bool:
-    """
-    Czy pakiet dojdzie do celu bez routera po drodze.
-
-    Trasa bez bramy to za mało: tak samo wygląda tunel VPN, a za nim może być
-    i dziesięć routerów. Dlatego liczy się odpowiedź na ARP albo zwykła karta
-    sieciowa. False znaczy też "nie wiadomo".
-    """
-    if target.mac:
-        return True
-    interface = None if target.is_ipv6 else local_interface(target.ip)
-    if interface is None:
-        return False
-    try:
-        kind, flags = (
-            int(Path(f"/sys/class/net/{interface}/{name}").read_text(), 0)
-            for name in ("type", "flags")
-        )
-    except (OSError, ValueError):
-        return False
-    return kind == _ETHERNET and not flags & _NO_ARP
-
-
-# Ile pytań naraz zadajemy systemowi i ile najdłużej trwa jedno (SendARP)
-_SYSTEM_ARP_WORKERS = 256
-_SYSTEM_ARP_ANSWER_S = 4.0
-
-
 def ask_system_arp(targets: list[Target]) -> Callable[[], None]:
     """
     Pytania ARP zadane przez system, gdy sami nie możemy wysłać ramki (Windows).
@@ -407,18 +318,12 @@ def ask_system_arp(targets: list[Target]) -> Callable[[], None]:
     connect(). Brak odpowiedzi nic nie zmienia, bo sieć lokalna bez adresów
     MAC (np. VPN) wygląda dla nas tak samo jak martwy host.
     """
-    local = [t for t in targets if not t.is_ipv6 and (best_route(t.ip) or (False,))[0]]
-    found: dict[str, str] = {}
-
-    def ask(target: Target) -> None:
-        mac = arp_lookup(target.ip)
-        if mac:
-            found[target.ip] = mac
-
-    wait = ask_in_background(local, ask, _SYSTEM_ARP_WORKERS)
+    routes = [(target, best_route(target.ip)) for target in targets if not target.is_ipv6]
+    local = [target for target, route in routes if route and route.direct]
+    answers = arp_lookup_all(target.ip for target in local)
 
     def collect() -> None:
-        wait(_SYSTEM_ARP_ANSWER_S * (len(local) // _SYSTEM_ARP_WORKERS + 1))
+        found = answers()
         for target in local:
             if target.ip in found:
                 target.mac = found[target.ip]
@@ -466,15 +371,12 @@ def discover(
     by_connect: list[Target] = []
     by_raw: list[Target] = []
     by_arp: dict[str, list[Target]] = defaultdict(list)
-    speaks_arp: dict[str, bool] = {}
 
     for target in targets:
         own_address = get_source_address(target.ip) == target.ip
         if use_arp and raw and not own_address and not target.is_ipv6:
-            interface = local_interface(target.ip)
-            if interface and interface not in speaks_arp:
-                speaks_arp[interface] = _speaks_arp(interface)
-            if interface and speaks_arp[interface]:
+            interface = ethernet_interface(target.ip)
+            if interface:
                 by_arp[interface].append(target)
                 continue
         if not ping or own_address:

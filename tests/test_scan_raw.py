@@ -6,7 +6,6 @@ Testy wymagające surowych socketów są pomijane bez CAP_NET_RAW, żeby
 `pytest` przechodził też na zwykłym koncie użytkownika.
 """
 
-import contextlib
 import errno
 import random
 import socket
@@ -15,9 +14,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from pynmap.bpf import accept_only_ports
 from pynmap.constants import PortState, Reason, ScanType, TcpFlags
-from pynmap.engine import Launch, ScanOptions, raw_scan_available
+from pynmap.engine import Launch, ScanOptions
 from pynmap.scan_raw import RawScanner, raw_scan, syn_scan
 from pynmap.targets import Target
 from pynmap.tcpip import (
@@ -28,6 +26,7 @@ from pynmap.tcpip import (
     parse_tcp_header,
 )
 from pynmap.timing import TIMING_TEMPLATES
+from pynmap.wire import raw_scan_available
 
 requires_raw = pytest.mark.skipif(
     not raw_scan_available(), reason="wymaga Linuksa z CAP_NET_RAW (uruchom jako root)"
@@ -48,22 +47,27 @@ def _opts(ports, **options):
 
 
 class _Wire:
-    """Gniazdo nadawcze, które zapamiętuje pakiety zamiast je wysyłać."""
+    """Kabel, który zapamiętuje wysłane pakiety, a oddaje te z listy `waiting`."""
 
     def __init__(self, error=None):
         self.error = error
         self.packets = []
+        self.waiting = []
 
-    def sendto(self, packet, _address):
+    def send(self, packet, _ip):
         if self.error:
             raise OSError(self.error, "wymuszony błąd")
         self.packets.append(packet)
 
+    def receive(self, _timeout_s):
+        while self.waiting:
+            yield self.waiting.pop(0)
+
 
 def _scanner(ports=(80,), error=None, ip=CEL, **options):
-    """Skaner i host gotowe do pracy, ale bez surowych gniazd (i bez roota)."""
+    """Skaner i host gotowe do pracy, ale bez surowych pakietów (i bez roota)."""
     scanner = RawScanner(_opts(ports, **options))
-    scanner._send_sock = _Wire(error)
+    scanner._wire = _Wire(error)
     scanner.opts.source_ip = MY
     host = scanner._make_host(Target(ip=ip))
     return scanner, host
@@ -106,7 +110,7 @@ def _launch(scanner, host, port=80, tryno=0):
 def test_reply_decides_the_port(flags, state, reason):
     scanner, host = _scanner()
     probe = _launch(scanner, host)
-    scanner._handle_tcp_packet(_tcp(80, probe.sport, flags, ack=probe.seq + 1), now=probe.sent_at)
+    scanner._handle_packet(_tcp(80, probe.sport, flags, ack=probe.seq + 1), now=probe.sent_at)
     entry = host.portlist.get(80)
     assert (entry.state, entry.reason, entry.reason_ttl) == (state, reason, 57)
     assert host.in_flight == 0
@@ -120,20 +124,20 @@ def test_ping_of_a_finished_host_is_recognised():
     """
     scanner, host = _scanner()
     probe = _launch(scanner, host)
-    scanner._handle_tcp_packet(
+    scanner._handle_packet(
         _tcp(80, probe.sport, RST | ACK, ack=probe.seq + 1), now=probe.sent_at)
     scanner._host_done(host)
     scanner._consider_ping_host(host)
     assert scanner._launch(host, 80, 0, ping=True) is Launch.SENT
     ping = next(iter(host.active.values()))
-    scanner._handle_tcp_packet(_tcp(80, ping.sport, RST | ACK, ack=ping.seq + 1), now=ping.sent_at)
+    scanner._handle_packet(_tcp(80, ping.sport, RST | ACK, ack=ping.seq + 1), now=ping.sent_at)
     assert host.in_flight == 0
 
 
 def test_bare_syn_is_a_split_handshake():
     scanner, host = _scanner()
     probe = _launch(scanner, host)
-    scanner._handle_tcp_packet(_tcp(80, probe.sport, SYN, seq=5), now=probe.sent_at)
+    scanner._handle_packet(_tcp(80, probe.sport, SYN, seq=5), now=probe.sent_at)
     assert host.portlist.get(80).state is PortState.OPEN
     assert host.portlist.get(80).reason is Reason.SYN
 
@@ -142,7 +146,7 @@ def test_ack_wraps_around_the_sequence_space():
     scanner, host = _scanner()
     probe = _launch(scanner, host)
     probe.seq = 0xFFFFFFFF
-    scanner._handle_tcp_packet(_tcp(80, probe.sport, SYN | ACK, ack=0), now=probe.sent_at)
+    scanner._handle_packet(_tcp(80, probe.sport, SYN | ACK, ack=0), now=probe.sent_at)
     assert host.portlist.get(80).state is PortState.OPEN
 
 
@@ -158,8 +162,8 @@ def test_ack_wraps_around_the_sequence_space():
 )
 def test_foreign_traffic_is_ignored(why, change):
     """
-    Surowy socket odbiera cały ruch TCP maszyny. Cudzy pakiet nie może
-    zostać policzony jako odpowiedź na naszą sondę.
+    Skaner widzi cały ruch TCP maszyny. Cudzy pakiet nie może zostać
+    policzony jako odpowiedź na naszą sondę.
     """
     scanner, host = _scanner([80, 81])
     probe = _launch(scanner, host)
@@ -170,7 +174,7 @@ def test_foreign_traffic_is_ignored(why, change):
         ack=(probe.seq + 1 + change.get("ack_offset", 0)) & 0xFFFFFFFF,
         src=change.get("src", CEL),
     )
-    scanner._handle_tcp_packet(packet, now=probe.sent_at)
+    scanner._handle_packet(packet, now=probe.sent_at)
     assert host.portlist.results == {}, why
     assert host.in_flight == 1
 
@@ -184,25 +188,25 @@ def test_rst_from_a_sloppy_stack_still_means_closed(ack):
     scanner, host = _scanner()
     probe = _launch(scanner, host)
     packet = _tcp(80, probe.sport, RST | ACK, ack=probe.seq if ack == "isn" else 0)
-    scanner._handle_tcp_packet(packet, now=probe.sent_at)
+    scanner._handle_packet(packet, now=probe.sent_at)
     assert host.portlist.get(80).state is PortState.CLOSED
 
 
 def test_own_syn_echoed_back_is_not_a_reply():
     """
-    Na pętli lokalnej nasz własny SYN wraca na surowy socket. Gdy badany port
-    jest równy źródłowemu (-g 9 -p 9), zgadzają się też porty, a goły SYN nie
-    ma ACK do sprawdzenia: zamknięty port wychodził jako open.
+    Na pętli lokalnej nasz własny SYN do nas wraca. Gdy badany port jest
+    równy źródłowemu (-g 9 -p 9), zgadzają się też porty, a goły SYN nie ma
+    ACK do sprawdzenia: zamknięty port wychodził jako open.
     """
     scanner, host = _scanner([9], ip="127.0.0.1", source_port=9)
     probe = _launch(scanner, host, port=9)
     echo = _tcp(9, 9, SYN, seq=probe.seq, src="127.0.0.1", dst="127.0.0.1")
-    scanner._handle_tcp_packet(echo, now=probe.sent_at)
+    scanner._handle_packet(echo, now=probe.sent_at)
     assert host.portlist.results == {}
     assert host.in_flight == 1
 
     answer = _tcp(9, 9, RST | ACK, ack=probe.seq + 1, src="127.0.0.1", dst="127.0.0.1")
-    scanner._handle_tcp_packet(answer, now=probe.sent_at)
+    scanner._handle_packet(answer, now=probe.sent_at)
     assert host.portlist.get(9).state is PortState.CLOSED
 
 
@@ -218,7 +222,7 @@ def test_reply_is_credited_to_the_try_it_answers(source_port):
     second = _launch(scanner, host, tryno=1)
     assert (first.sport == second.sport) is (source_port is not None)
     packet = _tcp(80, first.sport, SYN | ACK, ack=(first.seq + 1) & 0xFFFFFFFF)
-    scanner._handle_tcp_packet(packet, now=first.sent_at + 0.5)
+    scanner._handle_packet(packet, now=first.sent_at + 0.5)
     assert host.portlist.get(80).tryno == 0
     assert host.portlist.get(80).rtt_us == pytest.approx(500_000, rel=0.01)
 
@@ -229,15 +233,7 @@ def test_trace_shows_only_our_conversations():
     scanner, _host = _scanner(trace=SimpleNamespace(packet=lambda _direction, data: shown.append(data)))
     ours, foreign = _tcp(80, 40000, SYN | ACK), _tcp(80, 40000, ACK, src=ROUTER)
     error = build_ip_header(ROUTER, MY, 8, socket.IPPROTO_ICMP) + b"\3\1" + bytes(6)
-    waiting = [error, ours, foreign]
-
-    def recv(_size):
-        if not waiting:
-            raise BlockingIOError
-        return waiting.pop()
-
-    key = SimpleNamespace(fileobj=SimpleNamespace(recv=recv), data=lambda _data, _now: None)
-    scanner._selector = SimpleNamespace(select=lambda _timeout: [(key, 1)])
+    scanner._wire.waiting = [foreign, ours, error]
     scanner._poll(0)
     assert shown == [ours, error]
 
@@ -246,8 +242,7 @@ def test_trace_shows_only_our_conversations():
 def test_malformed_packets_are_ignored(garbage):
     scanner, host = _scanner()
     _launch(scanner, host)
-    scanner._handle_tcp_packet(garbage, now=1.0)
-    scanner._handle_icmp_packet(garbage, now=1.0)
+    scanner._handle_packet(garbage, now=1.0)
     assert host.portlist.results == {}
 
 
@@ -286,8 +281,7 @@ def test_mangled_replies_never_break_the_scan(scan_type):
                 _icmp(probe, rnd.choice([3, 11]), rnd.randrange(16)),
             ])
             packet = mangle(rnd, packet)
-            scanner._handle_tcp_packet(packet, now=probe.sent_at)
-            scanner._handle_icmp_packet(packet, now=probe.sent_at)
+            scanner._handle_packet(packet, now=probe.sent_at)
             understood += probe not in host.active.values()
     assert understood > 300, "test ma sens tylko wtedy, gdy część pakietów jest poprawna"
 
@@ -318,7 +312,7 @@ def test_scan_type_decides_flags_and_meaning(scan_type, flags, on_rst, on_silenc
     """Tabela zgodna z prawdziwym nmapem 7.94 (ci/nmap_diff.py porównuje na żywo)."""
     scanner, host = _scanner([80, 81], scan_type=scan_type)
     probe = _launch(scanner, host)
-    tcp = parse_tcp_header(scanner._send_sock.packets[0][20:])
+    tcp = parse_tcp_header(scanner._wire.packets[0][20:])
     assert tcp.flags == flags
     assert (tcp.ack != 0) is bool(flags & ACK), "pole ACK bez flagi zdradza skaner"
     assert tcp.header_len == (24 if flags & SYN else 20), "MSS tylko w SYN"
@@ -328,7 +322,7 @@ def test_scan_type_decides_flags_and_meaning(scan_type, flags, on_rst, on_silenc
         reply = _tcp(80, probe.sport, RST, seq=probe.ack, window=0)
     else:
         reply = _tcp(80, probe.sport, RST | ACK, ack=probe.seq + bool(flags & (SYN | F)), window=0)
-    scanner._handle_tcp_packet(reply, now=probe.sent_at)
+    scanner._handle_packet(reply, now=probe.sent_at)
     assert host.portlist.get(80).state is on_rst
 
     host.finalize()
@@ -338,7 +332,7 @@ def test_scan_type_decides_flags_and_meaning(scan_type, flags, on_rst, on_silenc
 def test_window_scan_reads_the_window():
     scanner, host = _scanner(scan_type=ScanType.WINDOW)
     probe = _launch(scanner, host)
-    scanner._handle_tcp_packet(
+    scanner._handle_packet(
         _tcp(80, probe.sport, RST, seq=probe.ack, window=4096), now=probe.sent_at
     )
     assert host.portlist.get(80).state is OPEN
@@ -347,7 +341,7 @@ def test_window_scan_reads_the_window():
 def test_syn_ack_means_nothing_unless_we_sent_a_syn_scan():
     scanner, host = _scanner(scan_type=ScanType.FIN)
     probe = _launch(scanner, host)
-    scanner._handle_tcp_packet(
+    scanner._handle_packet(
         _tcp(80, probe.sport, SYN | ACK, ack=probe.seq + 1), now=probe.sent_at
     )
     assert host.portlist.results == {}
@@ -357,8 +351,8 @@ def test_scanflags_change_the_probe_but_not_the_meaning():
     """--scanflags SYNFIN z -sS: inny pakiet, ta sama tabela odpowiedzi."""
     scanner, host = _scanner(tcp_flags=SYN | F)
     probe = _launch(scanner, host)
-    assert parse_tcp_header(scanner._send_sock.packets[0][20:]).flags == SYN | F
-    scanner._handle_tcp_packet(
+    assert parse_tcp_header(scanner._wire.packets[0][20:]).flags == SYN | F
+    scanner._handle_packet(
         _tcp(80, probe.sport, SYN | ACK, ack=probe.seq + 1), now=probe.sent_at
     )
     assert host.portlist.get(80).state is OPEN
@@ -386,47 +380,6 @@ def test_scan_types_against_the_real_linux_stack(
 
 
 # ---------------------------------------------------------------------------
-# Filtr BPF
-# ---------------------------------------------------------------------------
-
-
-@requires_raw
-def test_kernel_filter_lets_through_only_our_ports(listener):
-    """
-    Filtr działa w jądrze, więc jego błąd wyglądałby jak cisza ze wszystkich
-    portów. Sprawdzamy na żywym ruchu, co dociera do gniazda.
-    """
-    with socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP) as raw:
-        assert accept_only_ports(raw, listener, listener)
-        # co przyszło przed założeniem filtra, czeka już w kolejce gniazda
-        raw.setblocking(False)
-        with contextlib.suppress(BlockingIOError):
-            while True:
-                raw.recv(4096)
-        raw.settimeout(1.0)
-        with socket.create_connection(("127.0.0.1", listener)):
-            seen = [raw.recv(4096) for _ in range(2)]   # SYN i ACK klienta
-        ports = {parse_tcp_header(data[20:]).dport for data in seen}
-    assert ports == {listener}
-
-
-@requires_raw
-def test_scanner_sockets_are_filtered(listener):
-    """Miejsce wywołania: cudzy ruch nie może trafić do skanera."""
-    scanner = RawScanner(_opts([80]))
-    scanner._open_sockets()
-    try:
-        with socket.create_connection(("127.0.0.1", listener)):
-            pass
-        with pytest.raises(BlockingIOError):
-            while True:                       # inne programy też mogą akurat używać localhost
-                segment = parse_tcp_header(scanner._tcp_sock.recv(4096)[20:])
-                assert listener not in (segment.sport, segment.dport)
-    finally:
-        scanner._close_sockets()
-
-
-# ---------------------------------------------------------------------------
 # Błędy ICMP
 # ---------------------------------------------------------------------------
 
@@ -449,7 +402,7 @@ def test_icmp_error_filters_the_quoted_port(kind, code, reason):
     """Lista kodów z dokumentacji nmapa: typ 3, kody 0, 1, 2, 3, 9, 10 i 13."""
     scanner, host = _scanner([80, 81])
     probe = _launch(scanner, host)
-    scanner._handle_icmp_packet(_icmp(probe, kind, code), now=probe.sent_at)
+    scanner._handle_packet(_icmp(probe, kind, code), now=probe.sent_at)
     entry = host.portlist.get(80)
     assert (entry.state, entry.reason, entry.reason_ttl) == (PortState.FILTERED, reason, 61)
     assert not host.portlist.has_result(81)
@@ -460,7 +413,7 @@ def test_other_icmp_messages_say_nothing_about_ports(kind, code):
     assert icmp_error_reason(kind, code) is None
     scanner, host = _scanner()
     probe = _launch(scanner, host)
-    scanner._handle_icmp_packet(_icmp(probe, kind, code), now=probe.sent_at)
+    scanner._handle_packet(_icmp(probe, kind, code), now=probe.sent_at)
     assert host.portlist.results == {}
 
 
@@ -477,7 +430,7 @@ def test_other_icmp_messages_say_nothing_about_ports(kind, code):
 def test_icmp_error_about_someone_elses_packet_is_ignored(change):
     scanner, host = _scanner([80, 81])
     probe = _launch(scanner, host)
-    scanner._handle_icmp_packet(_icmp(probe, 3, 1, **change), now=probe.sent_at)
+    scanner._handle_packet(_icmp(probe, 3, 1, **change), now=probe.sent_at)
     assert host.portlist.results == {}
 
 
@@ -489,7 +442,7 @@ def test_icmp_error_about_someone_elses_packet_is_ignored(change):
 def test_probe_is_a_syn_with_the_expected_fields():
     scanner, host = _scanner(ttl=37)
     probe = _launch(scanner, host)
-    packet = scanner._send_sock.packets[0]
+    packet = scanner._wire.packets[0]
     ip = parse_ip_header(packet)
     tcp = parse_tcp_header(packet[ip.header_len:])
     assert (ip.src, ip.dst, ip.ttl) == (MY, CEL, 37)
@@ -535,7 +488,7 @@ def test_unreachable_destination_filters_the_port(code, reason):
 def test_unknown_send_error_skips_the_host_without_raising():
     scanner, host = _scanner(error=errno.EINVAL)
     assert scanner._launch(host, 80, 0) is Launch.HOST_LOST
-    assert "sendto" in host.skip_reason
+    assert host.skip_reason == "nie udało się wysłać pakietu: wymuszony błąd"
     assert host.completed(), "kolejki niewyczyszczone, pętla główna się nie skończy"
 
 

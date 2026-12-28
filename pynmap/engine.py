@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import os
 import random
-import socket
 import sys
 import time
 from collections import OrderedDict, deque
@@ -1403,20 +1402,3 @@ def pick_source_port(requested: int | None = None) -> int:
         return requested
     span = MAX_EPHEMERAL_PORT - MIN_EPHEMERAL_PORT
     return MIN_EPHEMERAL_PORT + int.from_bytes(os.urandom(2), "big") % span
-
-
-def raw_scan_available() -> bool:
-    """
-    Czy ten proces może skanować surowymi pakietami.
-
-    Sprawdzamy to wprost, a nie przez uid 0: root w kontenerze często nie ma
-    CAP_NET_RAW, a zwykły użytkownik może je mieć z setcap. Poza Linuksem
-    odpowiedź brzmi zawsze "nie", patrz raw_socket_hint() w scan_raw.py.
-    """
-    if not sys.platform.startswith("linux"):
-        return False
-    try:
-        socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP).close()
-    except OSError:
-        return False
-    return True
