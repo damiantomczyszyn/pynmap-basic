@@ -354,8 +354,8 @@ def test_card_npcap_was_detached_from(library):
 
 
 @pytest.mark.parametrize("stored, expected", [
-    (r"\Device\NPF_{CCCC}", "NPF_{CCCC}"), ("NPF_{CCCC}", "NPF_{CCCC}"),
-    (r"\Device\NPF_{GONE}", "NPF_Loopback"), (None, "NPF_Loopback"),
+    (r"\Device\{CCCC}", "NPF_{CCCC}"), (r"\Device\NPF_{CCCC}", "NPF_{CCCC}"),
+    (r"\Device\{GONE}", "NPF_Loopback"), (None, "NPF_Loopback"),
 ])
 def test_loopback_card_of_an_older_npcap(library, monkeypatch, stored, expected):
     """Starsze wersje zapisywały jej nazwę w rejestrze, a po aktualizacji wpis bywa nieaktualny."""

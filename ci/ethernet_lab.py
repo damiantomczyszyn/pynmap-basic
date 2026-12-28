@@ -29,6 +29,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
@@ -96,7 +97,6 @@ POWERSHELL = f"""
 New-VMSwitch -Name pynmap -SwitchType Internal | Out-Null
 Add-VMNetworkAdapter -ManagementOS -SwitchName pynmap -Name pynmap1
 $ours, $theirs = 'vEthernet (pynmap)', 'vEthernet (pynmap1)'
-Disable-NetAdapterBinding -Name $theirs -ComponentID ms_tcpip, ms_tcpip6
 Set-NetIPInterface -InterfaceAlias $ours -AddressFamily IPv4 -Dhcp Disabled -DadTransmits 0
 New-NetIPAddress -InterfaceAlias $ours -IPAddress {ME} -PrefixLength 24 | Out-Null
 New-NetRoute -InterfaceAlias $ours -DestinationPrefix {NETWORK} -NextHop {ROUTERS[0]} | Out-Null
@@ -114,9 +114,28 @@ def powershell(script: str) -> str:
     return done.stdout
 
 
+def wait_for_card(name: str) -> Card:
+    """
+    Otwiera kartę, która dopiero powstała.
+
+    Npcap sprzed wersji 0.9983 widzi tylko karty, które były przy starcie sterownika,
+    a każdy podłącza się do nich dopiero po chwili.
+    """
+    for action in ("stop", "start"):
+        run("net", action, "npcap")
+    deadline = time.monotonic() + 20
+    while True:
+        try:
+            return Card(name, "arp or ip")
+        except OSError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.5)
+
+
 def windows_cable() -> Cable:
     guid, mac = powershell(POWERSHELL).split()
-    card = Card(f"NPF_{guid}", "arp or ip")
+    card = wait_for_card(f"NPF_{guid}")
     waiting: list[bytes] = []
 
     def receive() -> bytes:

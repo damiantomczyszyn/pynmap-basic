@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import functools
 import os
 import platform
 import selectors
@@ -213,7 +214,8 @@ def shared_source_port() -> str:
                 sock.close()
 
 
-def show_udp_behaviour() -> None:
+def show_udp_behaviour() -> bool:
+    """Zwraca, czy system mówi o zamkniętym porcie UDP. Bez tego nie wie tego i skaner."""
     section("co system zgłasza dla UDP")
     with udp_server(True) as answering, udp_server(False) as silent:
         for label, port, sends, repeats in (
@@ -223,12 +225,16 @@ def show_udp_behaviour() -> None:
             ("zamknięty, dwa datagramy", closed_port(socket.SOCK_DGRAM), 2, 5),
         ):
             outcomes = [watch_udp(port, sends) for _ in range(repeats)]
-            for text, count in Counter(text for text, _ in outcomes).most_common():
-                slowest = max(t for seen, t in outcomes if seen == text)
+            seen = Counter(text for text, _ in outcomes)
+            if label == "port zamknięty":
+                refused = set(seen) != {"cisza"}
+            for text, count in seen.most_common():
+                slowest = max(t for outcome, t in outcomes if outcome == text)
                 line(label, f"{count}x {text}  [do {slowest * 1000:.1f} ms]")
     line("wspólny port źródłowy", shared_source_port())
     line("recvmsg / IP_RECVERR", f"{hasattr(socket.socket, 'recvmsg')} / "
                                  f"{sys.platform.startswith('linux')}")
+    return refused
 
 
 def show_system() -> None:
@@ -325,10 +331,11 @@ def tcp_ports():
 
 
 @contextlib.contextmanager
-def udp_ports():
+def udp_ports(closed: str):
+    """`closed` to stan, w którym na tym systemie ma wyjść port zamknięty."""
     with udp_server(True) as answering, udp_server(False) as silent:
         yield {answering: "open", silent: "open|filtered",
-               **{closed_port(socket.SOCK_DGRAM): "closed" for _ in range(5)}}
+               **{closed_port(socket.SOCK_DGRAM): closed for _ in range(5)}}
 
 
 def check_scanner(label: str, scan, ports=tcp_ports, source_port: int | None = None) -> bool:
@@ -359,15 +366,18 @@ def main() -> int:
     sys.stdout.reconfigure(errors="replace")   # konsola może nie znać polskich liter
     show_system()
     show_connect_behaviour()
-    show_udp_behaviour()
+    udp_refusals = show_udp_behaviour()
     show_raw_sockets()
     arp_works = sys.platform != "win32" or check_windows_arp()
     echo_works = check_echo()
 
     section("skaner kontra rzeczywistość")
     truthful = check_scanner("-sT", connect_scan)
-    truthful &= check_scanner("-sU", udp_scan, udp_ports)
-    truthful &= check_scanner("-sU -g", udp_scan, udp_ports, closed_port(socket.SOCK_DGRAM))
+    if not udp_refusals:                 # zmierzone na Windowsie ze starym Npcapem (0.96)
+        line("-sU", "system nie zgłasza tu zamkniętych portów UDP, więc zostaje open|filtered")
+    ports = functools.partial(udp_ports, "closed" if udp_refusals else "open|filtered")
+    truthful &= check_scanner("-sU", udp_scan, ports)
+    truthful &= check_scanner("-sU -g", udp_scan, ports, closed_port(socket.SOCK_DGRAM))
     if raw_scan_available() and path_problem(Target(ip=LOCAL)):
         line("-sS", f"odmowa: {syn_scan([Target(ip=LOCAL)], ScanOptions(ports=[80]))[0].skip_reason}")
     elif raw_scan_available():
