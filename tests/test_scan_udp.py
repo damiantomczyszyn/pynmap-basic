@@ -19,7 +19,9 @@ from pynmap.discovery import PingKind, PingProbe, UdpPing, _ping_options, discov
 from pynmap.engine import Launch, ScanOptions
 from pynmap.scan_udp import UdpScanner, udp_scan
 from pynmap.targets import Target
+from pynmap.tcpip import build_ip_header
 from pynmap.timing import TIMING_TEMPLATES
+from pynmap.trace import PacketTrace
 
 OPEN = (PortState.OPEN, Reason.UDPRESPONSE)
 CLOSED = (PortState.CLOSED, Reason.PORTUNREACH)
@@ -347,6 +349,109 @@ def test_who_sent_the_error_matters(reason, from_target, port_state, alive):
     assert UdpScanner(_opts(1))._icmp_verdict(reason, from_target) is port_state
     ping = UdpPing(_ping_options(_opts(1), [1], ScanType.UDP))
     assert (ping._icmp_verdict(reason, from_target) is not PortState.FILTERED) is alive
+
+
+# ---------------------------------------------------------------------------
+# Odmowy, o których system milczy (zapora Windows)
+# ---------------------------------------------------------------------------
+
+
+class Ear:
+    """Podsłuch, w którym na każdy datagram do milczącego serwera przychodzi błąd ICMP."""
+
+    def __init__(self, server, kind=3, code=3, sender="127.0.0.1", **quote):
+        self.server, self.heard, self.closed = server, 0, False
+        self.error, self.quote = (kind, code, sender), quote
+
+    def receive(self, timeout_s):
+        assert timeout_s == 0, "czekamy na gniazda, a do podsłuchu tylko zaglądamy"
+        kind, code, sender = self.error
+        for _data, port in self.server.received[self.heard:]:
+            self.heard += 1
+            fields = {"proto": socket.IPPROTO_UDP, "dst": "127.0.0.1", "source": port,
+                      "port": self.server.port, **self.quote}
+            quoted = (build_ip_header("127.0.0.1", fields["dst"], 8, fields["proto"])
+                      + struct.pack("!HHHH", fields["source"], fields["port"], 8, 0))
+            body = struct.pack("!BBHI", kind, code, 0, 0) + quoted
+            yield build_ip_header(sender, "127.0.0.1", len(body), socket.IPPROTO_ICMP, ttl=61) + body
+
+    def close(self):
+        self.closed = True
+
+
+def _scan_with_ear(monkeypatch, server, scan, **error):
+    ear = Ear(server, **error)
+    monkeypatch.setattr(scan_udp, "open_icmp_ear", lambda _targets: ear)
+    result = scan()
+    assert ear.heard and ear.closed
+    return result
+
+
+@pytest.mark.parametrize("error, verdict", [
+    ({}, CLOSED),
+    ({"sender": "192.0.2.1"}, (PortState.FILTERED, Reason.PORTUNREACH)),
+    ({"sender": "192.0.2.1", "code": 1}, (PortState.FILTERED, Reason.HOSTUNREACH)),
+    ({"code": 13}, (PortState.FILTERED, Reason.ADMINPROHIBITED)),
+    ({"kind": 11, "code": 0}, (PortState.FILTERED, Reason.TIMEEXCEEDED)),
+], ids=str)
+def test_overheard_refusal(udp_server, monkeypatch, error, verdict):
+    server = udp_server(None)
+    report = _scan_with_ear(monkeypatch, server, lambda: _scan(server.port), **error)
+    assert _verdicts(report) == {server.port: verdict}
+    assert report.portlist.results[server.port].reason_ttl == 61
+    assert len(server.received) == 1             # odmowa wystarczy, drugiego pytania nie ma
+
+
+@pytest.mark.parametrize("error", [
+    {"source": 1}, {"port": 1}, {"dst": "192.0.2.1"}, {"proto": socket.IPPROTO_TCP},
+    {"code": 4},                                 # "trzeba pofragmentować" nie dotyczy portu
+], ids=str)
+def test_overheard_error_about_something_else(udp_server, monkeypatch, error):
+    server = udp_server(None)
+    report = _scan_with_ear(monkeypatch, server, lambda: _scan(server.port), **error)
+    assert _verdicts(report) == {server.port: SILENT}
+
+
+def test_broken_packets_do_not_bother_the_ear(udp_server, monkeypatch):
+    server = udp_server(None)
+    ear = Ear(server)
+    whole = ear.receive
+    monkeypatch.setattr(ear, "receive", lambda timeout_s: (
+        packet[:size] for packet in whole(timeout_s) for size in range(len(packet))))
+    monkeypatch.setattr(scan_udp, "open_icmp_ear", lambda _targets: ear)
+    assert _verdicts(_scan(server.port)) == {server.port: SILENT}
+
+
+def test_overheard_refusal_proves_that_the_host_is_up(udp_server, monkeypatch):
+    server, target = udp_server(None), Target(ip="127.0.0.1")
+    ping = UdpPing(_ping_options(_opts(), [server.port], ScanType.UDP))
+    _scan_with_ear(monkeypatch, server, lambda: ping.scan([target]))
+    assert (target.up, target.up_reason) == (True, Reason.PORTUNREACH)
+
+
+def test_overheard_refusal_is_traced(udp_server, monkeypatch):
+    server, lines = udp_server(None), []
+    _scan_with_ear(monkeypatch, server,
+                   lambda: _scan(server.port, trace=PacketTrace(lines.append)))
+    assert [line[:4] for line in lines] == ["SENT", "RCVD"]
+    assert f"Port {server.port} unreachable (type=3/code=3)" in lines[1]
+
+
+@pytest.mark.parametrize("hidden, refused, explained", [
+    (True, False, True), (True, True, False), (False, False, False)])
+def test_hidden_refusals_are_explained(udp_server, monkeypatch, request, hidden, refused, explained):
+    """Jeden zamknięty port dowodzi, że zapora przepuszcza odmowy, więc nie ma czego tłumaczyć."""
+    monkeypatch.setattr(scan_udp, "refusals_are_hidden", lambda _target: hidden)
+    ports = [udp_server(None).port]
+    if refused:
+        ports.append(request.getfixturevalue("closed_udp_port"))
+    report = _scan(*ports)
+    assert any("zapora Windows" in note for note in report.notes) is explained
+
+
+def test_open_ports_need_no_explanation(udp_server, monkeypatch):
+    monkeypatch.setattr(scan_udp, "refusals_are_hidden", lambda _target: True)
+    assert _scan(udp_server().port).notes == []
 
 
 # ---------------------------------------------------------------------------

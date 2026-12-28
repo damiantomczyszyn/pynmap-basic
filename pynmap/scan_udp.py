@@ -11,8 +11,12 @@ nie tylko datagramy z badanego portu, ale i błędy ICMP, które wywołało:
     cisza                              -> open|filtered   (no-response)
 
 Linux podaje pełny błąd (typ, kod, nadawca, TTL) w osobnej kolejce gniazda,
-IP_RECVERR, więc wynik jest taki sam jak w nmapie. macOS i Windows zgłaszają
-tylko sam kod błędu gniazda, co wystarcza, żeby odróżnić port zamknięty.
+IP_RECVERR, więc wynik jest taki sam jak w nmapie. macOS zgłasza tylko sam kod
+błędu gniazda, co wystarcza, żeby odróżnić port zamknięty.
+
+Na Windowsie odmowy od innych komputerów zatrzymuje domyślnie zapora, więc
+gniazdo o nich nie wie. Jeśli jest Npcap, słuchamy ich wprost na karcie, a jeśli
+nie ma, zamknięte porty wyglądają na open|filtered i piszemy to przy wyniku.
 
 Cisza jest tu zwykłym wynikiem. Odpowiada dopiero sama usługa, i to zwykle
 tylko na poprawne pytanie, stąd udp_payloads.py.
@@ -35,10 +39,18 @@ from .constants import PortState, Reason, ScanType
 from .engine import HostReport, HostScanStats, Launch, Probe, ScanOptions, clock
 from .scan_socket import SHARED_UDP_SOURCE_PORT, SocketScanner
 from .targets import Target
-from .tcpip import icmp_error_reason, icmpv6_error_reason
+from .tcpip import (
+    ICMP_HEADER_LEN,
+    icmp_error_reason,
+    icmpv6_error_reason,
+    parse_icmp_header,
+    parse_icmp_quote,
+    parse_ip_header,
+)
 from .timing import ScanPerformanceVars
 from .trace import RECEIVED, SENT
 from .udp_payloads import payloads_for
+from .wire import Wire, open_icmp_ear, refusals_are_hidden
 
 _OPEN = (PortState.OPEN, Reason.UDPRESPONSE)
 _CLOSED = (PortState.CLOSED, Reason.PORTUNREACH)
@@ -58,6 +70,11 @@ _SOCKET_ERRORS: dict[int, tuple[PortState, Reason]] = {
     errno.EACCES: (PortState.FILTERED, Reason.ADMINPROHIBITED),
 }
 
+_HIDDEN_REFUSALS = (
+    "zapora Windows zwykle zatrzymuje odmowy z portów UDP, więc open|filtered może tu "
+    "znaczyć closed (z Npcapem, https://npcap.com, program je słyszy)"
+)
+
 _BUSY = {errno.ENOBUFS, errno.ENOMEM, errno.EAGAIN, errno.EWOULDBLOCK}
 
 # linux/in.h i linux/in6.h; moduł socket ich nie udostępnia
@@ -71,6 +88,9 @@ _MAX_DATAGRAM = 65535
 
 # Tyle odpowiedzi zapamiętujemy dla -sV (cały datagram w sieci Ethernet)
 MAX_KEPT_REPLY = 1500
+
+# Co ile zaglądamy do podsłuchu ICMP: select() nie umie czekać na Npcapa
+_EAR_PERIOD_S = 0.02
 
 
 class UdpScanner(SocketScanner):
@@ -91,6 +111,24 @@ class UdpScanner(SocketScanner):
             self.default_state = PortState.CLOSED_FILTERED
         if opts.source_port and not SHARED_UDP_SOURCE_PORT:
             self.max_sockets = 1
+        self._ear: Wire | None = None
+
+    def scan(self, targets: list[Target]) -> list[HostReport]:
+        self._ear = open_icmp_ear(targets)
+        try:
+            return super().scan(targets)
+        finally:
+            if self._ear:
+                self._ear.close()
+
+    def _build_report(self, host: HostScanStats) -> HostReport:
+        report = super()._build_report(host)
+        states = {result.state for result in report.results}
+        # Jedna usłyszana odmowa dowodzi, że zapora ich nie zatrzymuje
+        if (self.default_state in states and PortState.CLOSED not in states
+                and refusals_are_hidden(host.target)):
+            report.notes.append(_HIDDEN_REFUSALS)
+        return report
 
     # -- deskryptory --------------------------------------------------------
 
@@ -149,6 +187,32 @@ class UdpScanner(SocketScanner):
         super()._configure_socket(sock, host)
 
     # -- odbiór -------------------------------------------------------------
+
+    def _poll(self, timeout: float) -> None:
+        if self._ear is None:
+            super()._poll(timeout)
+            return
+        super()._poll(min(timeout, _EAR_PERIOD_S))
+        for packet in self._ear.receive(0.0):
+            self._overheard(packet, clock())
+
+    def _overheard(self, packet: bytes, now: float) -> None:
+        """Błąd ICMP z podsłuchu. O czyj datagram chodzi, mówi cytat w środku."""
+        ip = parse_ip_header(packet)
+        icmp = parse_icmp_header(packet[ip.header_len:]) if ip else None
+        quote = parse_icmp_quote(packet[ip.header_len + ICMP_HEADER_LEN:]) if icmp else None
+        reason = icmp_error_reason(icmp.type, icmp.code) if quote else None
+        if reason is None or quote.ip.proto != socket.IPPROTO_UDP:
+            return
+        source, port = quote.ports
+        for host, probe in self._pending.values():
+            if (host.target.ip, probe.port, probe.sock.getsockname()[1]) == (
+                    quote.ip.dst, port, source):
+                if self.opts.trace:
+                    self.opts.trace.packet(RECEIVED, packet)
+                state = self._icmp_verdict(reason, ip.src == host.target.ip)
+                self._answer(host, probe, state, reason, now, reason_ttl=ip.ttl)
+                return
 
     def _ready(self, host: HostScanStats, probe: Probe, now: float, code: int = 0) -> None:
         """Gniazdo ma odpowiedź. `code` to błąd, który już odebrało send()."""

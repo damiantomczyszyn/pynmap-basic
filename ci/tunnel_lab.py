@@ -240,6 +240,8 @@ def scan(arguments: str, privileged: bool) -> dict[str, Found]:
 
 
 ROUTE = [*ROUTERS, HOST]
+# Zapora Windows zatrzymuje odmowy ICMP, a Npcap nie podsłucha ich w tunelu
+REFUSED, UNREACHABLE = ("open|filtered",) * 2 if WINDOWS else ("closed", "filtered")
 SCENARIOS = {
     # Drugi nie istnieje. Windows pyta o oba przez ARP, którego w tunelu nie ma
     f"-sn --traceroute {HOST} {NOWHERE}": {HOST: ({}, ROUTE, None)},
@@ -247,9 +249,9 @@ SCENARIOS = {
     f"-sn --traceroute {HOST} {NO_PING}": {
         HOST: ({}, ROUTE, None), NO_PING: ({}, [*ROUTERS, NO_PING], None)},
     f"-sn -Pn --traceroute {NOWHERE}": {NOWHERE: ({}, list(ROUTERS), "host-unreach")},
-    # o zamkniętym porcie UDP wiadomo tylko tyle, ile system powie zwykłemu gniazdu
-    f"-sU -p 53 {HOST}": {HOST: ({"53": "closed"}, None, None)},
-    f"-sU -p 53 -Pn {NOWHERE}": {NOWHERE: ({"53": "filtered"}, None, None)},
+    # o porcie UDP wiadomo tylko tyle, ile system powie zwykłemu gniazdu
+    f"-sU -p 53 {HOST}": {HOST: ({"53": REFUSED}, None, None)},
+    f"-sU -p 53 -Pn {NOWHERE}": {NOWHERE: ({"53": UNREACHABLE}, None, None)},
 }
 
 

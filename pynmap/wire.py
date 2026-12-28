@@ -125,8 +125,8 @@ def open_wire(
 
     To pakiety wymienionych protokołów na nasze porty (od, do włącznie)
     i wymienione typy ICMP. Filtr jest tylko dla szybkości, więc skaner i tak
-    sprawdza każdy pakiet. Cele, dla których path_problem() widzi przeszkodę,
-    są pomijane.
+    sprawdza każdy pakiet. Bez protokołów kabel tylko słucha. Cele, dla których
+    path_problem() widzi przeszkodę, są pomijane.
     """
     problem = raw_problem()
     if problem:
@@ -140,6 +140,34 @@ def open_wire(
         return RawSockets(protocols, ports, icmp_types)
     except OSError as exc:
         raise RawSocketError(f"nie udało się otworzyć karty sieciowej: {exc}") from exc
+
+
+def open_icmp_ear(targets: Iterable[Target]) -> Wire | None:
+    """
+    Podsłuch błędów ICMP, o których system nie mówi gniazdom; None, gdy się nie da
+    albo nie ma po co. Npcap widzi je na karcie, zanim zajmie się nimi zapora.
+    """
+    if sys.platform != "win32" or raw_problem():
+        return None
+    try:
+        return open_wire(targets, (), (0, 0), (3, 11))
+    except RawSocketError:
+        return None
+
+
+def refusals_are_hidden(target: Target) -> bool:
+    """
+    Czy odmowy ICMP od tego celu mogą do nas nie docierać.
+
+    Zapora Windows domyślnie zatrzymuje odmowy od innych komputerów, zanim gniazdo
+    się o nich dowie (zmierzone na Windows Server 2025, dla IPv4). Słychać je
+    wtedy tylko przez open_icmp_ear().
+    """
+    if sys.platform != "win32" or target.is_ipv6:
+        return False
+    from .npcap import is_own_address
+
+    return not is_own_address(target.ip) and bool(raw_problem() or path_problem(target))
 
 
 def open_arp(interface: str | NetworkCard) -> ArpWire:

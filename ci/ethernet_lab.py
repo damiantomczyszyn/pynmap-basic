@@ -196,7 +196,9 @@ SCENARIOS = {
     f"-sX -p 22,80 {HOST}": {
         HOST: (UP, {"22": CLOSED, "80": "open|filtered no-response"}, None)},
     # o trasę pyta tu datagram UDP, a nie echo ani SYN
+    # (odmowy zatrzymuje zapora Windows, więc skan UDP musi je tam podsłuchać przez Npcapa)
     f"-sU -p 53 --traceroute {HOST}": {HOST: (UP, {"53": "closed port-unreach"}, ROUTE)},
+    f"-sU -p 53 -Pn {NOWHERE}": {NOWHERE: ("user-set", {"53": "filtered host-unreach"}, None)},
     f"-sS -p 1-1000 --open -T4 198.18.0.0/24 --exclude {ME}": {
         NEIGHBOUR: (ARPED, {"80": OPEN}, None), ROUTERS[0]: (ARPED, {"80": OPEN}, None)},
     f"-p 22,80 --traceroute {HOST} {NEIGHBOUR}": {

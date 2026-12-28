@@ -222,29 +222,37 @@ class NpcapWire:
         # adres IP celu -> karta i początek ramki
         self._ways: dict[str, tuple[Card, bytes]] = {}
         try:
-            self._find_ways(targets)
+            neighbours = self._open_cards(targets)
+            if protocols:
+                self._find_macs(neighbours)
         except OSError:
             self.close()
             raise
 
-    def _find_ways(self, targets: Iterable[Target]) -> None:
+    def _open_cards(self, targets: Iterable[Target]) -> list[tuple[Target, str, bytes, Card]]:
+        """Zwraca cele za kartami ethernetowymi: (cel, następny skok, MAC karty, karta)."""
         by_ethernet = []
         for target in targets:
             route = best_route(target.ip)
-            if _is_own_address(target.ip):
+            if is_own_address(target.ip):
                 card = self._open(loopback_card())
                 self._ways[target.ip] = card, _loopback_header(card)
             elif route:
-                by_ethernet.append((target, route, network_card(route.card)))
+                network = network_card(route.card)
+                card = self._open(f"NPF_{network.guid}")
+                by_ethernet.append((target, route.next_hop, network.mac, card))
+        return by_ethernet
+
+    def _find_macs(self, by_ethernet: list[tuple[Target, str, bytes, Card]]) -> None:
         # Adres MAC sąsiada znamy zwykle z wykrywania hostów, a routera zna system.
         # O resztę pytamy naraz, bo na każdą odpowiedź można czekać kilka sekund.
         macs = arp_lookup_all(
-            route.next_hop for target, route, _network in by_ethernet if not target.mac)()
-        for target, route, network in by_ethernet:
-            mac = target.mac or macs.get(route.next_hop)
+            next_hop for target, next_hop, _mac, _card in by_ethernet if not target.mac)()
+        for target, next_hop, own_mac, card in by_ethernet:
+            mac = target.mac or macs.get(next_hop)
             if mac:
-                start = bytes.fromhex(mac.replace(":", "")) + network.mac + _IPV4_FRAME
-                self._ways[target.ip] = self._open(f"NPF_{network.guid}"), start
+                start = bytes.fromhex(mac.replace(":", "")) + own_mac + _IPV4_FRAME
+                self._ways[target.ip] = card, start
 
     def _open(self, name: str) -> Card:
         if name not in self._cards:
@@ -293,7 +301,7 @@ class NpcapArp:
 
 def path_problem(ip: str) -> str | None:
     """Patrz path_problem() w wire.py."""
-    if _is_own_address(ip):
+    if is_own_address(ip):
         return None if loopback_card() else "nie sięga własnego adresu (Npcap bez karty loopback)"
     route = best_route(ip)
     if route is None:
@@ -305,7 +313,7 @@ def path_problem(ip: str) -> str | None:
     return problem and f"nie działa przez kartę „{network}” ({problem})"
 
 
-def _is_own_address(ip: str) -> bool:
+def is_own_address(ip: str) -> bool:
     return ip.startswith("127.") or get_source_address(ip) == ip
 
 

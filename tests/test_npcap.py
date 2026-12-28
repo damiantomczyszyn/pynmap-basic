@@ -370,6 +370,44 @@ def test_loopback_card_of_old_and_new_npcap(library, monkeypatch, stored, old, n
     assert npcap.loopback_card() == old
 
 
+def test_icmp_ear_only_listens(library):
+    """Nic nie wysyła, więc o adresy MAC nie pyta: na martwego sąsiada czekałoby się sekundy."""
+    ear = wire.open_icmp_ear([Target(ip) for ip in (PEER, REMOTE, VPN, "127.0.0.1")])
+    assert [(card.name, card.capture) for card in library.opened if not card.closed] == [
+        ("NPF_{AAAA}", "ip and (icmp[0] = 3 or icmp[0] = 11)"),
+        ("NPF_Loopback", "ip and (icmp[0] = 3 or icmp[0] = 11)")]
+    assert library.asked == [] and list(ear.receive(0.0)) == []
+    ear.close()
+
+
+def test_scan_goes_on_without_the_ear(library, monkeypatch):
+    monkeypatch.setattr(wire, "path_problem", lambda _target: None)
+    library.failing["pcap_compile"] = -1         # np. kartę wyjęto przed chwilą
+    assert wire.open_icmp_ear([Target(PEER)]) is None
+    monkeypatch.setattr(npcap, "_library", lambda: None)
+    npcap.npcap_problem.cache_clear()
+    assert wire.open_icmp_ear([Target(PEER)]) is None
+
+
+def test_other_systems_do_not_need_the_ear(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(wire, "open_wire", None)
+    assert wire.open_icmp_ear([Target(PEER)]) is None
+    assert not wire.refusals_are_hidden(Target(PEER))
+
+
+@pytest.mark.parametrize("ip, with_npcap, without", [
+    (PEER, False, True), (REMOTE, False, True), (VPN, True, True),
+    (ME, False, False), ("127.0.0.1", False, False), ("2001:db8::1", False, False),
+])
+def test_who_is_hidden_behind_the_firewall(library, monkeypatch, ip, with_npcap, without):
+    target = Target(ip, family=socket.AF_INET6 if ":" in ip else socket.AF_INET)
+    assert wire.refusals_are_hidden(target) is with_npcap
+    monkeypatch.setattr(npcap, "_library", lambda: None)
+    npcap.npcap_problem.cache_clear()
+    assert wire.refusals_are_hidden(target) is without
+
+
 def test_ethernet_neighbours_do_not_need_npcap(library, monkeypatch):
     """Tego, że do celu nie ma routera, --traceroute dowiaduje się także bez sterownika."""
     monkeypatch.setattr(npcap, "_library", lambda: None)
