@@ -206,8 +206,8 @@ class UdpScanner(SocketScanner):
             return
         source, port = quote.ports
         for host, probe in self._pending.values():
-            if (host.target.ip, probe.port, probe.sock.getsockname()[1]) == (
-                    quote.ip.dst, port, source):
+            if (probe.port, host.target.ip) == (port, quote.ip.dst) \
+                    and probe.sock.getsockname()[1] == source:
                 if self.opts.trace:
                     self.opts.trace.packet(RECEIVED, packet)
                 state = self._icmp_verdict(reason, ip.src == host.target.ip)
