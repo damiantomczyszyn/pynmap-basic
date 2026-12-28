@@ -1,6 +1,7 @@
 """Połączenia, na których rozmawiają -sV i skrypty: prawdziwe gniazda na localhost."""
 
 import asyncio
+import signal
 import socket
 import struct
 import sys
@@ -12,7 +13,17 @@ from servers import MemoryLink, certificate, server_tls
 
 from pynmap import links
 from pynmap.engine import ScanOptions
-from pynmap.links import Connection, NoAnswer, Silence, TcpLink, UdpLink, tls_context, tls_name
+from pynmap.links import (
+    Connection,
+    NoAnswer,
+    Silence,
+    TcpLink,
+    UdpLink,
+    in_time,
+    run_conversations,
+    tls_context,
+    tls_name,
+)
 from pynmap.targets import Target
 
 LOCALHOST = Target(ip="127.0.0.1")
@@ -47,6 +58,66 @@ def _says(*pieces, pause=0.0, then=None):
                 pass
 
     return talk
+
+
+# ---------------------------------------------------------------------------
+# Limit czasu i Ctrl+C
+# ---------------------------------------------------------------------------
+
+
+def test_work_in_time_and_too_late():
+    async def run():
+        assert await in_time(asyncio.sleep(0, "wynik"), 5) == "wynik"
+        assert await in_time(asyncio.sleep(0.02, "wynik"), None) == "wynik"
+        for limit_s in (0, 0.01):
+            with pytest.raises(asyncio.TimeoutError):
+                await in_time(asyncio.sleep(5), limit_s)
+
+    asyncio.run(asyncio.wait_for(run(), 2))
+
+
+def test_cancellation_is_not_lost_when_the_work_has_just_ended():
+    async def run():
+        answer = asyncio.get_running_loop().create_future()
+
+        async def talk():
+            await in_time(answer, 5)
+            pytest.fail("rozmowa trwa mimo anulowania")
+
+        task = asyncio.ensure_future(talk())
+        await asyncio.sleep(0)
+        answer.set_result(b"dane")
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+
+
+def test_ctrl_c_lets_the_conversation_clean_up():
+    ended = []
+
+    async def talk():
+        signal.raise_signal(signal.SIGINT)
+        try:
+            await asyncio.sleep(5)
+        finally:
+            await asyncio.sleep(0)               # gdyby pętla stanęła, tu by się skończyło
+            ended.append(True)
+
+    with pytest.raises(KeyboardInterrupt):
+        run_conversations(talk())
+    assert ended
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+def test_conversations_outside_the_main_thread():
+    """Sygnały może ustawiać tylko główny wątek, a skrypt da się uruchomić i z innego."""
+    seen = []
+    thread = threading.Thread(target=lambda: run_conversations(asyncio.sleep(0)) or seen.append(1))
+    thread.start()
+    thread.join(5)
+    assert seen
 
 
 # ---------------------------------------------------------------------------

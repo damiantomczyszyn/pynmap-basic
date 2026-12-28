@@ -31,7 +31,16 @@ from pathlib import Path
 
 from .constants import PortState, Protocol
 from .engine import HostReport, ScanOptions, StageClock
-from .links import Connection, NoAnswer, TcpLink, UdpLink, tls_context, tls_name
+from .links import (
+    Connection,
+    NoAnswer,
+    TcpLink,
+    UdpLink,
+    in_time,
+    run_conversations,
+    tls_context,
+    tls_name,
+)
 from .ports import PortResult, ScriptResult
 from .progress import CHECK_EVERY_S
 from .scripting import Host, Net, Port, tls
@@ -392,7 +401,7 @@ class ScriptRunner:
                 opening = TcpLink.open(target, number, self.opts,
                                        tls_context(alpn) if encrypted else None)
             try:
-                link = await asyncio.wait_for(
+                link = await in_time(
                     opening, ANSWER_TIMEOUT_S if encrypted else CONNECT_TIMEOUT_S)
             except asyncio.TimeoutError:
                 raise NoAnswer(f"port {number} nie przyjął połączenia") from None
@@ -464,4 +473,4 @@ async def _call(action: Callable, *arguments: object) -> object:
 
 def script_scan(reports: Iterable[HostReport], opts: ScanOptions, options: ScriptOptions) -> None:
     """Wygodny wrapper: uruchamia skrypty na gotowych raportach."""
-    asyncio.run(ScriptRunner(opts, options).run(list(reports)))
+    run_conversations(ScriptRunner(opts, options).run(list(reports)))

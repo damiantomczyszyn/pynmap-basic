@@ -10,15 +10,86 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import signal
 import ssl
-from collections.abc import Awaitable, Callable, Sequence
-from typing import TypeVar
+import sys
+import threading
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from typing import Any, TypeVar
 
 from .engine import ScanOptions
 from .targets import Target
 
 # Tyle nieodebranych danych trzymamy, zanim każemy drugiej stronie poczekać
 BUFFER_LIMIT = 256 * 1024
+
+_T = TypeVar("_T")
+
+
+def run_conversations(work: Coroutine[Any, Any, None]) -> None:
+    """
+    asyncio.run(), w którym Ctrl+C anuluje rozmowy, zamiast urwać je byle gdzie.
+
+    Od Pythona 3.11 asyncio.run() robi to samo. W 3.10 KeyboardInterrupt potrafi wypaść
+    między utworzeniem korutyny a czekaniem na nią i na ekranie zostaje ślad stosu.
+    """
+    if (sys.version_info >= (3, 11)
+            or threading.current_thread() is not threading.main_thread()
+            or signal.getsignal(signal.SIGINT) is not signal.default_int_handler):
+        asyncio.run(work)
+        return
+    interrupted = False
+
+    async def cancellable() -> None:
+        loop, task = asyncio.get_running_loop(), asyncio.current_task()
+
+        def interrupt(*_signal: object) -> None:
+            nonlocal interrupted
+            interrupted = True
+            signal.signal(signal.SIGINT, signal.default_int_handler)     # drugie działa od razu
+            loop.call_soon_threadsafe(task.cancel)
+
+        signal.signal(signal.SIGINT, interrupt)
+        try:
+            await work
+        except asyncio.CancelledError:
+            if not interrupted:
+                raise
+        finally:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+
+    asyncio.run(cancellable())
+    if interrupted:
+        raise KeyboardInterrupt
+
+
+async def in_time(work: Awaitable[_T], limit_s: float | None) -> _T:
+    """
+    Wynik pracy albo asyncio.TimeoutError po tylu sekundach (None = bez limitu).
+
+    To samo robi asyncio.wait_for(), ale w Pythonie 3.10 i 3.11 potrafi zgubić
+    anulowanie, gdy praca kończy się w tej samej chwili. Po Ctrl+C rozmowa trwała dalej.
+    """
+    if sys.version_info >= (3, 11):
+        async with asyncio.timeout(limit_s):
+            return await work
+    task, expired = asyncio.current_task(), False
+
+    def expire() -> None:
+        nonlocal expired
+        expired = True
+        task.cancel()
+
+    timer = None if limit_s is None else asyncio.get_running_loop().call_later(limit_s, expire)
+    try:
+        return await work
+    except asyncio.CancelledError:
+        if expired:
+            raise asyncio.TimeoutError from None
+        raise
+    finally:
+        if timer:
+            timer.cancel()
 
 
 def tls_context(alpn: Sequence[str] = ()) -> ssl.SSLContext:
@@ -186,9 +257,6 @@ class Silence(NoAnswer):
     """Usługa nie odpowiedziała w wyznaczonym czasie."""
 
 
-_T = TypeVar("_T")
-
-
 class Connection:
     """Połączenie z limitem czasu i czytaniem po wierszu albo po N bajtów."""
 
@@ -266,6 +334,6 @@ class Connection:
 
     async def _in_time(self, work: Awaitable[_T]) -> _T:
         try:
-            return await asyncio.wait_for(work, self.timeout_s)
+            return await in_time(work, self.timeout_s)
         except asyncio.TimeoutError:
             raise Silence(f"cisza przez {self.timeout_s:g} s") from None

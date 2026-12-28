@@ -31,7 +31,7 @@ from dataclasses import dataclass, replace
 
 from .constants import PortState, Protocol, Reason
 from .engine import HostReport, ScanOptions, StageClock
-from .links import Link, TcpLink, UdpLink, tls_context
+from .links import Link, TcpLink, UdpLink, in_time, run_conversations, tls_context
 from .ports import PortResult
 from .progress import CHECK_EVERY_S
 from .service_probes import Finding, ProbeDB, ServiceProbe
@@ -70,7 +70,7 @@ class ServiceScanner:
         self._clock = StageClock(opts)
 
     def scan(self, reports: list[HostReport]) -> None:
-        asyncio.run(self._scan(reports))
+        run_conversations(self._scan(reports))
 
     @property
     def tls(self) -> ssl.SSLContext:
@@ -105,7 +105,7 @@ class ServiceScanner:
             return
         async with turn:
             try:
-                result.service = await asyncio.wait_for(
+                result.service = await in_time(
                     _Interview(self, report.target, result).run(), self._clock.left(report)
                 )
             except asyncio.TimeoutError:
@@ -249,7 +249,7 @@ class _Interview:
         deadline = loop.time() + probe.wait_s
         while True:
             try:
-                chunk = await asyncio.wait_for(
+                chunk = await in_time(
                     link.receive(MAX_REPLY), max(0.0, deadline - loop.time()))
             except asyncio.TimeoutError:
                 self.wrapped = False
@@ -314,7 +314,7 @@ class _Interview:
             opening = TcpLink.open(self.target, self.result.port, self.scanner.opts,
                                     self.scanner.tls if self.tls else None)
         try:
-            link = await asyncio.wait_for(
+            link = await in_time(
                 opening, TLS_TIMEOUT_S if self.tls else CONNECT_TIMEOUT_S
             )
         except (OSError, asyncio.TimeoutError, ValueError) as exc:     # ValueError: nazwa w TLS
