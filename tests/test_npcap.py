@@ -38,6 +38,7 @@ class Library:
     """
 
     def __init__(self):
+        self.version = "1.90"
         self.cards = ["NPF_{AAAA}", "NPF_{BBBB}", "NPF_Loopback"]
         self.links = {"NPF_Loopback": 0}         # DLT_NULL; reszta to Ethernet
         self.failing = {}                        # funkcja -> co zwraca zamiast 0
@@ -49,6 +50,9 @@ class Library:
         if not name.startswith("pcap_"):
             raise AttributeError(name)
         return lambda *_args: self.failing.get(name, 0)
+
+    def pcap_lib_version(self):
+        return f"Npcap version {self.version}, based on libpcap version 1.85.0".encode()
 
     def pcap_findalldevs(self, first, error):
         if self.cards:
@@ -205,6 +209,22 @@ def test_npcap_that_shows_no_cards_does_not_work(library, error):
     problem = wire.raw_problem()
     assert "sc query npcap" in problem and "-sT" in problem
     assert error.decode() in problem
+
+
+@pytest.mark.parametrize("version", ["1.81", "1.84", "1.85", "1.86"])
+def test_driver_that_can_crash_windows_is_left_alone(library, version):
+    library.version = version
+    problem = wire.raw_problem()
+    assert f"Npcap {version}" in problem and "niebieski ekran" in problem
+    assert "https://npcap.com" in problem and "-sT" in problem
+    assert not wire.raw_scan_available()
+    assert wire.open_icmp_ear([Target(PEER)]) is None and library.opened == []
+
+
+@pytest.mark.parametrize("version", ["0.85", "0.96", "0.9983", "1.00", "1.80", "1.87", "1.90", "2.00"])
+def test_other_drivers_are_used(library, version):
+    library.version = version
+    assert wire.raw_problem() is None
 
 
 def test_npcap_with_cards_means_raw_scans(library):

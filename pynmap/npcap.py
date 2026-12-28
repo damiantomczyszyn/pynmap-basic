@@ -23,6 +23,7 @@ import functools
 import locale
 import math
 import os
+import re
 import socket
 import struct
 import time
@@ -37,6 +38,11 @@ _ETHERNET, _NULL = 1, 0                  # pcap-dlt.h: DLT_EN10MB i DLT_NULL
 _IPV4_FRAME = struct.pack("!H", 0x0800)
 _IPV4_LOOPBACK = struct.pack("=I", 2)    # AF_INET w kolejności bajtów maszyny
 _LOOPBACK_CARD = "NPF_Loopback"          # tak nazywa ją Npcap od wersji 0.9983 (2019 r.)
+
+# W tych wersjach (od, do) sterownik potrafi zawiesić cały system. Według jego listy
+# zmian 1.81-1.84 czytały pamięć za filtrowanym pakietem, awarię przy odbiorze
+# własnych wysłanych pakietów usunęła dopiero 1.86, a kolejne w odbiorze 1.87.
+_CRASHING_VERSIONS = (1, 81), (1, 86)
 
 # Ile ramek czytamy z jednej karty, zanim wrócimy do pętli skanera
 _MAX_FRAMES_AT_ONCE = 4096
@@ -105,6 +111,13 @@ def npcap_problem() -> str | None:
             "Windows nie wypuszcza segmentów TCP z surowych socketów, nawet "
             "administratorowi, a sterownika Npcap tu nie ma. Zainstaluj go ze strony "
             "https://npcap.com (nmap też go używa)."
+        )
+    version = re.search(r"Npcap\D* version (\d+)\.(\d+)", npcap_version())
+    oldest, newest = _CRASHING_VERSIONS
+    if version and oldest <= (int(version[1]), int(version[2])) <= newest:
+        return (
+            f"Npcap {version[1]}.{version[2]} potrafi wywołać niebieski ekran Windowsa, tak jak "
+            "wszystkie wersje od 1.81 do 1.86. Zaktualizuj go ze strony https://npcap.com."
         )
     cards, error = c_void_p(), ctypes.create_string_buffer(256)
     if library.pcap_findalldevs(byref(cards), error) == 0 and cards:

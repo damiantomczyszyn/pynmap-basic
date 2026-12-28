@@ -115,6 +115,10 @@ tylko wtedy, gdy przy instalacji zaznaczono „Restrict Npcap driver's access to
 Administrators only". Licencja pozwala mieć go bez opłat na pięciu komputerach,
 ale nie pozwala rozpowszechniać, dlatego trzeba go zainstalować osobno.
 
+**Npcapa w wersji od 1.81 do 1.86 najpierw zaktualizuj.** Według
+[listy zmian](https://github.com/nmap/npcap/blob/master/CHANGELOG.md) sterownika
+wersje te potrafią wywołać niebieski ekran, więc pynmap ich nie używa.
+
 **VPN i IPv6.** Npcap wysyła tylko przez Ethernet i Wi-Fi, a surowych skanów
 IPv6 pynmap jeszcze nie ma na żadnym systemie. Skan bez podanego typu użyje
 wtedy `-sT` i o tym powie, a wpisane wprost `-sS` odmówi.
