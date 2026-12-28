@@ -31,7 +31,7 @@ platformach. To jedna z przyczyn rozmiaru drzewa.
 | `scan_engine_raw.cc` | 2 201 | skany na surowych pakietach (`-sS`, `-sU`, `-sA`, …) | `scan_raw.py` (siedem skanów TCP), `discovery.py` |
 | `timing.cc` | 796 | estymator RTT, okno zatłoczenia, `RateMeter` | `timing.py` |
 | `timing.h` | 254 | `timeout_info`, `scan_performance_vars`, `ultra_timing_vals` | `timing.py` |
-| `tcpip.cc` | 1 597 | budowanie i odbiór pakietów, pcap | `tcpip.py`, `bpf.py` |
+| `tcpip.cc` | 1 597 | budowanie i odbiór pakietów, pcap | `tcpip.py`, `wire.py`, `bpf.py`, `npcap.py` |
 | `portlist.cc` | 967 | przechowywanie stanów portów | `ports.py` |
 | `targets.cc` | 622 | strumieniowanie celów, wykrywanie hostów | `targets.py`, `discovery.py` |
 | `TargetGroup.cc` | 204 | parsowanie `10.0.0-2.1-5`, CIDR | `targets.py` |
@@ -41,7 +41,8 @@ platformach. To jedna z przyczyn rozmiaru drzewa.
 **Obserwacja**: `scan_engine_connect.cc` ma tylko 664 linie, bo cała logika
 tempa, retransmisji i kolejkowania siedzi we wspólnym `scan_engine.cc`.
 Tutaj podział jest taki sam: `scan_connect.py` i `scan_raw.py` zajmują się
-gniazdami i pakietami, a kolejki, ponawianie i tempo są w `engine.py`.
+gniazdami i pakietami, a kolejki, ponawianie i tempo są w `engine.py`. To, czym
+różnią się systemy przy surowych pakietach, jest jeszcze niżej, w `wire.py`.
 
 ---
 

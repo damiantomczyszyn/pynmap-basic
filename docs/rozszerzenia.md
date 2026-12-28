@@ -1,13 +1,13 @@
 # Plan rozwoju
 
-Stan na grudzień 2026, wersja 0.6. Oznaczenia: **[S]** dzień–dwa, **[M]**
+Stan na grudzień 2026, wersja 0.7. Oznaczenia: **[S]** dzień–dwa, **[M]**
 tydzień, **[L]** kilka tygodni, **[XL]** osobny projekt.
 
 **Jest:** 9 z 14 typów skanu portów (`-sS -sT -sU -sA -sW -sF -sN -sX -sM`)
 i `--scanflags`, wykrywanie hostów (ARP, ICMP, TCP, UDP), wersje usług (`-sV`),
 skrypty (`-sC`, `--script`), śledzenie trasy (`--traceroute`), skanowanie grupami,
-limity tempa, `-oN`/`-oG`/`-oX`/`-oJ`. Wyniki i czasy zgodne z nmapem, sprawdzane
-w CI.
+limity tempa, `-oN`/`-oG`/`-oX`/`-oJ`. Skany surowe działają na Linuksie i, przez
+Npcapa, na Windowsie. Wyniki i czasy zgodne z nmapem, sprawdzane w CI.
 
 **Nie ma** rozpoznawania systemu (`-O`), ostatniego brakującego składnika `-A`.
 
@@ -15,8 +15,8 @@ w CI.
 |---|---|---|---|
 | 1 | [Więcej skryptów](#1-więcej-skryptów-sm) | S–M | mamy 26, nmap ponad 600 |
 | 2 | [IPv6 w skanach surowych](#2-ipv6-w-skanach-surowych-m) | M | dziś IPv6 obsługują tylko `-sT` i `-sU` |
-| 3 | [Skany surowe na Windowsie i macOS](#3-skany-surowe-poza-linuksem-l) | L | dziś tylko Linux |
-| 4 | [System operacyjny](#4-system-operacyjny--o-xl) | XL | |
+| 3 | [Skany surowe na macOS](#3-skany-surowe-na-macos-m) | M | dziś Linux i Windows |
+| 4 | [System operacyjny](#4-system-operacyjny--o-xl) | XL | ostatni brakujący składnik `-A` |
 | 5 | [Drobniejsze rzeczy](#5-drobniejsze-rzeczy) | S–M | |
 
 ---
@@ -43,22 +43,20 @@ hosta z osobna.
 
 ## 2. IPv6 w skanach surowych **[M]**
 
-Do wysłania SYN-a wystarczy gniazdo surowe TCP, w którym nagłówek IP buduje
-jądro. Dochodzi suma kontrolna z innym pseudonagłówkiem, ICMPv6 z innymi typami
+Na Linuksie do wysłania SYN-a wystarczy gniazdo surowe TCP, w którym nagłówek IP
+buduje jądro. Na Windowsie trzeba zbudować całą ramkę. Dochodzi suma kontrolna z innym pseudonagłówkiem, ICMPv6 z innymi typami
 i NDP zamiast ARP. Wykrywanie hostów w sieci lokalnej trzeba oprzeć na
 multicaście, bo `/64` nie da się przejrzeć po kolei.
 
 ---
 
-## 3. Skany surowe poza Linuksem **[L]**
+## 3. Skany surowe na macOS **[M]**
 
-- **Windows:** Npcap przez `ctypes` i `wpcap.dll`, z budowaniem ramek
-  ethernetowych.
-- **macOS i BSD:** wysyłanie działa, brakuje odbioru. Trzeba czytać
-  `/dev/bpf`; instrukcje filtra z `bpf.py` mają tam ten sam format.
-
-Pierwszy krok to wydzielenie z `scan_raw.py` odbioru pakietów, żeby każdy
-system miał własny.
+Skanery nie wiedzą, na jakim są systemie: dostają „kabel" z `wire.py`, który
+wysyła i odbiera pakiety. Linux ma `RawSockets`, Windows `NpcapWire`, więc na
+macOS i BSD brakuje trzeciej takiej klasy. Wysyłanie działa tam przez surowe
+gniazdo, a odbierać trzeba z `/dev/bpf`; instrukcje filtra z `bpf.py` mają tam
+ten sam format. CI ma już macOS, na którym da się to sprawdzić.
 
 ---
 

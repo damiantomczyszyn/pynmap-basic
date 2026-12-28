@@ -271,7 +271,7 @@ def build_parser() -> argparse.ArgumentParser:
                       help="nie używaj ARP w sieci lokalnej")
 
     scan = parser.add_argument_group("typ skanu (-sT i -sU wszędzie, reszta na Linuksie z "
-                                     "CAP_NET_RAW)")
+                                     "CAP_NET_RAW, na Windowsie z Npcapem)")
     group = scan.add_mutually_exclusive_group()
     scan.add_argument(ScanType.UDP.option, dest="udp_scan", action="store_true",
                       help="UDP, bez uprawnień; można łączyć z jednym ze skanów TCP")

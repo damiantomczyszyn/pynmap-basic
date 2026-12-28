@@ -14,9 +14,9 @@ sondy, a pierwsza odpowiedź kończy pracę nad hostem. Trzy sposoby pytania:
                  go nie ukryje.
     RawPing      dalej niż sieć lokalna: ICMP echo (-PE), ICMP timestamp
                  (-PP), TCP SYN (-PS), TCP ACK (-PA)
-    ConnectPing  bez uprawnień: zwykłe connect(). Odmowa też dowodzi, że
-                 host żyje. Na Windowsie równolegle pytamy o sieć lokalną
-                 przez systemowe ARP.
+    ConnectPing  gdy surowy pakiet nie dojdzie: zwykłe connect(). Odmowa też
+                 dowodzi, że host żyje. Na Windowsie równolegle pytamy
+                 o sieć lokalną przez systemowe ARP.
     UdpPing      -PU, też bez uprawnień: datagram na port, który zwykle jest
                  zamknięty. Przydaje się, gdy firewall filtruje tylko TCP.
 """

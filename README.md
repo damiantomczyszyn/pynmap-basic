@@ -83,9 +83,9 @@ Można też zainstalować polecenie `pynmap` przez `pip install -e .`
 ### Uprawnienia
 
 Bez uprawnień działają `-sT`, `-sU`, `--traceroute` i wykrywanie hostów przez `connect()`.
-Skany surowymi pakietami i ARP wymagają Linuksa oraz `CAP_NET_RAW`, czyli
-`sudo` albo polecenia poniżej. Bez podanego typu skanu program sam wybiera:
-`-sS` z uprawnieniami, `-sT` bez nich.
+Skany surowymi pakietami i ARP wymagają na Windowsie [Npcapa](#windows-i-macos), a na
+Linuksie `CAP_NET_RAW`, czyli `sudo` albo polecenia poniżej. Bez podanego typu skanu
+program sam wybiera: `-sS`, jeśli może, a jeśli nie, `-sT`.
 
 ```bash
 sudo setcap cap_net_raw+ep "$(readlink -f "$(which python3)")"
@@ -100,18 +100,31 @@ będzie mógł otwierać surowe sockety. Na maszynie współdzielonej lepsze jes
 | | `-sT` i `-sU` | `--traceroute` | wykrywanie hostów | skany surowe (`-sS`, `-sA`, …) |
 |---|---|---|---|---|
 | Linux | działają | działa | ARP, ICMP i TCP; bez uprawnień `connect()` | z `CAP_NET_RAW` |
-| Windows | działają | tylko IPv4 | ARP w sieci lokalnej, dalej `connect()` | **niedostępne** |
-| macOS | działają | tylko IPv4 | `connect()` | **niedostępne** |
+| Windows z Npcapem | działają | tylko IPv4 | ARP, ICMP i TCP | **działają** |
+| Windows bez Npcapa | działają | tylko IPv4 | ARP w sieci lokalnej, dalej `connect()` | odmawiają |
+| macOS | działają | tylko IPv4 | `connect()` | odmawiają |
 
-Poza Linuksem skany surowe od razu odmawiają, z podaniem powodu. Uprawnienia
-administratora nic tu nie zmieniają: Windows blokuje wysyłanie segmentów TCP
-przez surowe sockety, a macOS nie przekazuje im odebranych, więc każdy port
-wychodziłby jako `filtered`. nmap używa na tych systemach Npcapa i `/dev/bpf`.
+**Npcap.** Windows nie wypuszcza segmentów TCP z surowych socketów, nawet
+administratorowi. nmap omija to sterownikiem [Npcap](https://npcap.com), który
+podaje gotowe ramki wprost karcie sieciowej, i pynmap robi to samo. Instalatory
+nmapa i Wiresharka mają go w zestawie, więc możesz go już mieć. Czy działa,
+powie Ci `python ci/platform_probe.py`. Konsola administratora jest potrzebna
+tylko wtedy, gdy przy instalacji zaznaczono „Restrict Npcap driver's access to
+Administrators only". Licencja pozwala mieć go bez opłat na pięciu komputerach,
+ale nie pozwala rozpowszechniać, dlatego trzeba go zainstalować osobno.
+
+**VPN i IPv6.** Npcap wysyła tylko przez Ethernet i Wi-Fi, a surowych skanów
+IPv6 pynmap jeszcze nie ma na żadnym systemie. Skan bez podanego typu użyje
+wtedy `-sT` i o tym powie, a wpisane wprost `-sS` odmówi.
+
+**macOS.** Tu nie pomoże nawet root: jądro nie przekazuje surowym socketom
+odebranych segmentów TCP, więc każdy port wychodziłby jako `filtered`. nmap
+czyta je przez `/dev/bpf`, a pynmap jeszcze tego nie umie.
 
 Wykrywanie przez `connect()` pyta porty 80 i 443. Host, który blokuje oba,
 wygląda na martwy, tak samo jak w nmapie bez uprawnień. `-Pn` skanuje go mimo
 to, a `-PS22,8080` pyta inne porty. Na Windowsie w sieci lokalnej tego problemu
-nie ma, bo o adres MAC pytamy tam przez funkcję systemową `SendARP`.
+nie ma nawet bez Npcapa, bo o adres MAC pytamy tam przez funkcję systemową `SendARP`.
 
 Na Windowsie `-sT` wyłącza ponawianie SYN przez system. Windows ponawia SYN
 także po odmowie, więc `connect()` do zamkniętego portu zgłasza błąd dopiero
@@ -121,7 +134,8 @@ tyle nie czeka i zamknięty port wychodziłby jako `filtered`. Wymaga to Windows
 
 CI sprawdza to na prawdziwym Windowsie i macOS. Jeśli u Ciebie wynik się nie
 zgadza, uruchom diagnostykę. Mierzy, co system zgłasza dla `connect()`, UDP i echa
-ICMP, i skanuje na `localhost` porty, których stan sama ustawiła:
+ICMP, czy przez Npcapa słychać router, i skanuje na `localhost` porty, których stan
+sama ustawiła:
 
 ```bash
 python3 ci/platform_probe.py
@@ -142,7 +156,7 @@ sudo python3 -m pynmap -sn 192.168.1.0/24
 # otwarte porty na całej sieci, szybko
 sudo python3 -m pynmap -sS -p 1-1000 --open -T4 192.168.1.0/24
 
-# to samo na Windowsie albo bez uprawnień
+# to samo bez uprawnień albo na Windowsie bez Npcapa
 python3 -m pynmap -sT -p 1-1000 --open -T4 192.168.1.0/24
 
 # jeden host, wszystkie porty
@@ -421,6 +435,8 @@ pynmap/
   icmp_budget.py   -sU: kiedy cisza coś znaczy                 (nmap tego nie ma)
   udp_payloads.py  -sU: o co zapytać który port                <- payload.cc
   scan_raw.py      -sS -sA -sW -sF -sN -sX -sM                 <- scan_engine_raw.cc
+  wire.py          surowe pakiety: wysyłka i odbiór            <- libdnet, libpcap
+  npcap.py         to samo na Windowsie, przez sterownik Npcap <- libdnet, libpcap
   service_scan.py  -sV: rozmowa z usługą                       <- service_scan.cc
   service_probes.py  -sV: czytnik bazy pytań i wzorców         <- service_scan.cc
   service-probes   -sV: wbudowana baza
@@ -438,7 +454,7 @@ pynmap/
   scan_socket.py ports.py services.py vendors.py constants.py winsock.py
 
 c_reference/       silnik -sT w C11, do porównania
-ci/                porównanie z nmapem, sztuczne routery, skan kontenerów, diagnostyka
+ci/                porównanie z nmapem, sztuczne sieci, skan kontenerów, diagnostyka
 docs/              architektura nmapa, stany portów, wersje usług, skrypty, C a Python, plany
 tests/             testy (pytest); simnet.py to symulowana sieć z wirtualnym zegarem
 ```
@@ -472,7 +488,7 @@ pip install pytest
 python3 -m pytest tests/
 ```
 
-Testy surowych socketów są pomijane bez `CAP_NET_RAW`. Porównanie z nmapem
+Testy surowych pakietów są pomijane tam, gdzie nie da się ich wysłać. Porównanie z nmapem
 wymaga roota oraz pakietów `nmap`, `nftables`, `iproute2` i `openssl`:
 
 ```bash
@@ -480,8 +496,9 @@ sudo python3 ci/nmap_diff.py
 ```
 
 Na każdy push CI uruchamia testy na Linuksie (Python 3.10 i 3.13, zwykły
-użytkownik i root), Windowsie i macOS, porównanie z nmapem, trasy przez sztuczne
-routery na wszystkich trzech systemach, skan prawdziwych usług w kontenerach oraz
+użytkownik i root), Windowsie (z Npcapem i bez) i macOS, porównanie z nmapem, trasy
+przez sztuczne routery na wszystkich trzech systemach, surowe skany w sztucznej sieci
+ethernetowej na Linuksie i Windowsie, skan prawdziwych usług w kontenerach oraz
 kompilację wersji C z AddressSanitizerem.
 
 ---
@@ -492,7 +509,7 @@ kompilację wersji C z AddressSanitizerem.
 - skryptów NSE w Lua (są [własne, w Pythonie](docs/skrypty.md)),
 - skanu SCTP i protokołów IP, idle scanu,
 - IPv6 w skanach surowych (`-sT` i `-sU` obsługują oba protokoły, `--traceroute` na Linuksie),
-- skanów surowych poza Linuksem,
+- skanów surowych na macOS,
 - fragmentacji, wabików i innych technik unikania wykrycia.
 
 Program na opcję nmapa, której nie zna, odpowiada, czego mu brakuje. Plan

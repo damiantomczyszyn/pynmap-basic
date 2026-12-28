@@ -1,23 +1,11 @@
 """
-pynmap-basic — skaner portów nmapa napisany od nowa w Pythonie.
+pynmap-basic — skaner sieci wzorowany na nmapie, napisany od nowa w Pythonie.
 
-Zakres: skany TCP (connect i surowe: -sS -sA -sW -sF -sN -sX -sM),
-wykrywanie hostów, parsowanie celów i portów, estymator RTT i okno
-zatłoczenia odtworzone z algorytmów nmapa.
+Który moduł odpowiada którym plikom nmapa, mówią README.md („Jak to działa”)
+i docs/nmap-architecture.md. Stąd można go używać jako biblioteki:
 
-Mapa modułów na pliki źródłowe nmapa:
-
-    pynmap/constants.py    <- portlist.h, portreasons.h, nmap.h
-    pynmap/timing.py       <- timing.h, timing.cc
-    pynmap/targets.py      <- Target.cc, TargetGroup.cc, targets.cc
-    pynmap/ports.py        <- portlist.cc + getpts() z nmap.cc
-    pynmap/services.py     <- nmap-services + gettoppts()
-    pynmap/tcpip.py        <- tcpip.cc, libnetutil/
-    pynmap/engine.py       <- scan_engine.h, scan_engine.cc
-    pynmap/scan_connect.py <- scan_engine_connect.cc
-    pynmap/scan_raw.py     <- scan_engine_raw.cc (podzbiór TCP)
-    pynmap/output.py       <- output.cc, NmapOutputTable.cc
-    pynmap/cli.py          <- parsowanie opcji z nmap.cc
+    from pynmap import ScanOptions, Target, connect_scan
+    report, = connect_scan([Target("192.168.1.1")], ScanOptions(ports=[22, 80]))
 """
 
 from .constants import PortState, Reason, ScanType, TcpFlags

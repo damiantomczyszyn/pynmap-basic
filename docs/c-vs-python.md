@@ -9,8 +9,8 @@ więc różnice w kodzie wynikają z języka, a nie z projektu.
 |---|---|---|---|
 | **nmap** (oryginał) | C++ | ~35 000 w plikach o podobnym zakresie, ~59 000 w głównym katalogu | wszystko |
 | **`c_reference/connect_scan.c`** | C11 | 731 | `-sT`, jeden host, IPv4 |
-| **`pynmap/`** | Python 3.10+ | 7 885 w 37 modułach, 940 w 26 skryptach | [README](../README.md#użycie) |
-| z tego silnik `-sT` | | 1 637 | `engine`, `scan_connect`, `scan_socket`, `timing`, `ports`, `constants` |
+| **`pynmap/`** | Python 3.10+ | 8 284 w 39 modułach, 940 w 26 skryptach | [README](../README.md#użycie) |
+| z tego silnik `-sT` | | 1 629 | `engine`, `scan_connect`, `scan_socket`, `timing`, `ports`, `constants` |
 
 \* dla C i Pythona bez komentarzy, pustych linii i docstringów; dla nmapa
 wszystkie linie.
@@ -339,14 +339,15 @@ go to samo: licznik kolejnych porażek przy pustym zbiorze sond.
 |---|---|
 | SCTP, protokoły IP, idle scan, FTP bounce | niezrobione; jest 9 z 14 typów skanu portów |
 | system (`-O`) | osobny, duży podsystem |
-| skany surowe na Windowsie i macOS | trzeba Npcapa albo `/dev/bpf` |
+| skany surowe na macOS | trzeba czytać `/dev/bpf` |
 | IPv6 w skanach surowych | inny nagłówek i suma kontrolna |
 | fragmentacja, wabiki, fałszywy MAC | poza zakresem |
 
 Zrobione bez zewnętrznych bibliotek, choć w nmapie stoi za tym libpcap
 i libdnet: filtr BPF w jądrze (`SO_ATTACH_FILTER`, 38 linii w `bpf.py`) oraz
-ramki ARP przez `AF_PACKET`. Plan dalszych prac:
-[`rozszerzenia.md`](rozszerzenia.md).
+ramki ARP przez `AF_PACKET`. Na Windowsie bez sterownika się nie da, więc tam
+i pynmap korzysta z libpcapa: `wpcap.dll` od Npcapa, wołanej przez `ctypes`
+(`npcap.py`). Plan dalszych prac: [`rozszerzenia.md`](rozszerzenia.md).
 
 ---
 

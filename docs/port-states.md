@@ -123,7 +123,7 @@ w wybranym typie skanu.
 `SYN/ACK` znaczy **open** (`syn-ack`), ale tylko w `-sS`. Sam `SYN` też, jako
 rzadki „split handshake" (`split-handshake-syn`).
 
-Surowe gniazdo odbiera cały ruch TCP maszyny. Pakiet uznajemy za odpowiedź,
+Surowe gniazdo i Npcap widzą cały ruch TCP maszyny. Pakiet uznajemy za odpowiedź,
 gdy zgadzają się wszystkie warunki:
 
 1. adres źródłowy to skanowany host,
@@ -154,13 +154,13 @@ wywołał, a w nim nasze porty i numer sekwencyjny.
 
 ### Gdy pakiet w ogóle nie wyszedł
 
-Błąd `sendto()` to nie odpowiedź z sieci, więc liczy się, kogo dotyczy.
+Błąd wysyłania to nie odpowiedź z sieci, więc liczy się, kogo dotyczy.
 
 | `errno` | Wynik | Skąd się bierze |
 |---|---|---|
 | `EPERM`, `EACCES` | port filtered, `admin-prohibited` | lokalny firewall, dokładnie w zakresie swojej reguły |
-| `EHOSTUNREACH` | port filtered, `host-unreach` | |
-| `ENETUNREACH`, `ENETDOWN` | port filtered, `net-unreach` | |
+| `EHOSTUNREACH` | port filtered, `host-unreach` | z Npcapem: nikt nie odpowiedział na ARP |
+| `ENETUNREACH`, `ENETDOWN` | port filtered, `net-unreach` | karta sieciowa zniknęła |
 | `EHOSTDOWN` | port filtered, `no-response` | |
 | `ENOBUFS`, `EAGAIN` | port wraca do kolejki | chwilowo pełny bufor nadawczy |
 | pozostałe | pomijamy hosta i podajemy powód | |
@@ -209,9 +209,9 @@ pusty datagram.
 
 | Sonda | Kiedy | Host żyje, gdy |
 |---|---|---|
-| ARP | sieć lokalna, `CAP_NET_RAW` | odpowie |
-| ICMP echo, ICMP timestamp, `SYN` na 443, `ACK` na 80 | poza siecią lokalną, `CAP_NET_RAW` | odpowie na którąkolwiek, choćby `RST` |
-| `connect()` na 80 i 443 | bez uprawnień i dla IPv6 | połączenie się uda **albo** zostanie odrzucone |
+| ARP | sieć lokalna, surowe pakiety | odpowie |
+| ICMP echo, ICMP timestamp, `SYN` na 443, `ACK` na 80 | poza siecią lokalną, surowe pakiety | odpowie na którąkolwiek, choćby `RST` |
+| `connect()` na 80 i 443 | bez surowych pakietów, dla IPv6, a na Windowsie też przez VPN | połączenie się uda **albo** zostanie odrzucone |
 | ARP przez system (`SendARP`) | Windows, sieć lokalna, razem z `connect()` | odpowie |
 | datagram UDP | tylko na życzenie (`-PU`), do hostów, które zignorowały resztę | odpowie albo odmówi przez ICMP |
 

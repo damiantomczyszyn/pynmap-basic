@@ -28,7 +28,7 @@ from .vendors import mac_vendor
 if TYPE_CHECKING:
     from .traceroute import Hop, Route
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 TOOL = "pynmap-basic"
 PROJECT_URL = "https://github.com/damiantomczyszyn/pynmap-basic"
 
