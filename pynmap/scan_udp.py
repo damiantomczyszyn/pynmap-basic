@@ -72,7 +72,7 @@ _SOCKET_ERRORS: dict[int, tuple[PortState, Reason]] = {
 
 _HIDDEN_REFUSALS = (
     "zapora Windows zwykle zatrzymuje odmowy z portów UDP, więc open|filtered może tu "
-    "znaczyć closed (z Npcapem, https://npcap.com, program je słyszy)"
+    "znaczyć closed; poza VPN-em pomaga Npcap (https://npcap.com)"
 )
 
 _BUSY = {errno.ENOBUFS, errno.ENOMEM, errno.EAGAIN, errno.EWOULDBLOCK}

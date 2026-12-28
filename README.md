@@ -97,12 +97,14 @@ będzie mógł otwierać surowe sockety. Na maszynie współdzielonej lepsze jes
 
 ### Windows i macOS
 
-| | `-sT` i `-sU` | `--traceroute` | wykrywanie hostów | skany surowe (`-sS`, `-sA`, …) |
+`-sT`, `-sV` i skrypty działają wszędzie tak samo. Reszta zależy od systemu:
+
+| | skany surowe (`-sS`, `-sA`, …) | `-sU` | wykrywanie hostów | `--traceroute` |
 |---|---|---|---|---|
-| Linux | działają | działa | ARP, ICMP i TCP; bez uprawnień `connect()` | z `CAP_NET_RAW` |
-| Windows z Npcapem | działają | tylko IPv4 | ARP, ICMP i TCP | **działają** |
-| Windows bez Npcapa | działają | tylko IPv4 | ARP w sieci lokalnej, dalej `connect()` | odmawiają |
-| macOS | działają | tylko IPv4 | `connect()` | odmawiają |
+| Linux | z `CAP_NET_RAW` | działa | ARP, ICMP i TCP; bez uprawnień `connect()` | działa |
+| Windows z Npcapem | **działają** | działa | ARP, ICMP i TCP | tylko IPv4 |
+| Windows bez Npcapa | odmawiają | nie odróżnia portu zamkniętego od milczącego | ARP w sieci lokalnej, dalej `connect()` | tylko IPv4 |
+| macOS | odmawiają | działa | `connect()` | tylko IPv4 |
 
 **Npcap.** Windows nie wypuszcza segmentów TCP z surowych socketów, nawet
 administratorowi. nmap omija to sterownikiem [Npcap](https://npcap.com), który
@@ -135,7 +137,7 @@ tyle nie czeka i zamknięty port wychodziłby jako `filtered`. Wymaga to Windows
 CI sprawdza to na prawdziwym Windowsie i macOS. Jeśli u Ciebie wynik się nie
 zgadza, uruchom diagnostykę. Mierzy, co system zgłasza dla `connect()`, UDP i echa
 ICMP, czy przez Npcapa słychać router, i skanuje na `localhost` porty, których stan
-sama ustawiła:
+sama ustawiła. Poza `localhost` pyta tylko router:
 
 ```bash
 python3 ci/platform_probe.py
@@ -320,9 +322,11 @@ samymi dziesięcioma routerami to ok. 150 pakietów zamiast 700.
 W TCP za zamknięty i otwarty port odpowiada jądro. W UDP jest inaczej, i stąd
 trzy rzeczy, które warto wiedzieć przed pierwszym `-sU`.
 
-**Nie wymaga uprawnień**, także na Windowsie i macOS. nmap wysyła tu surowe
-pakiety, więc potrzebuje roota albo Npcapa. Zwykłe gniazdo UDP dostaje od
-systemu błąd ICMP, który wywołało, i to wystarcza.
+**Nie wymaga uprawnień.** nmap wysyła tu surowe pakiety, więc potrzebuje roota
+albo Npcapa. Zwykłe gniazdo UDP dostaje od systemu błąd ICMP, który wywołało,
+i to wystarcza. Wyjątkiem jest Windows: jego zapora domyślnie zatrzymuje odmowy
+od innych komputerów, więc bez [Npcapa](#windows-i-macos) zamknięty port wygląda
+tam na `open|filtered` i program o tym przypomina. Porty otwarte widać tak samo.
 
 **`open|filtered` znaczy „cisza".** Port milczy, bo firewall wyrzucił pytanie
 albo usługa go nie zrozumiała. Żeby tego drugiego było jak najmniej, 49 portów

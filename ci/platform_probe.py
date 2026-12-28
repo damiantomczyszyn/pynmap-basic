@@ -9,9 +9,9 @@ wprost, a na końcu skanuje porty, których stan sam ustawił.
 
     python3 ci/platform_probe.py
 
-Nie wymaga uprawnień administratora. Poza localhost wysyła najwyżej kilka pytań
-ARP do routera (tylko na Windowsie). Jako root na Linuksie i na Windowsie
-z Npcapem sprawdza też -sS, a gdzie indziej to, czy -sS odmawia. Kod wyjścia 1
+Nie wymaga uprawnień administratora. Poza localhost pyta tylko router, i tylko na
+Windowsie: przez ARP i kilkoma pustymi datagramami UDP. Jako root na Linuksie i na
+Windowsie z Npcapem sprawdza też -sS, a gdzie indziej to, czy -sS odmawia. Kod wyjścia 1
 znaczy, że skaner podał nieprawdziwy stan portu albo że nie działa echo, na
 którym opiera się --traceroute, lub Npcap.
 """
@@ -314,7 +314,26 @@ def check_windows_arp() -> bool:
     discover([router], ScanOptions(timing=TIMING_TEMPLATES[4]))
     line("router odpowiada Npcapowi", f"{router.mac[:8]}:.., {router.rtt.srtt / 1000:.1f} ms"
          if router.mac else "NIE")
+    show_refusal_from_another_computer(route.next_hop)
     return router.mac == mac
+
+
+def show_refusal_from_another_computer(ip: str) -> None:
+    """Zapora Windows zwykle ukrywa odmowy UDP przed gniazdem, a Npcap je słyszy."""
+    port = 40125                         # tu raczej nikt nie słucha; o ten pyta też -PU
+    with socket.socket(type=socket.SOCK_DGRAM) as sock:
+        sock.settimeout(1)
+        sock.connect((ip, port))
+        sock.send(b"")
+        try:
+            sock.recv(1)
+            heard = "odpowiedź"
+        except TimeoutError:
+            heard = "cisza"
+        except OSError as exc:
+            heard = errno.errorcode.get(exc.errno, exc.errno)
+    result, = udp_scan([Target(ip=ip)], ScanOptions(ports=[port]))[0].results
+    line("port UDP routera", f"dla gniazda: {heard}, dla skanera: {result.state} ({result.reason})")
 
 
 # ---------------------------------------------------------------------------

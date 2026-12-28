@@ -147,7 +147,7 @@ def open_icmp_ear(targets: Iterable[Target]) -> Wire | None:
     Podsłuch błędów ICMP, o których system nie mówi gniazdom; None, gdy się nie da
     albo nie ma po co. Npcap widzi je na karcie, zanim zajmie się nimi zapora.
     """
-    if sys.platform != "win32" or raw_problem():
+    if sys.platform != "win32":
         return None
     try:
         return open_wire(targets, (), (0, 0), (3, 11))

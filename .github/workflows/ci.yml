@@ -156,14 +156,6 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         run: python ci/tunnel_lab.py
 
-      # TYMCZASOWE: czy zamiast Npcapa wystarczy regula zapory
-      - name: Pomiar z regula zapory
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
-        continue-on-error: true
-        run: |
-          netsh advfirewall firewall add rule name=pynmap protocol=icmpv4:3,any dir=in action=allow
-          python ci/tunnel_lab.py
-
       - name: Testy z Npcapem
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         run: python -m pytest tests/ -q

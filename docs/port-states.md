@@ -183,7 +183,7 @@ cokolwiek wyślemy. Żaden z tych błędów nie przerywa skanu pozostałych cel�
 Pytania idą przez zwykłe gniazdo połączone z badanym portem. Jądro samo
 dopasowuje błąd ICMP do gniazda, które go wywołało. Na Linuksie można odczytać
 cały błąd z kolejki gniazda (`IP_RECVERR`): typ, kod, nadawcę i TTL. macOS
-i Windows podają tylko kod błędu:
+i Windows, o ile w ogóle coś powiedzą, podają tylko kod błędu:
 
 | Kod | Stan | Skąd się bierze |
 |---|---|---|
@@ -191,6 +191,22 @@ i Windows podają tylko kod błędu:
 | `EHOSTUNREACH`, `ENETUNREACH`, `ENOPROTOOPT` | filtered | inne ICMP unreachable |
 | `WSAENETRESET` (Windows) | filtered | skończył się TTL |
 | `EPERM`, `EACCES` | filtered | lokalny firewall |
+
+**Zapora Windows ukrywa odmowy.** W ustawieniach domyślnych zatrzymuje błędy ICMP
+od innych komputerów, zanim gniazdo się o nich dowie, więc zamknięty port milczy.
+Zmierzone w CI na Windows Server 2025 w sieci udawanej przez `ci/tunnel_lab.py`:
+z zaporą `open|filtered`, po jej wyłączeniu `closed`. Dlatego, gdy jest Npcap,
+skaner słucha ICMP wprost na karcie sieciowej i zna wtedy cały błąd, jak na
+Linuksie. Bez Npcapa i przez VPN zostaje `open|filtered` i uwaga przy wyniku.
+
+Bez Npcapa odmowy przepuści też reguła zapory, którą dodaje administrator:
+
+```bash
+netsh advfirewall firewall add rule name=pynmap "protocol=icmpv4:3,any" dir=in action=allow
+```
+
+Z nią zamknięty port wychodzi jako `closed` także przez VPN (zmierzone). Usuwa ją
+`netsh advfirewall firewall delete rule name=pynmap`.
 
 **Cisza to nie dowód.** Systemy limitują błędy ICMP (Linux: jeden na sekundę dla
 jednego odbiorcy), więc zamknięty port też potrafi milczeć. Skaner pamięta,
