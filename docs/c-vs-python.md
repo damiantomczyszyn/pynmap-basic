@@ -9,7 +9,7 @@ więc różnice w kodzie wynikają z języka, a nie z projektu.
 |---|---|---|---|
 | **nmap** (oryginał) | C++ | ~35 000 w plikach o podobnym zakresie, ~59 000 w głównym katalogu | wszystko |
 | **`c_reference/connect_scan.c`** | C11 | 731 | `-sT`, jeden host, IPv4 |
-| **`pynmap/`** | Python 3.10+ | 9 659 w 44 modułach, 940 w 26 skryptach | [README](../README.md#użycie) |
+| **`pynmap/`** | Python 3.10+ | 9 771 w 44 modułach, 940 w 26 skryptach | [README](../README.md#użycie) |
 | z tego silnik `-sT` | | 1 631 | `engine`, `scan_connect`, `scan_socket`, `timing`, `ports`, `constants` |
 
 \* dla C i Pythona bez komentarzy, pustych linii i docstringów; dla nmapa

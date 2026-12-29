@@ -17,6 +17,7 @@ https://www.tcpdump.org/manpages/
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import errno
 import functools
@@ -329,7 +330,8 @@ def find_macs(network: NetworkCard, ips: Collection[str]) -> dict[str, str]:
             for ip in ips:
                 if ip not in found:
                     source = get_source_address(ip) or "0.0.0.0"
-                    wire.send(build_arp_request(network.mac, source, ip))
+                    with contextlib.suppress(OSError):       # karta właśnie zniknęła
+                        wire.send(build_arp_request(network.mac, source, ip))
             deadline = time.monotonic() + patience_s
             left = patience_s
             while left >= 0:

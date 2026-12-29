@@ -238,6 +238,20 @@ W sieci lokalnej ARP działa nawet z `-Pn`, jeśli po nim jest skan surowymi
 pakietami. Adres bez odpowiedzi ARP nie istnieje, więc czekanie na jego porty
 nie ma sensu. Wyłącza to `--disable-arp-ping`.
 
+**Urządzenie włączone przed chwilą.** Gdy sąsiad raz nie odpowie na ARP, Windows
+przez blisko minutę wysyła pakiety do niego przez bramę domyślną, choćby była na innej
+karcie, a `SendARP` potrafi w tym czasie tylko czekać, o nic nie pytając (zmierzone na
+Windows Server 2025). Skan powtórzony zaraz po włączeniu urządzenia mógłby go więc nie
+znaleźć. Dlatego pynmap:
+
+- trasę czyta z tablicy systemu, zamiast pytać `GetBestRoute()` albo `connect()`,
+- z Npcapem pyta przez ARP sam, jak nmap,
+- bez Npcapa wysyła najpierw do każdego sąsiada pusty datagram UDP na port 9, ze
+  wskazaniem właściwej karty. To wystarcza, żeby Windows od razu zapytał jeszcze raz.
+
+Linux nie ma tego problemu: trasy nie zmienia, a o milczącego sąsiada pyta przy
+każdej próbie.
+
 ---
 
 ## 6. Ile razy pytamy

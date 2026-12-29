@@ -87,6 +87,7 @@ Bez uprawnień działają `-sT`, `-sV`, `-sU`, `--traceroute`, skrypty i wykrywa
 przez `connect()`. Skany surowymi pakietami, ARP i `-O` wymagają na Windowsie
 [Npcapa](#windows-i-macos), a na Linuksie `CAP_NET_RAW`, czyli `sudo` albo polecenia
 poniżej. Bez podanego typu skanu program sam wybiera: `-sS`, jeśli może, a jeśli nie, `-sT`.
+Opcja `--unprivileged` każe mu działać tak, jakby uprawnień nie było.
 
 ```bash
 sudo setcap cap_net_raw+ep "$(readlink -f "$(which python3)")"
@@ -208,7 +209,7 @@ sudo python3 -m pynmap -sS -oA raport 192.168.1.10
 | Skrypty | `-sC`, `--script`, `--script-args`, `--script-args-file`, `--script-help`, `--script-timeout`, `--script-trace` |
 | Trasa | `--traceroute`; `-A` to razem `-O -sV -sC --traceroute` |
 | Tempo | `-T0`…`-T5`, `--min-rate`, `--max-rate`, `--max-retries`, `--host-timeout`, `--scan-delay`, `--max-scan-delay`, `--{initial,min,max}-rtt-timeout`, `--{min,max}-parallelism`, `--{min,max}-hostgroup`, `--defeat-icmp-ratelimit` |
-| Pakiety | `-g`, `-S`, `--ttl` |
+| Pakiety | `-g`, `-S`, `--ttl`, `--unprivileged` |
 | Podgląd | Enter w trakcie skanu, `--stats-every`, `--noninteractive`, `--packet-trace` |
 | Wyjście | `--open`, `--reason`, `-v`, `-oN`, `-oG`, `-oX`, `-oJ`, `-oA`, `--append-output` |
 

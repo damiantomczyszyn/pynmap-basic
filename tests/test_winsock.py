@@ -145,15 +145,17 @@ def test_changed_network_is_noticed(system):
 
 @pytest.fixture
 def events(system, monkeypatch):
-    """Co po kolei zobaczył Windows: datagramy (skąd, dokąd) i pytania SendARP()."""
+    """Co po kolei zobaczył Windows: datagramy (numer karty, dokąd) i pytania SendARP()."""
     seen = []
 
     class Datagram(socket.socket):
-        def bind(self, address):
-            self.source = address
+        def setsockopt(self, *option):
+            self.option = option
 
         def sendto(self, data, address):
-            seen.append((self.source[0], address, data))
+            level, name, value = self.option
+            assert (level, name) == (0, 31)          # IPPROTO_IP, IP_UNICAST_IF
+            seen.append((int.from_bytes(value, "big"), address, data))
             if address[0].endswith(".255"):
                 raise PermissionError(13, "adres rozgłoszeniowy")
 
@@ -174,10 +176,10 @@ def events(system, monkeypatch):
 def test_neighbour_is_woken_before_the_system_asks(events):
     """
     Zmierzone na Windows Server 2025: gdy sąsiad raz nie odpowiedział, SendARP() bywa
-    głuche przez blisko minutę, a datagram z adresu właściwej karty od razu je budzi.
+    głuche przez blisko minutę, a datagram wysłany właściwą kartą od razu je budzi.
     """
     assert arp_lookup("192.168.1.20") == "A4:CF:12:AA:BB:CC"
-    assert events == [("192.168.1.5", ("192.168.1.20", 9), b""),
+    assert events == [(7, ("192.168.1.20", 9), b""),
                       ("192.168.1.5", "192.168.1.20", "SendARP")]
 
 
@@ -191,7 +193,7 @@ def test_only_neighbours_are_woken(events):
     wake_neighbour("203.0.113.9")                    # za routerem
     assert events == []
     wake_neighbour("192.168.2.20")
-    assert events == [("192.168.2.5", ("192.168.2.20", 9), b"")]
+    assert events == [(9, ("192.168.2.20", 9), b"")]
 
 
 # ---------------------------------------------------------------------------

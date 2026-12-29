@@ -85,18 +85,19 @@ class Library:
 
     def pcap_sendpacket(self, handle, frame, length):
         assert len(frame) == length
-        card = self.opened[handle - 1]
+        card, failed = self.opened[handle - 1], self.failing.get("pcap_sendpacket", 0)
         if frame[12:14] == b"\x08\x06":
             assert frame[:14] == b"\xff" * 6 + MY_MAC + b"\x08\x06"
+            assert frame[22:32] == MY_MAC + socket.inet_aton(ME)
             wanted = socket.inet_ntoa(frame[38:42])
             self.asked.append((card.name, wanted))
-            if wanted in MACS:
+            if wanted in MACS and not failed:
                 card.incoming.append(MY_MAC + MACS[wanted] + frame[12:20] + b"\0\x02"
                                      + MACS[wanted] + frame[38:42] + frame[22:32] + bytes(18))
         else:
             self.sent.append((card.name, frame))
             card.incoming += self.answer(card.name, frame)
-        return self.failing.get("pcap_sendpacket", 0)
+        return failed
 
     def pcap_next_ex(self, handle, header, data):
         incoming = self.opened[handle - 1].incoming
@@ -318,6 +319,42 @@ def test_each_card_asks_only_its_own_neighbours(library, make_wire, monkeypatch)
     for ip in (PEER, VPN):
         cable.send(b"pakiet", ip)
     assert [card for card, _frame in library.sent] == ["NPF_{AAAA}", "NPF_{BBBB}"]
+
+
+def test_nobody_waits_once_everybody_answered(library, make_wire, monkeypatch):
+    monkeypatch.setattr(npcap, "_ARP_PATIENCE_S", (60, 60, 60))
+    monkeypatch.setattr(npcap, "_wait", lambda *_args: pytest.fail("czeka bez powodu"))
+    make_wire(PEER, REMOTE)
+    assert len(library.asked) == 2
+
+
+def test_only_the_silent_ones_are_asked_again(library, make_wire):
+    make_wire(PEER, "192.168.1.77")
+    asked = [ip for _card, ip in library.asked]
+    assert (asked.count(PEER), asked.count("192.168.1.77")) == (1, 3)
+
+
+def test_answer_from_somebody_else_does_not_count(library, make_wire, monkeypatch):
+    """Na karcie słychać też odpowiedzi na pytania, które zadaje system."""
+    monkeypatch.delitem(MACS, PEER)
+
+    def somebody_else_answers(cards, timeout_s):
+        if len(library.asked) == 1:
+            reply = b"\x08\x06\0\x01\x08\0\x06\x04\0\x02" + ROUTER_MAC + socket.inet_aton(ROUTER)
+            library.opened[-1].incoming.append(MY_MAC + ROUTER_MAC + reply + bytes(28))
+            monkeypatch.setitem(MACS, PEER, PEER_MAC)        # odpowie na drugie pytanie
+
+    monkeypatch.setattr(npcap, "_ARP_PATIENCE_S", (0.001, 0.001, 0.001))
+    monkeypatch.setattr(npcap, "_wait", somebody_else_answers)
+    make_wire(PEER).send(b"pakiet", PEER)
+    assert len(library.asked) == 2 and library.sent[0][1].startswith(PEER_MAC)
+
+
+def test_card_that_disappears_while_we_ask(library, make_wire):
+    library.failing["pcap_sendpacket"] = -1
+    with pytest.raises(OSError) as failure:
+        make_wire(PEER, REMOTE).send(b"pakiet", REMOTE)
+    assert failure.value.errno == errno.EHOSTUNREACH
 
 
 def test_lost_arp_question_is_repeated(library, make_wire, monkeypatch):

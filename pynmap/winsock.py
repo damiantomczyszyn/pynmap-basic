@@ -72,6 +72,7 @@ _ROUTE_ROW = "=4s4sL4s10L"           # MIB_IPFORWARDROW
 _ADDRESS_ROW = "=4sL4s4sLHH"         # MIB_IPADDRROW
 _BUFFER_TOO_SMALL = 122              # winerror.h: ERROR_INSUFFICIENT_BUFFER
 _ETHERNET, _LOOPBACK, _WIFI = 6, 24, 71      # ipifcons.h: IF_TYPE_*
+_IP_UNICAST_IF = 31                  # ws2ipdef.h: którą kartą wysyłać
 _DISCARD = 9                         # port UDP, na którym z założenia nikt nie słucha
 
 
@@ -229,14 +230,16 @@ def wake_neighbour(ip: str) -> None:
 
     Windows jeszcze przez kilkadziesiąt sekund wysyła pakiety do niego przez bramę
     domyślną, a SendARP() umie wtedy tylko czekać, o nic nie pytając. Pusty datagram
-    z adresu właściwej karty budzi go od razu (zmierzone na Windows Server 2025).
+    wysłany właściwą kartą budzi go od razu (zmierzone na Windows Server 2025).
     Poza Windowsem i dla celów za routerem nic nie robi.
     """
     route = best_route(ip)
     if route is None or not route.direct:
         return
     with contextlib.suppress(OSError), socket.socket(type=socket.SOCK_DGRAM) as sock:
-        sock.bind((source_address(ip) or "", 0))
+        # bind() do adresu karty też by wystarczył, ale o gniazda, które ktoś jawnie
+        # wiąże z adresem, zapora Windows potrafi pytać użytkownika
+        sock.setsockopt(socket.IPPROTO_IP, _IP_UNICAST_IF, struct.pack("!L", route.card))
         sock.sendto(b"", (ip, _DISCARD))
 
 

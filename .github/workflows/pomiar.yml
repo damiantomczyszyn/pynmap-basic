@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        proba: [z1, z2, z3, z4, z5, z6, bez1, bez2]
+        proba: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -31,11 +31,4 @@ jobs:
           $options = '/loopback_support=yes', '/winpcap_mode=no', '/S'
           $done = Start-Process $installer -ArgumentList $options -Wait -PassThru
           if ($done.ExitCode) { throw "Instalator zwrócił $($done.ExitCode)" }
-      - name: Bez budzenia sasiadow
-        if: startsWith(matrix.proba, 'bez')
-        shell: bash
-        run: |
-          sed -i 's/^    wake_neighbour(ip)/    pass/' pynmap/winsock.py
-          sed -i 's/^            wake_neighbour(target.ip)/            pass/' pynmap/discovery.py
-          git diff --stat
       - run: python -X utf8 ci/ethernet_lab.py

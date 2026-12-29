@@ -88,6 +88,8 @@ Wpis sprawdzony na dwóch egzemplarzach albo wersjach można przenieść do `pyn
 | `-sO` (protokoły IP) | S | tablica ICMP jest gotowa |
 | `-PO` | S | ping dowolnym protokołem IP |
 | `-e <interfejs>`, `--randomize-hosts` | S | |
+| `-PE` bez uprawnień na Windowsie | S | przez `IcmpSendEcho`, którego używa już `--traceroute` |
+| ARP bez uprawnień na Linuksie | S | datagram do sąsiada, a potem odczyt `/proc/net/arp` |
 | `--resume` | M | trzeba zapisywać stan kolejek |
 | `-sI` (idle scan) | L | przewidywanie IP ID hosta pośredniczącego |
 | `-f`, `-D`, `--badsum`, `--data-length` | M | przydatne do testowania własnego IDS; każda z opisem, jak to widać po stronie obrony |
