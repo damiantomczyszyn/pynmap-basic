@@ -158,13 +158,13 @@ portu i ping.
 | macOS 11 i nowszy | 100% | 100% |
 | Linux 3 i nowszy, Android | 92% | 89% |
 | Windows 10, 11 i Server 2016 – 2022 | 85% | 70% |
-| iPhone i iPad, wychodzą jako macOS | 85% | 15% |
-| FreeBSD 11 – 14 | 82% | 69% |
+| iPhone i iPad, wychodzą jako macOS | 88% | 17% |
+| FreeBSD 11 – 14 | 82% | 67% |
 | urządzenia z lwIP | 82% | 0% |
 | Windows 7 i 8 | 69% | 48% |
 | Windows XP | 9% | 1% |
 
-Drukarki, przełączniki, kamery i stare systemy (3035 odcisków) w 84% nie pasują do
+Drukarki, przełączniki, kamery i stare systemy (3035 odcisków) w 83% nie pasują do
 niczego, a w 13% wychodzą jako Linux i zwykle nim są.
 
 ---

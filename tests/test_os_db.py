@@ -313,6 +313,18 @@ def test_builtin_entries_know_what_a_firewall_does(no_nmap, answers_ping):
                                   if match.is_perfect], reference.name
 
 
+@pytest.mark.parametrize("answer", ["Y", "N"])
+def test_macos_with_and_without_ecn(no_nmap, answer):
+    """Ten sam obraz macOS 26.7.3 w CI raz zgadzał się na ECN, a raz konsekwentnie odmawiał."""
+    database = load_os_database()
+    macos, = (reference for reference in database.references if "macOS" in reference.name)
+    system = {line.name: dict(line.tests) for line in macos.tests}
+    system["ECN"]["CC"] = answer
+    found = interrogate(Impostor(system, "10.1.2.3")).fingerprint()
+    assert found["ECN"]["CC"] == answer
+    assert database.match(found)[0].reference is macos and database.match(found)[0].is_perfect
+
+
 def test_builtin_entries_have_classes_and_cpe(no_nmap):
     for reference in load_os_database().references:
         assert reference.classes, reference.name

@@ -233,8 +233,9 @@ U1(R=Y|N%DF=N%T=7B-85%TG=80%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
 IE(R=Y|N%DFI=N%T=7B-85%TG=80%CD=Z)
 
 # macOS 15.8 i 26.7 (między nimi nie było innych), zmierzone w CI programem ci/own_stack.py.
-# W trybie niewidocznym nie odpowiadają zamknięte porty, UDP ani ping. iPhone i iPad mają to
-# samo jądro, więc mogą wyglądać tak samo, ale tego nie sprawdziliśmy.
+# W trybie niewidocznym nie odpowiadają zamknięte porty, UDP ani ping. Na ECN (CC) macOS
+# zwykle się zgadza, ale raz ten sam obraz 26.7.3 odmówił w każdej próbie. iPhone i iPad mają
+# to samo jądro, więc mogą wyglądać tak samo, ale tego nie sprawdziliśmy.
 
 Fingerprint Apple macOS 15 or 26
 Class Apple | macOS | 15.X | general purpose
@@ -244,7 +245,7 @@ CPE cpe:/o:apple:macos:26
 SEQ(SP=E8-10C%GCD=1-6%ISR=F6-113%TI=Z%CI=RD|RI%II=RI%TS=1F-24)
 OPS(O1=M[4D8-FFFF]NW6NNT11SLL%O2=M[4D8-FFFF]NW6NNT11SLL%O3=M[4D8-FFFF]NW6NNT11%O4=M[4D8-FFFF]NW6NNT11SLL%O5=M[4D8-FFFF]NW6NNT11SLL%O6=M[4D8-FFFF]NNT11SLL)
 WIN(W1=FFFF%W2=FFFF%W3=FFFF%W4=FFFF%W5=FFFF%W6=FFFF)
-ECN(R=Y%DF=Y%T=3B-45%TG=40%W=FFFF%O=M[4D8-FFFF]NW6SLL%CC=Y%Q=)
+ECN(R=Y%DF=Y%T=3B-45%TG=40%W=FFFF%O=M[4D8-FFFF]NW6SLL%CC=Y|N%Q=)
 T1(R=Y%DF=Y%T=3B-45%TG=40%S=O%A=S+%F=AS%RD=0%Q=)
 T2(R=N)
 T3(R=N)
