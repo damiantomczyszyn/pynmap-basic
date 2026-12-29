@@ -193,6 +193,7 @@ def test_nobody_answers(events, ip):
     ("192.168.1.20", 7), ("192.168.2.20", 9), ("10.8.3.4", 7),
     ("203.0.113.9", None), ("10.9.3.4", None),                       # za routerem
     ("192.168.1.5", None), ("10.8.0.2", None), ("127.0.0.5", None),  # my sami
+    ("fe80::1", None),                                               # tablica tras jest dla IPv4
 ])
 def test_only_neighbours_need_a_chosen_card(system, ip, card):
     """

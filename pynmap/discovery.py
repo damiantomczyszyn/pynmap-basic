@@ -53,7 +53,7 @@ from .tcpip import (
     random_seq,
 )
 from .trace import RECEIVED, SENT
-from .winsock import arp_lookup_all, best_route
+from .winsock import arp_lookup_all, neighbour_card
 from .wire import (
     ArpWire,
     ethernet_interface,
@@ -306,13 +306,12 @@ def ask_system_arp(targets: list[Target]) -> Callable[[], None]:
     connect(). Brak odpowiedzi nic nie zmienia, bo sieć lokalna bez adresów
     MAC (np. VPN) wygląda dla nas tak samo jak martwy host.
     """
-    routes = [(target, best_route(target.ip)) for target in targets if not target.is_ipv6]
-    local = [target for target, route in routes if route and route.direct]
-    answers = arp_lookup_all(target.ip for target in local)
+    neighbours = [target for target in targets if neighbour_card(target.ip) is not None]
+    answers = arp_lookup_all(target.ip for target in neighbours)
 
     def collect() -> None:
         found = answers()
-        for target in local:
+        for target in neighbours:
             if target.ip in found:
                 target.mac = found[target.ip]
                 if not target.up:
@@ -358,7 +357,6 @@ def discover(
     raw = raw_scan_available()
     by_connect: list[Target] = []
     by_raw: list[Target] = []
-    unasked: list[Target] = []
     by_arp: dict[str, list[Target]] = defaultdict(list)
 
     for target in targets:
@@ -371,17 +369,10 @@ def discover(
         if not ping or own_address:
             target.up = True
             target.up_reason = Reason.LOCALHOST if ping else Reason.USERSET
-            if not own_address:
-                unasked.append(target)
         elif not raw or path_problem(target):
             by_connect.append(target)
         else:
             by_raw.append(target)
-
-    if use_arp and not raw:
-        # Skan portów i tak zacznie się od ARP, a Windows trzyma tylko jeden pakiet dla
-        # sąsiada, którego adresu MAC jeszcze nie zna. Reszta pierwszych sond by przepadła.
-        ask_system_arp(unasked)()
 
     # Samo -PU nie wyłącza pytań domyślnych po cichu, tylko je zastępuje
     ask_tcp_or_icmp = bool(others) or not udp_ports

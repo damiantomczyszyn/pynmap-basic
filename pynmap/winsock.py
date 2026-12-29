@@ -226,11 +226,13 @@ def network_card(number: int) -> NetworkCard | None:
 
 def neighbour_card(ip: str) -> int | None:
     """
-    Numer karty, za którą stoi sąsiad; None dla celów za routerem, dla nas samych
-    i poza Windowsem.
+    Numer karty, za którą stoi sąsiad; None dla celów za routerem, dla IPv6, dla nas
+    samych i poza Windowsem.
     """
+    if ":" in ip or ip.startswith("127."):
+        return None
     route = best_route(ip)
-    if route is None or not route.direct or ip.startswith("127.") or source_address(ip) == ip:
+    if route is None or not route.direct or source_address(ip) == ip:
         return None
     return route.card
 

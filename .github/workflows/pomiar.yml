@@ -13,14 +13,26 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        proba: [pomiar, pomiar2, pomiar3, pomiar4, pomiar5, pomiar6]
+        proba: [tunel, tunel2, 1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python ci/ethernet_lab.py --cards
+      - if: startsWith(matrix.proba, 'tunel')
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 --retry-all-errors -O https://www.wintun.net/builds/wintun-0.14.1.zip
+          echo "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51 *wintun-0.14.1.zip" | sha256sum -c
+          python -m zipfile -e wintun-0.14.1.zip .
+          export WINTUN_DLL="$RUNNER_TEMP\\wintun\\bin\\amd64\\wintun.dll"
+          cd "$GITHUB_WORKSPACE"
+          python -X utf8 ci/pomiar.py
+      - if: "!startsWith(matrix.proba, 'tunel')"
+        run: python ci/ethernet_lab.py --cards
       - name: Instalacja Npcapa
+        if: "!startsWith(matrix.proba, 'tunel')"
         run: |
           $installer = "$env:RUNNER_TEMP\npcap-0.96.exe"
           $url = 'https://github.com/secdev/secdev.github.io/raw/refs/heads/master/public/ci/npcap-0.96.exe'
@@ -31,7 +43,5 @@ jobs:
           $options = '/loopback_support=yes', '/winpcap_mode=no', '/S'
           $done = Start-Process $installer -ArgumentList $options -Wait -PassThru
           if ($done.ExitCode) { throw "Instalator zwrócił $($done.ExitCode)" }
-      - if: startsWith(matrix.proba, 'pomiar')
-        run: python -X utf8 ci/pomiar.py
-      - if: "!startsWith(matrix.proba, 'pomiar')"
+      - if: "!startsWith(matrix.proba, 'tunel')"
         run: python -X utf8 ci/ethernet_lab.py

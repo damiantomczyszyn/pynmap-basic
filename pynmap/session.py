@@ -17,7 +17,7 @@ from itertools import islice
 from typing import TYPE_CHECKING
 
 from .constants import Reason, ScanType
-from .discovery import PingProbe, discover
+from .discovery import PingProbe, ask_system_arp, discover
 from .engine import HostReport, ScanInterrupted, ScanOptions
 from .progress import (
     OS_STAGE,
@@ -110,6 +110,10 @@ def run(targets: Iterable[Target], opts: ScanOptions, plan: Plan) -> Iterator[Ho
         use_arp = plan.use_arp and bool(plan.ping or arp_despite_pn)
         plan.progress.begin(PING_STAGE, len(block))
         discover(block, opts, plan.ping_probes, use_arp, plan.ping)
+        if not plan.ping:
+            # Dla sąsiada, którego adresu MAC jeszcze nie zna, Windows trzyma tylko ostatni
+            # pakiet (zmierzone), więc z pierwszej serii sond -sT i -sU dotarłaby jedna
+            ask_system_arp([target for target in block if target.up and not target.mac])()
         plan.progress.up += sum(bool(target.up) for target in block)
         if plan.resolve:
             reverse_lookup(t for t in block if t.up or plan.resolve_dead)

@@ -63,7 +63,7 @@ class SocketScanner(UltraScan):
 
     def _make_host(self, target: Target) -> HostScanStats:
         host = super()._make_host(target)
-        if not target.is_ipv6 and not self.opts.source_ip:
+        if not self.opts.source_ip:
             host.card = neighbour_card(target.ip)
         return host
 

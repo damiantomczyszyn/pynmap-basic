@@ -36,7 +36,12 @@ def world(monkeypatch):
         log.append(("scan", [t.ip for t in targets]))
         return [HostReport.without_ports(t) for t in targets]
 
+    def ask_system_arp(targets):
+        addresses = [t.ip for t in targets]
+        return lambda: log.append(("mac", addresses))
+
     monkeypatch.setattr(session, "discover", discover)
+    monkeypatch.setattr(session, "ask_system_arp", ask_system_arp)
     monkeypatch.setattr(session, "reverse_lookup", names)
     monkeypatch.setattr(session, "connect_scan", scan)
     monkeypatch.setattr(session, "raw_scan", scan)
@@ -91,6 +96,23 @@ def test_no_ping_scans_everyone(world, scans, use_arp, asks_arp):
     assert (("arp", 2) in world) == asks_arp
     assert world.count(("scan", ["10.0.0.1", "10.0.0.2"])) == len(scans)
     assert not [entry for entry in world if entry[0] == "ping"]
+
+
+def test_windows_learns_mac_addresses_before_a_scan_without_ping(world, monkeypatch):
+    """Inaczej z pierwszej serii sond dotarłaby jedna. Po pingu system już je zna."""
+    _run("10.0.0.1-2", _plan(resolve=False))
+    assert [name for name, _ in world] == ["ping", "scan"]
+
+    def discover(targets, *_):
+        _unknown, known, silent = targets
+        for target in targets:
+            target.up = target is not silent
+        known.mac = "AA:BB:CC:00:00:01"
+
+    world.clear()
+    monkeypatch.setattr(session, "discover", discover)
+    _run("10.0.0.1-3", _plan(ping=False, resolve=False))
+    assert world == [("mac", ["10.0.0.1"]), ("scan", ["10.0.0.1", "10.0.0.2"])]
 
 
 def test_ping_scan_stops_after_discovery(world):

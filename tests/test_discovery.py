@@ -24,7 +24,6 @@ from pynmap.engine import Launch, ScanOptions
 from pynmap.targets import Target
 from pynmap.tcpip import build_ip_header, parse_ip_header, parse_tcp_header
 from pynmap.timing import TIMING_TEMPLATES
-from pynmap.winsock import BestRoute
 
 CEL, MY, ROUTER = "192.0.2.1", "192.0.2.254", "198.51.100.1"
 ECHO, STAMP = PingProbe(PingKind.ECHO), PingProbe(PingKind.TIMESTAMP)
@@ -278,8 +277,7 @@ def windows(methods, monkeypatch):
 
     monkeypatch.setattr(discovery, "raw_scan_available", lambda: False)
     monkeypatch.setattr(
-        discovery, "best_route", lambda ip: BestRoute(True, ip, 7)
-        if ip[:ip.rindex(".")] == "192.168.1" else BestRoute(False, "192.168.1.1", 7))
+        discovery, "neighbour_card", lambda ip: 7 if ip.startswith("192.168.1.") else None)
     monkeypatch.setattr(winsock, "arp_lookup", arp_lookup)
     return asked
 
@@ -308,30 +306,10 @@ def test_windows_arp_only_adds_the_mac_when_tcp_answered(windows, monkeypatch):
     assert (target.up_reason, target.mac) == (Reason.CONREFUSED, "AA:BB:CC:00:00:01")
 
 
-def test_windows_learns_mac_addresses_also_without_ping(windows, methods):
-    """
-    Przy -Pn o niczym to nie rozstrzyga, ale bez tego pierwsze sondy skanu by przepadały.
-    """
-    targets = [Target(ip=ip) for ip in (
-        "192.168.1.20", "192.168.1.21", "203.0.113.9", "192.168.1.5")]
-    discover(targets, OPTS, ping=False)
-    assert sorted(windows) == ["192.168.1.20", "192.168.1.21"] and methods == {}
-    assert {(t.up, t.up_reason) for t in targets} == {(True, Reason.USERSET)}
-    assert [t.mac for t in targets] == ["AA:BB:CC:00:00:01", None, None, None]
-
-
-def test_system_is_not_asked_for_what_npcap_can_ask(windows, monkeypatch):
-    monkeypatch.setattr(discovery, "raw_scan_available", lambda: True)
-    monkeypatch.setattr(discovery, "ethernet_interface", lambda _ip: None)       # np. VPN
-    discover([Target(ip="192.168.1.20")], OPTS, ping=False)
-    assert windows == []
-
-
-@pytest.mark.parametrize("ping", [True, False])
-def test_windows_respects_disable_arp_ping(windows, ping):
+def test_windows_respects_disable_arp_ping(windows):
     target = Target(ip="192.168.1.20")
-    discover([target], OPTS, use_arp=False, ping=ping)
-    assert (windows, target.up) == ([], not ping)
+    discover([target], OPTS, use_arp=False)
+    assert (windows, target.up) == ([], False)
 
 
 @pytest.mark.parametrize(
