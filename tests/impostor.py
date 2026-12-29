@@ -10,6 +10,7 @@ stado, żeby nmap i pynmap zobaczyły te same odpowiedzi.
 
 from __future__ import annotations
 
+import math
 import random
 import re
 import struct
@@ -131,7 +132,7 @@ class Impostor:
         options = self.values.get("OPS", {}).get(f"O{number}", "") if first else tests.get("O", "")
         flags = _CONGESTION[tests.get("CC", "N")] | SYN_ACK if name == "ECN" \
             else sum(_FLAGS[letter] for letter in tests.get("F", "R"))
-        isn = counters.next_isn(int(number)) if first else _OTHER
+        isn = counters.next_isn(int(number), now) if first else _OTHER
         seq = {"Z": 0, "A": asked_ack, "A+": asked_ack + 1}.get(tests.get("S", "O"), isn)
         ack = {"Z": 0, "S": asked_seq, "S+": asked_seq + 1}.get(
             tests.get("A", "S+" if name == "ECN" else "O"), _OTHER)
@@ -248,16 +249,23 @@ class _Counters:
         self._icmp = self.tcp if tests.get("SS") == "S" else _IpId(30_000, rand)
         self._clock = tests.get("TS", "U")
         self._isn, self._steps = rand.getrandbits(32), steps
+        self._is_steady = max(steps) < 1.1 * min(steps)      # rosną z zegarem, a nie losowo
+        self._asked_at = 0.0
         self._started: float | None = None
         self._first_stamp = rand.randint(1, 2**24)
 
     def next_icmp(self) -> int:
         return self._icmp.next(self.kinds["II"])
 
-    def next_isn(self, number: int) -> int:
+    def next_isn(self, number: int, now: float) -> int:
         """Numer dla odpowiedzi na n-tą z sond S1–S6."""
         if number > 1:
-            self._isn += self._steps[number - 2]
+            step = self._steps[number - 2]
+            if self._is_steady:
+                unit = math.gcd(*self._steps)
+                step = unit * round(step / unit * (now - self._asked_at) / _GAP_S)
+            self._isn += step
+        self._asked_at = now
         return self._isn
 
     def timestamp(self, now: float) -> int:
@@ -265,7 +273,8 @@ class _Counters:
         self._started = self._started or now
         hertz = {"1": 2, "7": 100, "8": 200, "U": 1000, "0": 1000}.get(self._clock) \
             or 2 ** int(self._clock, 16)
-        return (self._first_stamp + int((now - self._started) * hertz)) % 2**32 or 1
+        ticks = int((now - self._started) * hertz + 0.5)     # nie tyka dokładnie w chwili sondy
+        return (self._first_stamp + ticks) % 2**32 or 1
 
 
 # ---------------------------------------------------------------------------

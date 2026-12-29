@@ -65,6 +65,9 @@ def _visible(system, hops):
         for test in ("SP", "GCD", "ISR", "TI", "SS", "TS"):
             system["SEQ"].pop(test, None)
         del system["OPS"], system["WIN"]
+    elif system["T1"]["S"] == "Z":               # numery są zerami, więc tempa z nich nie widać
+        for test in ("SP", "GCD", "ISR", *(("TS",) if system["SEQ"]["TS"] not in "0U" else ())):
+            system["SEQ"].pop(test)
     if system["IE"]["R"] == "N":
         system["SEQ"].pop("II")
         system["SEQ"].pop("SS", None)
@@ -271,6 +274,19 @@ def test_counters_follow_the_order_of_sending():
     exchange.sent_at["S2"] = exchange.sent_at["S6"] + 0.1
     ids = exchange.counters().ip_ids
     assert ids.index(min(ids) + 1) == 5
+
+
+@pytest.mark.parametrize("clock, options, letters", [
+    ("A", "M5B4ST11", None), ("U", "M5B4", "U"), ("0", "M5B4ST01", "0")])
+def test_sequence_number_zero_does_not_count(clock, options, letters):
+    """Z samych zer nmap nie liczy tempa, ale widzi numery IP i to, że zegara nie ma."""
+    system = {"SEQ": {"TI": "I", "II": "I", "SS": "S", "TS": clock},
+              "OPS": {f"O{n}": options for n in range(1, 7)},
+              "T1": {"R": "Y", "S": "Z", "A": "S+", "F": "AS"}, "IE": {"R": "Y"}}
+    exchange = interrogate(Impostor(system, "10.1.2.3"))
+    expected = {"TI": "I", "II": "I", "SS": "S"} | ({"TS": letters} if letters else {})
+    assert exchange.fingerprint()["SEQ"] == expected
+    assert exchange.counters().numbers == [] and exchange.counters().ip_id_name is None
 
 
 # ---------------------------------------------------------------------------

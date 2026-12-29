@@ -325,7 +325,8 @@ class NormalFormat(_Format):
         if (ports.open_tcp is None or not ports.closed_tcp_is_known) and not found.is_ambiguous:
             lines.append("Warning: OSScan results may be unreliable because we could not find "
                          "at least 1 open and 1 closed port")
-        if found.problems and not found.perfect and (print_fingerprint or not found.guesses):
+        if found.problems and not (found.perfect or found.is_ambiguous) and (
+                print_fingerprint or not found.guesses):
             lines.append(f"OS fingerprint not ideal because: {'; '.join(found.problems)}")
 
         if found.perfect or found.shows_guesses:
@@ -566,8 +567,7 @@ class GrepableFormat(_Format):
         if found is None:
             return ""
         fields = {
-            "OS": "|".join(match.reference.name for match in found.perfect
-                           if not found.is_ambiguous),
+            "OS": "|".join(match.reference.name for match in found.candidates if match.is_perfect),
             "Seq Index": found.best.sequence_index,
             "IP ID Seq": found.best.counters.ip_id_name,
         }
@@ -724,9 +724,7 @@ class XmlFormat(_Format):
                 ("closed", "udp", ports.closed_udp, answered),
             ) if known
         ]
-        matches = found.guesses if not found.perfect else \
-            [] if found.is_ambiguous else found.perfect
-        used += map(self._system_match, matches)
+        used += map(self._system_match, found.candidates)
         if self.verbose > 1 or self.debug or not (found.perfect or found.problems):
             text = "".join(f"{line}\n" for line in found.fingerprint_text(VERSION))
             used.append(_element("osfingerprint", fingerprint=text))
@@ -917,14 +915,15 @@ def _system_json(host: HostReport) -> dict:
     attempt, ports = found.best, found.ports
     counters, uptime = attempt.counters, attempt.counters.uptime_s()
     return {"os": {
-        "exact": bool(found.perfect),
+        "exact": bool(found.perfect) and not found.is_ambiguous,
+        "ambiguous": found.is_ambiguous,         # pasuje tyle systemów, że nie wiadomo który
         "matches": [{
             "name": match.reference.name, "accuracy": round(match.accuracy, 4),
             "classes": [{
                 "vendor": kind.vendor, "family": kind.family, "generation": kind.generation or None,
                 "type": kind.device, "cpe": list(kind.cpes),
             } for kind in match.reference.classes],
-        } for match in found.perfect or found.guesses],
+        } for match in found.candidates],
         "problems": list(found.problems),
         "open_tcp_port": ports.open_tcp,
         "closed_tcp_port": ports.closed_tcp if ports.closed_tcp_is_known else None,

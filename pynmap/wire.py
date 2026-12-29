@@ -16,7 +16,6 @@ from __future__ import annotations
 import contextlib
 import functools
 import select
-import selectors
 import socket
 import sys
 from collections.abc import Iterable, Iterator
@@ -198,7 +197,6 @@ class RawSockets:
     ):
         self._sockets: list[socket.socket] = []
         self._inputs: list[socket.socket] = []               # najpierw ICMP
-        self._selector = selectors.DefaultSelector()
         try:
             self._out = self._open(socket.IPPROTO_RAW)
             self._out.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
@@ -213,7 +211,6 @@ class RawSockets:
                     accept_only_icmp_types(sock, icmp_types)
                 else:
                     accept_only_ports(sock, *ports)
-                self._selector.register(sock, selectors.EVENT_READ)
                 self._inputs.append(sock)
         except OSError:
             self.close()
@@ -227,7 +224,8 @@ class RawSockets:
         self._out.sendto(packet, (ip, 0))
 
     def receive(self, timeout_s: float) -> Iterator[bytes]:
-        if not self._selector.select(max(0.0, timeout_s)):
+        # epoll z modułu selectors czekałby zawsze do pełnej milisekundy
+        if not select.select(self._inputs, [], [], max(0.0, timeout_s))[0]:
             return
         # Co przyszło pierwsze do różnych socketów, tego już nie wiadomo. Przy wykrywaniu
         # hostów echo wychodzi przed pytaniami TCP, więc ICMP oddajemy na początku. Czytamy
@@ -237,7 +235,6 @@ class RawSockets:
             yield from packets
 
     def close(self) -> None:
-        self._selector.close()
         for sock in self._sockets:
             sock.close()
 

@@ -147,6 +147,12 @@ def test_too_many_kinds_say_nothing(kinds, shown):
     assert len(_found(_entry("A", *kinds)).classes) == shown
 
 
+@pytest.mark.parametrize("count, shown", [(8, 1), (9, 0)])
+def test_too_many_cpes_say_nothing(count, shown):
+    entry = _entry("A", "V | F | 1.X | phone", cpes=[f"cpe:/o:v:f:{n}" for n in range(count)])
+    assert len(_found(entry).classes) == shown
+
+
 def test_kinds_of_guesses_have_accuracy():
     found = _found(_other("A", "V | Gorszy | 1.X | phone"), problems=(PROBLEM,))
     assert found.families == [("V Gorszy 1.X", 0.9)]
@@ -272,6 +278,25 @@ Device type: general purpose
 Running: Linux 5.X
 Too many fingerprints match this host to give specific OS details
 Network Distance: 1 hop"""
+
+
+@pytest.mark.parametrize("entries", [0, 1, 9])
+def test_silence_does_not_point_to_anyone(entries):
+    """Nawet w małej bazie, w której za zaporą stoi tylko jeden system."""
+    silent = _found(*(_entry(f"N{n}", "V | F | 1 | phone", tests=("T5(R=Y|N%W=0)",)) for n in range(entries)),
+                    system=SYSTEM | {"T1": {"R": "N"}, "T5": {"R": "N"}, "U1": {"R": "N"}}, hops=1)
+    assert _screen(silent) == ("Too many fingerprints match this host to give specific OS details\n"
+                               "Network Distance: 1 hop")
+    assert _xml(silent).find("os/osmatch") is None
+    system = json.loads(_render(JsonFormat, silent))["hosts"][0]["os"]
+    assert (system["matches"], system["exact"], system["ambiguous"]) == ([], False, True)
+
+
+def test_programs_get_no_names_when_too_many_match():
+    found = _found(*(_entry(f"N{n}") for n in range(9)))
+    system = json.loads(_render(JsonFormat, found))["hosts"][0]["os"]
+    assert (system["matches"], system["exact"], system["ambiguous"]) == ([], False, True)
+    assert _xml(found).find("os/osmatch") is None and "OS:" not in _render(GrepableFormat, found)
 
 
 GUESSES = [_other("Drugi", "V | F | 2.X | phone"), _entry("Pierwszy", "V | F | 1.X | phone",
@@ -438,7 +463,7 @@ def test_json():
             "vendor": "Linux", "family": "Linux", "generation": "5.X", "type": "general purpose",
             "cpe": ["cpe:/o:linux:linux_kernel:5"]}]}
     assert system == {
-        "exact": True, "problems": [], "open_tcp_port": 22, "closed_tcp_port": 81, "tries": 1,
+        "exact": True, "ambiguous": False, "problems": [], "open_tcp_port": 22, "closed_tcp_port": 81, "tries": 1,
         "distance": 1, "uptime_s": round(counters.uptime_s()),
         "last_boot": STARTED - counters.uptime_s(), "tcp_sequence_index": found.best.sequence_index,
         "ip_id_sequence": "Incremental", "tcp_timestamps": "1000HZ"}

@@ -110,12 +110,10 @@ class Exchange:
         return sorted(accepted, key=self.sent_at.__getitem__)
 
     def _sequence_tests(self) -> Tests:
-        opened = self._opened()
-        replies = [self._tcp(name) for name in opened]
-        times = [self.sent_at[name] for name in opened]
+        opened, counted = self._opened(), self.counters()
         tests: Tests = {}
-        if len(replies) >= 4:
-            tests |= initial_sequence_tests([reply.tcp.seq for reply in replies], times)
+        if len(counted.numbers) >= 4:
+            tests |= initial_sequence_tests(counted.numbers, counted.times)
 
         ids = {"TI": self._ip_ids(opened), "CI": self._ip_ids(("T5", "T6", "T7")),
                "II": self._ip_ids(("IE1", "IE2"))}
@@ -127,7 +125,8 @@ class Exchange:
                 tests[name] = letters
         if kinds.get("TI") in _COUNTING and kinds.get("II") in _COUNTING:
             tests["SS"] = "S" if shared_ip_ids(ids["TI"], ids["II"]) else "O"
-        kind = timestamp_class([reply.timestamp for reply in replies], times)
+        unusual = [stamp for name in opened if not (stamp := self._tcp(name).timestamp)]
+        kind = timestamp_class(unusual or counted.stamps, counted.times)
         if kind:
             tests["TS"] = kind
         return tests
@@ -136,7 +135,8 @@ class Exchange:
         return [parse_ip_header(self.replies[name]).ip_id for name in probes if name in self.replies]
 
     def counters(self) -> Counters:
-        opened = self._opened()
+        """Tempo liczników. Odpowiedzi z numerem 0 się nie liczą: tak samo robi nmap."""
+        opened = [name for name in self._opened() if self._tcp(name).tcp.seq]
         replies = [self._tcp(name) for name in opened]
         return Counters([reply.tcp.seq for reply in replies], self._ip_ids(opened),
                         [reply.timestamp for reply in replies],

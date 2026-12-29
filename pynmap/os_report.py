@@ -18,7 +18,7 @@ from .os_probes import OsPorts
 MAX_PERFECT = 8                          # gdy pasuje więcej, nie wiadomo, co wybrać
 MAX_GUESSES = 10
 GUESS_MARGIN = 0.1                       # tyle najwyżej dzieli zgadywane od najlepszego
-MAX_KINDS = 8                            # rodzajów urządzeń albo rodzin systemów
+MAX_KINDS = 8                            # rodzajów urządzeń, rodzin systemów albo CPE
 
 FINGERPRINT_WIDTH = 75
 
@@ -39,6 +39,11 @@ class Attempt:
     @property
     def accuracy(self) -> float:
         return self.matches[0].accuracy if self.matches else 0.0
+
+    @property
+    def is_silent(self) -> bool:
+        """Cel nie odpowiedział na żadną sondę."""
+        return all(tests.get("R", "N") == "N" for tests in self.fingerprint.values())
 
     @property
     def sequence_index(self) -> int | None:
@@ -86,13 +91,23 @@ class OsReport:
 
     @property
     def is_ambiguous(self) -> bool:
-        """Idealnie pasuje tyle systemów, że wymienianie ich nic nie da."""
-        return len(self.perfect) > MAX_PERFECT
+        """
+        Idealnie pasuje tyle systemów, że wymienianie ich nic nie da.
+
+        Milczenie pasuje do każdego, kto stoi za zaporą, więc samo nikogo nie wskazuje, nawet
+        gdy w małej bazie jest takich systemów niewiele.
+        """
+        return len(self.perfect) > MAX_PERFECT or self.best.is_silent
 
     @property
     def guesses(self) -> list[Match]:
         """Najlepsze z niedokładnych dopasowań."""
         return [] if self.perfect else self._close_enough()[:MAX_GUESSES]
+
+    @property
+    def candidates(self) -> list[Match]:
+        """Systemy dla programów (XML, JSON): idealnie pasujące albo zgadywane."""
+        return [] if self.is_ambiguous else self.perfect or self.guesses
 
     @property
     def shows_guesses(self) -> bool:
@@ -113,15 +128,17 @@ class OsReport:
     @property
     def classes(self) -> list[tuple[OsClass, float]]:
         """Rodzaje pasujących systemów bez powtórzeń, z najlepszą dokładnością każdego."""
+        if self.best.is_silent:
+            return []
         found: dict[tuple[str, ...], tuple[OsClass, float]] = {}
         for match in self.perfect or self._close_enough():
             for kind in match.reference.classes:
                 key = kind.vendor, kind.family, kind.generation, kind.device
                 found.setdefault(key, (kind, match.accuracy))
         kinds = list(found.values())
-        devices = {kind.device for kind, _ in kinds}
-        families = {(kind.vendor, kind.family) for kind, _ in kinds}
-        return kinds if max(len(devices), len(families)) <= MAX_KINDS else []
+        distinct = ({kind.device for kind, _ in kinds}, {(kind.vendor, kind.family) for kind, _ in kinds},
+                    {cpe for kind, _ in kinds for cpe in kind.cpes})
+        return kinds if max(map(len, distinct)) <= MAX_KINDS else []
 
     @property
     def devices(self) -> list[str]:

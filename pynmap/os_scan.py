@@ -276,7 +276,7 @@ class _Scanner:
                 active[host.report.target.ip] = host
             for ip, host in list(active.items()):
                 if host.wake_at <= now:
-                    self._send(host, now)
+                    self._send(host)
                     if host.finished:
                         del active[ip]
             if not active and not waiting:
@@ -288,8 +288,8 @@ class _Scanner:
                     number + sum(host.completion() for host in hosts) / len(hosts)
                 ) / self._options.max_tries)
 
-    def _send(self, host: _Host, now: float) -> None:
-        name = host.next_probe(now)
+    def _send(self, host: _Host) -> None:
+        name = host.next_probe(clock())  # nie wspólny czas, bo tu liczą się równe odstępy
         if name is None:
             return
         packet = host.probes.packets[name]
