@@ -157,10 +157,11 @@ class OsDatabase:
     def check(self, source: str) -> None:
         """Czyta wszystko, co zwykle czeka, aż będzie potrzebne."""
         for line in self._lines.values():
-            unknown = [test for test, _ in line.tests if test not in _TESTS.get(line.name, ())]
-            if unknown or line.name not in _TESTS:
-                raise OsDatabaseError(
-                    f"{source}: nieznany test {' '.join(unknown) or line.name} w '{line.text}'")
+            known = _TESTS.get(line.name)
+            unknown = [line.name] if known is None \
+                else [test for test, _ in line.tests if test not in known]
+            if unknown:
+                raise OsDatabaseError(f"{source}: nieznany test {unknown[0]} w '{line.text}'")
 
     # -- dopasowanie ----------------------------------------------------------
 
@@ -272,8 +273,9 @@ _TESTS = {
     "U1": (*_IP_TESTS, "TOS", "IPL", "UN", "RIPL", "RID", "RIPCK", "RUCK", "RUD"),
     "IE": ("R", "DFI", "T", "TG", "CD"),
 }
-# Liczby, które wychodzą za każdym razem trochę inne, i zapas z każdej strony
-_WOBBLY = {("SEQ", "SP"): 5, ("SEQ", "ISR"): 5, ("SEQ", "TS"): 2}
+# Liczby, które wychodzą za każdym razem inne, i zapas z każdej strony. SP i ISR to logarytmy
+# z sześciu numerów: gdy cel je losuje, rozrzut sięga 24, czyli trzech podwojeń.
+_WOBBLY = {("SEQ", "SP"): 24, ("SEQ", "ISR"): 24, ("SEQ", "TS"): 2}
 _SLOW_CLOCK = 16                         # TS poniżej to prawdziwe tempo zegara, więc się nie zmienia
 _TTL_MARGIN = 5                          # droga powrotna bywa o kilka skoków inna
 
@@ -314,7 +316,7 @@ def generalised(lines: Iterable[tuple[str, Tests]]) -> list[str]:
 
 def _expression(name: str, test: str, values: list[str]) -> str:
     margin = _WOBBLY.get((name, test))
-    if test == "GCD" and all(int(value, 16) <= 6 for value in values):
+    if test == "GCD" and all(1 <= int(value, 16) <= 6 for value in values):
         return "1-6"                     # przy losowych numerach zdarza się wspólny dzielnik
     if margin is None or not all(re.fullmatch("[0-9A-F]+", value) for value in values):
         return "|".join(values)

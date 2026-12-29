@@ -53,7 +53,6 @@ MAX_IDEAL_DELAY_S = 0.5
 MAX_IDEAL_DISTANCE = 5
 MAX_IDEAL_STRETCH = 1.4
 
-NO_IPV6 = "-O nie obsługuje IPv6"
 OUT_OF_TIME = "--host-timeout przerwał wykrywanie systemu"
 
 
@@ -91,9 +90,8 @@ def _prepare(report: HostReport, opts: ScanOptions, options: OsOptions) -> _Host
     if options.only_promising and (ports.open_tcp is None or not ports.closed_tcp_is_known):
         return None
     own_address = get_source_address(target.ip)
-    problem = NO_IPV6 if target.is_ipv6 else path_problem(target)
-    if own_address is None:
-        problem = NO_ROUTE
+    problem = path_problem(target)
+    problem = NO_ROUTE if own_address is None else problem and f"-O {problem}"
     if problem:
         if problem not in report.notes:
             report.notes.append(problem)
@@ -168,7 +166,7 @@ class _Host:
         others = [name for name in probes.packets if name not in SEQUENCE_PROBES]
         self._turns = [(others, PROBE_GAP_S), *([(first, SEQUENCE_GAP_S)] if first else [])]
         self._queue: deque[str] = deque()
-        self._gap_s = self._next_send = 0.0
+        self._gap_s, self._last_sent = 0.0, float("-inf")
         self.wake_at = now
 
     @property
@@ -184,13 +182,13 @@ class _Host:
         if not self._queue and not self._waiting:
             self._begin_turn()
         probe = None
-        if self._queue and self._next_send <= now:
+        if self._queue and self._last_sent + self._gap_s <= now:
             probe = self._queue.popleft()
             self._tried[probe] = self._tried.get(probe, 0) + 1
             self._waiting[probe] = now + self.report.rtt.timeout_s
-            self._next_send = now + self._gap_s
-        self.wake_at = min((self.give_up_at, *self._waiting.values(),
-                            *([self._next_send] if self._queue else [])))
+            self._last_sent = now
+        next_send = [self._last_sent + self._gap_s] if self._queue else []
+        self.wake_at = min((self.give_up_at, *self._waiting.values(), *next_send))
         self.finished = self.finished or now >= self.give_up_at
         return probe
 

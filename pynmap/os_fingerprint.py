@@ -273,8 +273,8 @@ def parse_options(data: bytes) -> list[tuple[int, bytes]] | None:
     """
     Kolejne opcje TCP: (numer, treść); None, gdy długość którejś się nie zgadza.
 
-    Lista kończy się na EOL. Dalej jest zwykle samo wypełnienie, ale mogą tam być
-    i śmieci, więc one nie świadczą o uszkodzonym pakiecie.
+    EOL kończy listę, więc śmieci za nim nie świadczą o uszkodzonym pakiecie. Tak samo
+    jak nmap nie pokazujemy wtedy żadnej opcji.
     """
     found: list[tuple[int, bytes]] = []
     at = 0
