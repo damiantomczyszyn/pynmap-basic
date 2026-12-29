@@ -2,7 +2,7 @@
 Przebieg całego skanu — odpowiednik pętli z nmap_main().
 
     cele ─> bloki ─> wykrywanie hostów ─> odwrotny DNS ─> skan portów
-         ─> usługi ─> trasa ─> skrypty ─> raporty
+         ─> usługi ─> system ─> trasa ─> skrypty ─> raporty
 
 Raporty wychodzą po jednym hoście, gdy tylko są gotowe, więc wyniki dużej
 sieci pojawiają się na bieżąco, a w pamięci nie rośnie lista martwych adresów.
@@ -20,6 +20,7 @@ from .constants import Reason, ScanType
 from .discovery import PingProbe, discover
 from .engine import HostReport, ScanInterrupted, ScanOptions
 from .progress import (
+    OS_STAGE,
     PING_STAGE,
     SCAN_STAGES,
     SCRIPT_STAGE,
@@ -34,6 +35,7 @@ from .targets import Target, reverse_lookup
 from .wire import path_problem
 
 if TYPE_CHECKING:
+    from .os_scan import OsOptions
     from .script_engine import ScriptOptions
     from .service_scan import VersionOptions
     from .traceroute import TraceOptions
@@ -53,6 +55,7 @@ class Plan:
     list_only: bool = False                    # -sL
     scans: tuple[ScanOptions, ...] = ()        # kolejne skany portów; puste = -sn
     version: VersionOptions | None = None      # -sV
+    os: OsOptions | None = None                # -O
     traceroute: TraceOptions | None = None     # --traceroute
     scripts: ScriptOptions | None = None       # -sC, --script
     ping: bool = True                          # False = -Pn
@@ -101,9 +104,10 @@ def run(targets: Iterable[Target], opts: ScanOptions, plan: Plan) -> Iterator[Ho
                 yield HostReport.without_ports(target, listed=True)
             continue
 
-        # Przed skanem innym niż -sT ARP działa mimo -Pn, jak w nmapie
-        arp_despite_pn = any(scan.scan_type is not ScanType.CONNECT for scan in plan.scans)
-        use_arp = plan.use_arp and (plan.ping or arp_despite_pn)
+        # Gdy coś poza -sT będzie wysyłać własne pakiety, ARP działa mimo -Pn, jak w nmapie
+        arp_despite_pn = plan.os or plan.traceroute or any(
+            scan.scan_type is not ScanType.CONNECT for scan in plan.scans)
+        use_arp = plan.use_arp and bool(plan.ping or arp_despite_pn)
         plan.progress.begin(PING_STAGE, len(block))
         discover(block, opts, plan.ping_probes, use_arp, plan.ping)
         plan.progress.up += sum(bool(target.up) for target in block)
@@ -181,12 +185,15 @@ def _scan_ports(targets: list[Target], opts: ScanOptions) -> Iterator[list[HostR
 
 
 def _ask_more(reports: list[HostReport], opts: ScanOptions, plan: Plan) -> None:
-    """Etapy, które korzystają ze znalezionych portów: usługi, trasa i skrypty."""
+    """Etapy, które korzystają ze znalezionych portów: usługi, system, trasa i skrypty."""
     stages = []
     # Importy dopiero tutaj: z asyncio każdy inny skan startowałby o 15 ms dłużej
     if plan.version:
         from .service_scan import service_scan
         stages.append((SERVICE_STAGE, service_scan, plan.version))
+    if plan.os:
+        from .os_scan import os_scan
+        stages.append((OS_STAGE, os_scan, plan.os))
     if plan.traceroute:
         from .traceroute import traceroute
         stages.append((TRACE_STAGE, traceroute, plan.traceroute))

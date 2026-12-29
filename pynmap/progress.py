@@ -17,6 +17,7 @@ from .constants import ScanType
 
 PING_STAGE = "Ping Scan"
 SERVICE_STAGE = "Service Scan"
+OS_STAGE = "OS Scan"
 TRACE_STAGE = "Traceroute"
 SCRIPT_STAGE = "Script Scan"
 SCAN_STAGES = {

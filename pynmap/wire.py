@@ -297,6 +297,12 @@ def ethernet_interface(ip: str) -> str | NetworkCard | None:
     return interface if interface and _is_ethernet(interface) else None
 
 
+def crosses_no_router(target: Target) -> bool:
+    """Czy pakiet dojdzie do celu bez routera po drodze. False znaczy też "nie wiadomo"."""
+    return bool(target.mac) or (
+        not target.is_ipv6 and ethernet_interface(target.ip) is not None)
+
+
 def local_interface(ip: str, routes: str | None = None) -> str | None:
     """
     Interfejs, do którego należy sieć z tym adresem; None, gdy jest za routerem.

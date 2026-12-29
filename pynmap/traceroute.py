@@ -45,7 +45,7 @@ from .scan_raw import OFTEN_SPOOFED, RAW_SCANS
 from .targets import Target, reverse_lookup
 from .tcpip import get_source_address
 from .udp_payloads import payloads_for
-from .wire import ethernet_interface, path_problem, raw_scan_available
+from .wire import crosses_no_router, path_problem, raw_scan_available
 
 MAX_TTL = 30
 MAX_RESENDS = 2                          # jak w nmapie, chyba że --max-retries każe mniej
@@ -472,12 +472,6 @@ def traceroute(reports: list[HostReport], opts: ScanOptions, options: TraceOptio
     options.first_ttl = max(lengths, default=options.first_ttl)
     if len(options.routers) > MAX_REMEMBERED_HOPS:
         options.routers.clear()
-
-
-def crosses_no_router(target: Target) -> bool:
-    """Czy pakiet dojdzie do celu bez routera po drodze. False znaczy też "nie wiadomo"."""
-    return bool(target.mac) or (
-        not target.is_ipv6 and ethernet_interface(target.ip) is not None)
 
 
 def _name_hops(reports: list[HostReport], names: dict[str, str | None]) -> None:

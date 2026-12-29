@@ -1,0 +1,46 @@
+# Baza odcisków systemów pynmap-basic dla -O
+#
+# Odciski zmierzyliśmy sami na prawdziwych systemach, na licencji MIT jak reszta
+# projektu. Baza jest używana, gdy w systemie nie ma nmapa, a gdy jest, uzupełnia
+# jego bazę o to, czego ona nie zna.
+#
+# Format jest ten sam co w nmap-os-db. Skrócony opis jest w nagłówku os_db.py, a jak
+# dopisać własne urządzenie: docs/wykrywanie-systemu.md.
+
+# Ile jest wart każdy test. Każda linia jest warta 100 punktów. Tam, gdzie jest R (czy
+# cel w ogóle odpowiedział), to połowa z nich, bo bez odpowiedzi nie ma reszty testów.
+# Najmniej są warte wartości, które cel losuje, i te, które zależą od drogi do niego.
+MatchPoints
+SEQ(SP=5%GCD=10%ISR=5%TI=20%CI=15%II=15%SS=10%TS=20)
+OPS(O1=17%O2=17%O3=17%O4=17%O5=16%O6=16)
+WIN(W1=17%W2=17%W3=17%W4=17%W5=16%W6=16)
+ECN(R=50%DF=5%T=5%TG=5%W=10%O=10%CC=15%Q=5)
+T1(R=50%DF=10%T=5%TG=5%S=10%A=10%F=10%RD=2%Q=3)
+T2(R=50%DF=5%T=5%TG=5%W=10%S=7%A=7%F=7%O=3%RD=3%Q=3)
+T3(R=50%DF=5%T=5%TG=5%W=10%S=7%A=7%F=7%O=3%RD=3%Q=3)
+T4(R=50%DF=5%T=5%TG=5%W=10%S=7%A=7%F=7%O=3%RD=3%Q=3)
+T5(R=50%DF=5%T=5%TG=5%W=10%S=7%A=7%F=7%O=3%RD=3%Q=3)
+T6(R=50%DF=5%T=5%TG=5%W=10%S=7%A=7%F=7%O=3%RD=3%Q=3)
+T7(R=50%DF=5%T=5%TG=5%W=10%S=7%A=7%F=7%O=3%RD=3%Q=3)
+U1(R=50%DF=5%T=5%TG=5%IPL=10%UN=5%RIPL=5%RID=5%RIPCK=5%RUCK=5%RUD=5)
+IE(R=50%DFI=20%T=5%TG=5%CD=25)
+
+# MSS (M...) i okna zależą od MTU, a nie od systemu, stąd szerokie zakresy: od MTU 1280
+# (WireGuard, PPPoE) po pętlę lokalną.
+
+Fingerprint Linux 6.18
+Class Linux | Linux | 6.X | general purpose
+CPE cpe:/o:linux:linux_kernel:6 auto
+SEQ(SP=F8-10B%GCD=1-6%ISR=103-113%TI=Z%CI=Z%II=I%TS=1F-23)
+OPS(O1=M[4D8-FFFF]ST11NWA%O2=M[4D8-FFFF]ST11NWA%O3=M[4D8-FFFF]NNT11NWA%O4=M[4D8-FFFF]ST11NWA%O5=M[4D8-FFFF]ST11NWA%O6=M[4D8-FFFF]ST11)
+WIN(W1=F400-FFFF%W2=F400-FFFF%W3=F400-FFFF%W4=F400-FFFF%W5=F400-FFFF%W6=F400-FFFF)
+ECN(R=Y%DF=Y%T=3B-45%TG=40%W=F400-FFFF%O=M[4D8-FFFF]NNSNWA%CC=Y%Q=)
+T1(R=Y%DF=Y%T=3B-45%TG=40%S=O%A=S+%F=AS%RD=0%Q=)
+T2(R=N)
+T3(R=N)
+T4(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
+T5(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+T6(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
+T7(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+U1(R=Y%DF=N%T=3B-45%TG=40%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
+IE(R=Y%DFI=N%T=3B-45%TG=40%CD=S)

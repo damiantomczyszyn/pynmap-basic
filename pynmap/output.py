@@ -16,6 +16,7 @@ import json
 import math
 import time
 from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator
 from itertools import compress, groupby
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -26,6 +27,8 @@ from .services import ServiceDB, ServiceInfo
 from .vendors import mac_vendor
 
 if TYPE_CHECKING:
+    from .os_db import Match
+    from .os_report import OsReport
     from .traceroute import Hop, Route
 
 VERSION = "0.7.0"
@@ -237,6 +240,8 @@ class NormalFormat(_Format):
         if host.target.mac:
             vendor = mac_vendor(host.target.mac) or "Unknown"
             lines.append(f"MAC Address: {host.target.mac} ({vendor})")
+        if host.os:
+            lines.extend(self._system(host.os, _distance(host)))
         lines.extend(self._service_info(host))
         if host.scripts:
             lines += ["", "Host script results:", *_script_lines(host.scripts)]
@@ -313,6 +318,71 @@ class NormalFormat(_Format):
             lines.append(f"  ... i {len(found) - MAX_UNKNOWN_REPLIES} dalszych")
         return lines
 
+    def _system(self, found: OsReport, distance: int | None) -> list[str]:
+        """Wynik -O, słowo w słowo jak w nmapie."""
+        ports, lines = found.ports, []
+        print_fingerprint = self.verbose > 1 or self.debug
+        if (ports.open_tcp is None or not ports.closed_tcp_is_known) and not found.is_ambiguous:
+            lines.append("Warning: OSScan results may be unreliable because we could not find "
+                         "at least 1 open and 1 closed port")
+        if found.problems and not found.perfect and (print_fingerprint or not found.guesses):
+            lines.append(f"OS fingerprint not ideal because: {'; '.join(found.problems)}")
+
+        if found.perfect or found.shows_guesses:
+            lines += self._system_kind(found)
+        if found.is_ambiguous:
+            lines.append("Too many fingerprints match this host to give specific OS details")
+        elif found.perfect:
+            names = ", ".join(match.reference.name for match in found.perfect)
+            lines.append(f"OS details: {names}")
+        else:
+            if found.shows_guesses and found.guesses:
+                names = ", ".join(f"{match.reference.name} ({_percent(match.accuracy)}%)"
+                                  for match in found.guesses)
+                lines.append(f"Aggressive OS guesses: {names}")
+            what = "No exact OS matches for host" if found.guesses else "No OS matches for host"
+            if found.problems:
+                lines.append(f"{what} (test conditions non-ideal)." if found.guesses else what)
+            else:
+                print_fingerprint = True
+                lines.append(f"{what}. Jeśli wiesz, co to za system, dopisz go do własnej bazy "
+                             "(--osdb-add):")
+        if print_fingerprint:
+            lines += ["TCP/IP fingerprint:", *found.fingerprint_text(VERSION), ""]
+        return lines + self._system_counters(found, distance)
+
+    @staticmethod
+    def _system_kind(found: OsReport) -> list[str]:
+        """Rodzaj urządzenia i systemu, wspólny dla wszystkich dopasowań."""
+        lines = []
+        if found.devices:
+            lines.append(f"Device type: {'|'.join(found.devices)}")
+        if found.families:
+            guessing = "" if found.perfect else " (JUST GUESSING)"
+            names = ", ".join(name if found.perfect else f"{name} ({_percent(accuracy)}%)"
+                              for name, accuracy in found.families)
+            lines.append(f"Running{guessing}: {names}")
+        if found.cpes:
+            lines.append(f"OS CPE: {' '.join(found.cpes)}")
+        return lines
+
+    def _system_counters(self, found: OsReport, distance: int | None) -> list[str]:
+        """Co widać po licznikach celu. Wszystko poza odległością tylko z -v albo -d."""
+        attempt, lines = found.best, []
+        counters, wordy = attempt.counters, self.verbose or self.debug
+        uptime = counters.uptime_s()
+        if wordy and uptime is not None:
+            lines.append(f"Uptime guess: {uptime / 86400:.3f} days "
+                         f"(since {time.ctime(attempt.last_boot)})")
+        if distance is not None:
+            lines.append(f"Network Distance: {_plural(distance, 'hop')}")
+        if wordy and attempt.sequence_index is not None:
+            lines.append(f"TCP Sequence Prediction: Difficulty={attempt.sequence_index} "
+                         f"({attempt.difficulty})")
+        if wordy and counters.ip_id_name:
+            lines.append(f"IP ID Sequence Generation: {counters.ip_id_name}")
+        return lines
+
     def _route(self, route: Route, ip: str) -> list[str]:
         """Tabela skoków. Początek wspólny z hostem pokazanym wcześniej zastępuje odnośnik."""
         hops, rows = route.hops, [["HOP", "RTT", "ADDRESS"]]
@@ -387,6 +457,19 @@ class NormalFormat(_Format):
                 "ping probes, try -Pn\n"
             )
         return f"{text}{TOOL} done: {_summary(report)}\n"
+
+
+def _distance(host: HostReport) -> int | None:
+    """Ile skoków do celu: mówi to -O, a gdy się nie dowie, to trasa."""
+    if host.os.distance is not None:
+        return host.os.distance
+    hops = host.route.hops if host.route else []
+    return len(hops) if hops and hops[-1].address == host.target.ip else None
+
+
+def _percent(accuracy: float) -> int:
+    """Zawsze w dół, żeby 100% znaczyło idealne dopasowanie."""
+    return int(accuracy * 100)
 
 
 def _rtt(hop: Hop, unit: str = "") -> str:
@@ -474,8 +557,22 @@ class GrepableFormat(_Format):
             if len(states) == 1:   # format mieści tylko jeden zwinięty stan
                 count = sum(len(group.ports) for group in hidden)
                 line += f"\tIgnored State: {states.pop()} ({count})"
-            lines.append(line)
+            lines.append(line + self._system(host.os))
         return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def _system(found: OsReport | None) -> str:
+        """Tylko pewne wyniki -O: zgadywania ten format nie ma jak oznaczyć."""
+        if found is None:
+            return ""
+        fields = {
+            "OS": "|".join(match.reference.name for match in found.perfect
+                           if not found.is_ambiguous),
+            "Seq Index": found.best.sequence_index,
+            "IP ID Seq": found.best.counters.ip_id_name,
+        }
+        return "".join(f"\t{name}: {value}" for name, value in fields.items()
+                       if value not in ("", None))
 
     def _port(self, result: PortResult) -> str:
         """Ukośnik rozdziela pola, więc w nazwie i wersji zastępuje go kreska."""
@@ -516,6 +613,10 @@ def _element(tag: str, content: str | None = None, /, **attributes) -> str:
         for key, value in attributes.items() if value is not None
     )
     return f"<{tag}{attrs}/>" if content is None else f"<{tag}{attrs}>{content}</{tag}>"
+
+
+def _hex_list(numbers: Iterable[int]) -> str:
+    return ",".join(f"{number:X}" for number in numbers)
 
 
 def _escape(text: str) -> str:
@@ -595,6 +696,8 @@ class XmlFormat(_Format):
         parts.append(_element("hostnames", "".join(f"\n{name}" for name in names) + "\n"))
         if host.portlists:
             parts.append(self._ports(host))
+        if host.os:
+            parts.extend(self._system(host.os, _distance(host)))
         if host.scripts:
             parts.append(_element("hostscript", "".join(map(_script_element, host.scripts))))
         if host.route and host.route.hops:
@@ -608,6 +711,52 @@ class XmlFormat(_Format):
             endtime=int(host.started_at + host.elapsed_s) if host.started_at else None,
             timedout="true" if host.timed_out else None,
         ) + "\n"
+
+    def _system(self, found: OsReport, distance: int | None) -> Iterator[str]:
+        """Elementy po -O, w kolejności z nmap.dtd."""
+        ports, attempt = found.ports, found.best
+        answered = attempt.fingerprint["U1"]["R"] == "Y"
+        used = [
+            _element("portused", state=state, proto=protocol, portid=port)
+            for state, protocol, port, known in (
+                ("open", "tcp", ports.open_tcp, ports.open_tcp is not None),
+                ("closed", "tcp", ports.closed_tcp, ports.closed_tcp_is_known),
+                ("closed", "udp", ports.closed_udp, answered),
+            ) if known
+        ]
+        matches = found.guesses if not found.perfect else \
+            [] if found.is_ambiguous else found.perfect
+        used += map(self._system_match, matches)
+        if self.verbose > 1 or self.debug or not (found.perfect or found.problems):
+            text = "".join(f"{line}\n" for line in found.fingerprint_text(VERSION))
+            used.append(_element("osfingerprint", fingerprint=text))
+        yield _element("os", "\n".join(used) + "\n")
+
+        counters = attempt.counters
+        uptime = counters.uptime_s()
+        if uptime is not None:
+            yield _element("uptime", seconds=int(uptime), lastboot=time.ctime(attempt.last_boot))
+        if distance is not None:
+            yield _element("distance", value=distance)
+        if attempt.sequence_index is not None:
+            yield _element("tcpsequence", index=attempt.sequence_index,
+                           difficulty=attempt.difficulty, values=_hex_list(counters.numbers))
+        if counters.ip_id_name:
+            yield _element("ipidsequence", **{"class": counters.ip_id_name},
+                           values=_hex_list(counters.ip_ids))
+            yield _element("tcptssequence", **{"class": counters.clock_name},
+                           values=None if None in counters.stamps else _hex_list(counters.stamps))
+
+    @staticmethod
+    def _system_match(match: Match) -> str:
+        accuracy = _percent(match.accuracy)
+        kinds = "".join("\n" + _element(
+            "osclass", "".join(_element("cpe", _escape(cpe)) for cpe in kind.cpes) or None,
+            type=kind.device, vendor=kind.vendor, osfamily=kind.family,
+            osgen=kind.generation or None, accuracy=accuracy,
+        ) for kind in match.reference.classes)
+        return _element("osmatch", kinds + "\n" if kinds else None, name=match.reference.name,
+                        accuracy=accuracy, line=match.reference.line)
 
     @staticmethod
     def _route(route: Route) -> str:
@@ -708,6 +857,7 @@ class JsonFormat(_Format):
                 if not self.only_open or result.state in POSSIBLY_OPEN
             ],
             "summary": dict(Counter(str(result.state) for result in host.results)),
+            **_system_json(host),
             **_scripts_json(host.scripts),
             **_route_json(host.route),
         })
@@ -757,6 +907,36 @@ def _scripts_json(scripts: tuple[ScriptResult, ...]) -> dict:
     """Klucz "scripts", ale tylko wtedy, gdy jest co pokazać."""
     found = [{"id": result.id, "output": result.output, "data": result.data} for result in scripts]
     return {"scripts": found} if found else {}
+
+
+def _system_json(host: HostReport) -> dict:
+    """Klucz "os", ale tylko po udanym -O."""
+    found = host.os
+    if found is None:
+        return {}
+    attempt, ports = found.best, found.ports
+    counters, uptime = attempt.counters, attempt.counters.uptime_s()
+    return {"os": {
+        "exact": bool(found.perfect),
+        "matches": [{
+            "name": match.reference.name, "accuracy": round(match.accuracy, 4),
+            "classes": [{
+                "vendor": kind.vendor, "family": kind.family, "generation": kind.generation or None,
+                "type": kind.device, "cpe": list(kind.cpes),
+            } for kind in match.reference.classes],
+        } for match in found.perfect or found.guesses],
+        "problems": list(found.problems),
+        "open_tcp_port": ports.open_tcp,
+        "closed_tcp_port": ports.closed_tcp if ports.closed_tcp_is_known else None,
+        "tries": len(found.attempts),
+        "distance": _distance(host),
+        "uptime_s": None if uptime is None else round(uptime),
+        "last_boot": attempt.last_boot,
+        "tcp_sequence_index": attempt.sequence_index,
+        "ip_id_sequence": counters.ip_id_name,
+        "tcp_timestamps": counters.clock_name if counters.ip_id_name else None,
+        "fingerprint": found.fingerprint_lines(VERSION),
+    }}
 
 
 def _route_json(route: Route | None) -> dict:

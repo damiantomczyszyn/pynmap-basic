@@ -42,9 +42,10 @@ from .session import Plan, run
 from .targets import TargetSpecError, iter_targets, read_target_file
 from .timing import TIMING_TEMPLATES, TimingTemplate, seconds
 from .trace import PacketTrace
-from .wire import RawSocketError, raw_scan_available
+from .wire import RawSocketError, raw_problem, raw_scan_available
 
 if TYPE_CHECKING:
+    from .os_scan import OsOptions
     from .script_engine import ScriptOptions
     from .service_scan import VersionOptions
     from .traceroute import TraceOptions
@@ -61,7 +62,6 @@ _UNSUPPORTED = {
     "-sY": "skan SCTP",
     "-sZ": "skan SCTP",
     "-b": "FTP bounce scan",
-    "-O": "wykrywanie systemu operacyjnego",
     "-PY": "ping SCTP",
     "-PO": "ping protokołów IP",
     "-PM": "ping ICMP address mask",
@@ -322,6 +322,21 @@ def build_parser() -> argparse.ArgumentParser:
     versions.add_argument("--versiondb", metavar="PLIK",
                           help="użyj tego pliku zamiast domyślnej bazy")
 
+    system = parser.add_argument_group("system operacyjny (uprawnienia jak do -sS)")
+    system.add_argument("-O", dest="os_scan", action="store_true",
+                        help="rozpoznaj system po tym, jak odpowiada na nietypowe pakiety")
+    system.add_argument("--osscan-limit", action="store_true",
+                        help="tylko hosty z otwartym i zamkniętym portem TCP")
+    system.add_argument("--osscan-guess", "--fuzzy", dest="osscan_guess", action="store_true",
+                        help="gdy nic nie pasuje idealnie, zawsze pokaż najbardziej podobne")
+    system.add_argument("--max-os-tries", metavar="N", default=5,
+                        type=_bounded_int("--max-os-tries", 1, 50),
+                        help="najwyżej tyle prób na host (domyślnie 5, w złych warunkach 2)")
+    system.add_argument("--osdb-add", metavar="PLIK", action="append", default=[],
+                        help="dołóż do bazy własne odciski systemów")
+    system.add_argument("--osdb", metavar="PLIK",
+                        help="użyj tego pliku zamiast domyślnej bazy")
+
     scripts = parser.add_argument_group("skrypty")
     scripts.add_argument("-sC", dest="default_scripts", action="store_true",
                          help="uruchom skrypty domyślne (--script=default)")
@@ -339,7 +354,7 @@ def build_parser() -> argparse.ArgumentParser:
     scripts.add_argument("--script-help", metavar="WYBÓR",
                          help="opisz wybrane skrypty (all = wszystkie) i zakończ")
     scripts.add_argument("-A", dest="aggressive", action="store_true",
-                         help="to samo co -sV -sC --traceroute")
+                         help="to samo co -O -sV -sC --traceroute")
 
     timing = parser.add_argument_group("tempo (czas: 500ms, 30s, 5m, 2h)")
     timing.add_argument("-T", dest="timing_level", type=_timing_level, metavar="0-5", default=3,
@@ -615,6 +630,25 @@ def build_version_options(args: argparse.Namespace) -> VersionOptions | None:
     )
 
 
+def build_os_options(args: argparse.Namespace) -> OsOptions | None:
+    if not (args.os_scan or args.aggressive):
+        return None
+    problem = raw_problem()
+    if problem and args.os_scan:
+        raise RawSocketError(f"-O nie zadziała, bo {problem}")
+    if problem:
+        print(f"pynmap: pomijam -O: {problem}", file=sys.stderr)
+        return None
+    from .os_db import OsDatabaseError, load_os_database
+    from .os_scan import OsOptions
+
+    try:
+        database = load_os_database(args.osdb, args.osdb_add)
+    except OsDatabaseError as exc:
+        raise UsageError(str(exc)) from exc
+    return OsOptions(database, args.max_os_tries, args.osscan_guess, args.osscan_limit)
+
+
 def build_trace_options(
     args: argparse.Namespace, scans: tuple[ScanOptions, ...]
 ) -> TraceOptions | None:
@@ -689,6 +723,7 @@ def build_plan(
         list_only=args.list_only,
         scans=scans,
         version=build_version_options(args),
+        os=build_os_options(args),
         traceroute=build_trace_options(args, scans),
         scripts=build_script_options(args, services or ServiceDB(prefer_system=False)),
         ping=not (args.skip_ping or args.list_only),
@@ -713,6 +748,7 @@ def check_no_port_options(args: argparse.Namespace) -> None:
     stage = "-sn" if args.no_port_scan else "-sL"
     for option, given in ((args.scan_type and args.scan_type.option, args.scan_type),
                           (ScanType.UDP.option, args.udp_scan), ("-sV", args.version_scan),
+                          ("-O", args.os_scan),
                           ("-A", args.aggressive), ("--script", script_rules(args)),
                           ("-p", args.port_spec is not None), ("-F", args.fast),
                           ("--top-ports", args.top_ports is not None)):
@@ -866,9 +902,6 @@ def _main(argv: list[str]) -> int:
     if args.script_help:
         print(describe_scripts(args.script_help))
         return 0
-    if args.aggressive:
-        print("pynmap: -A uruchamia -sV, -sC i --traceroute; wykrywania systemu (-O) jeszcze nie ma",
-              file=sys.stderr)
     services = ServiceDB(services_path=args.services)
     opts = build_options(args)
     if args.no_port_scan or args.list_only:

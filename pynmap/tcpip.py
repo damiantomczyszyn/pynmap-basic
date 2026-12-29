@@ -114,6 +114,7 @@ def build_tcp_header(
     window: int = 1024,
     options: bytes = b"",
     urgent: int = 0,
+    reserved: int = 0,
 ) -> bytes:
     """
     Składa nagłówek TCP wraz z sumą kontrolną liczoną po pseudo-nagłówku.
@@ -127,7 +128,7 @@ def build_tcp_header(
         options = options + b"\x00" * (4 - len(options) % 4)
 
     data_offset = (TCP_HEADER_LEN + len(options)) // 4
-    offset_reserved = (data_offset << 4) | 0
+    offset_reserved = (data_offset << 4) | reserved
 
     header = struct.pack(
         "!HHIIBBHHH",
@@ -173,6 +174,10 @@ def build_tcp_probe(
     mss: int | None = None,
     ttl: int = 64,
     ip_id: int | None = None,
+    options: bytes = b"",
+    urgent: int = 0,
+    reserved: int = 0,
+    df: bool = False,
 ) -> bytes:
     """Gotowa sonda TCP z dowolnymi flagami: nagłówek IP + TCP."""
     tcp = build_tcp_header(
@@ -184,13 +189,17 @@ def build_tcp_probe(
         ack=ack,
         flags=flags,
         window=window,
-        options=build_mss_option(mss) if mss else b"",
+        options=build_mss_option(mss) if mss else options,
+        urgent=urgent,
+        reserved=reserved,
     )
-    return build_ip_header(src_ip, dst_ip, len(tcp), IPPROTO_TCP, ttl=ttl, ip_id=ip_id) + tcp
+    return build_ip_header(
+        src_ip, dst_ip, len(tcp), IPPROTO_TCP, ttl=ttl, ip_id=ip_id, df=df) + tcp
 
 
 def build_udp_probe(
-    src_ip: str, dst_ip: str, sport: int, dport: int, payload: bytes = b"", ttl: int = 64
+    src_ip: str, dst_ip: str, sport: int, dport: int, payload: bytes = b"", ttl: int = 64,
+    ip_id: int | None = None,
 ) -> bytes:
     """Gotowa sonda UDP: nagłówek IP + UDP + treść."""
     length = UDP_HEADER_LEN + len(payload)
@@ -200,27 +209,31 @@ def build_udp_probe(
     # Zero znaczy w UDP "sumy nie policzono", więc policzone zero zapisuje się jako 0xFFFF
     csum = checksum(pseudo + struct.pack("!4H", sport, dport, length, 0) + payload) or 0xFFFF
     datagram = struct.pack("!4H", sport, dport, length, csum) + payload
-    return build_ip_header(src_ip, dst_ip, length, IPPROTO_UDP, ttl=ttl) + datagram
+    return build_ip_header(src_ip, dst_ip, length, IPPROTO_UDP, ttl=ttl, ip_id=ip_id) + datagram
 
 
-def build_icmp_message(icmp_type: int, ident: int, seq: int = 0) -> bytes:
+def build_icmp_message(
+    icmp_type: int, ident: int, seq: int = 0, code: int = 0, data: bytes = b""
+) -> bytes:
     """
     Zapytanie ICMP bez nagłówka IP: 8 = echo ("ping"), 13 = timestamp.
 
     Timestamp niesie trzy pola czasu po 4 bajty; zera są poprawne, a zegar
     celu i tak nas nie interesuje, tylko to, czy odpowie.
     """
-    body = b"\x00" * 12 if icmp_type == 13 else b""
-    csum = checksum(struct.pack("!BBHHH", icmp_type, 0, 0, ident, seq) + body)
-    return struct.pack("!BBHHH", icmp_type, 0, csum, ident, seq) + body
+    body = b"\x00" * 12 if icmp_type == 13 else data
+    csum = checksum(struct.pack("!BBHHH", icmp_type, code, 0, ident, seq) + body)
+    return struct.pack("!BBHHH", icmp_type, code, csum, ident, seq) + body
 
 
 def build_icmp_query(
-    src_ip: str, dst_ip: str, icmp_type: int, ident: int, ttl: int = 64, seq: int = 0
+    src_ip: str, dst_ip: str, icmp_type: int, ident: int, ttl: int = 64, seq: int = 0,
+    code: int = 0, data: bytes = b"", tos: int = 0, df: bool = False,
 ) -> bytes:
     """Gotowe zapytanie ICMP: nagłówek IP + build_icmp_message()."""
-    icmp = build_icmp_message(icmp_type, ident, seq)
-    return build_ip_header(src_ip, dst_ip, len(icmp), IPPROTO_ICMP, ttl=ttl) + icmp
+    icmp = build_icmp_message(icmp_type, ident, seq, code, data)
+    return build_ip_header(
+        src_ip, dst_ip, len(icmp), IPPROTO_ICMP, ttl=ttl, tos=tos, df=df) + icmp
 
 
 def build_syn_probe(

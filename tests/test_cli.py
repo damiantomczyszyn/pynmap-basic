@@ -452,7 +452,7 @@ def test_port_options_without_a_port_scan(options):
 
 
 @pytest.mark.parametrize("option, meaning", [
-    ("-sO", "protokołów"), ("-O", "systemu"), ("-PY53", "ping SCTP"),
+    ("-sO", "protokołów"), ("-PY53", "ping SCTP"),
     ("--script-updatedb", "niepotrzebne"),
 ])
 def test_missing_nmap_options_are_explained(option, meaning, capsys):
@@ -772,11 +772,14 @@ def test_no_scripts_unless_asked():
     assert _scripts() is None and _scripts("-sV") is None
 
 
-def test_aggressive_scan_is_versions_scripts_and_route(capsys):
+def test_aggressive_scan_is_everything_at_once(monkeypatch, capsys):
+    monkeypatch.setattr("pynmap.cli.raw_problem", lambda: None)
     plan = build_plan(_args(["-A", "10.0.0.1"]))
-    assert plan.version and plan.scripts and plan.traceroute
+    assert plan.version and plan.os and plan.scripts and plan.traceroute
+
+    monkeypatch.setattr("pynmap.cli.raw_problem", lambda: "brakuje uprawnień")
     assert main(["-A", "-sT", "-Pn", "-n", "-p", "1", "127.0.0.1"]) == 0
-    assert "wykrywania systemu (-O) jeszcze nie ma" in capsys.readouterr().err
+    assert "pomijam -O: brakuje uprawnień" in capsys.readouterr().err
 
 
 def test_script_arguments(tmp_path):

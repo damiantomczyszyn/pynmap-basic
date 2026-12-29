@@ -60,6 +60,7 @@ from .timing import (
 from .trace import PacketTrace
 
 if TYPE_CHECKING:
+    from .os_report import OsReport
     from .traceroute import Route
 
 NO_ROUTE = "brak trasy do tego adresu"      # uwaga przy hoście w raporcie
@@ -888,6 +889,7 @@ class HostReport:
     # ostrzeżenia, które osłabiają wiarygodność wyniku
     notes: list[str] = field(default_factory=list)
     scripts: tuple[ScriptResult, ...] = ()     # skrypty z hostrule
+    os: OsReport | None = None                 # -O; None także wtedy, gdy się nie dało
     route: Route | None = None                 # --traceroute
     started_at: float | None = None      # czas zegarowy (time.time())
     listed: bool = False                 # -sL: tylko wypisany, o nic nie pytany
