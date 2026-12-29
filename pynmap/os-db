@@ -233,9 +233,10 @@ U1(R=Y|N%DF=N%T=7B-85%TG=80%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
 IE(R=Y|N%DFI=N%T=7B-85%TG=80%CD=Z)
 
 # macOS 15.8 i 26.7 (między nimi nie było innych), zmierzone w CI programem ci/own_stack.py.
-# W trybie niewidocznym nie odpowiadają zamknięte porty, UDP ani ping. Na ECN (CC) macOS
-# zwykle się zgadza, ale raz ten sam obraz 26.7.3 odmówił w każdej próbie. iPhone i iPad mają
-# to samo jądro, więc mogą wyglądać tak samo, ale tego nie sprawdziliśmy.
+# W trybie niewidocznym nie odpowiadają zamknięte porty, UDP ani ping. Na ECN (CC) ten sam
+# obraz 26.7.3 w jednych przebiegach się zgadzał, a w innych odmawiał, za to w obrębie
+# przebiegu zawsze tak samo. iPhone i iPad mają to samo jądro, więc mogą wyglądać tak samo,
+# ale tego nie sprawdziliśmy.
 
 Fingerprint Apple macOS 15 or 26
 Class Apple | macOS | 15.X | general purpose
