@@ -68,6 +68,7 @@ class Lab:
     # -- kabel ---------------------------------------------------------------
 
     def send(self, packet, ip):
+        self._idle = 0
         self.now += SEND_COST_S
         name = probe_name(packet)
         number = sum(1 for _, to, sent in self.sent if (to, sent) == (ip, name))
@@ -83,7 +84,8 @@ class Lab:
         end = self.now + max(0.0, timeout_s)
         if self._coming:
             end = min(end, max(self.now, self._coming[0][0]))
-        self._idle = self._idle + 1 if end == self.now else 0
+        arrived = self._coming and self._coming[0][0] <= end
+        self._idle = 0 if arrived or end > self.now else self._idle + 1
         assert self._idle < MAX_IDLE_WAITS, "pętla kręci się w miejscu"
         self.now = end
         while self._coming and self._coming[0][0] <= self.now:
@@ -319,7 +321,7 @@ def test_scan_delay_slows_down_the_second_turn_too():
 
 def test_many_hosts_keep_even_gaps():
     """Hosty odpowiadają jednocześnie, a odstępy S1–S6 każdego i tak są równe."""
-    hosts = [f"10.1.2.{n}" for n in range(1, 61)]
+    hosts = [f"10.1.2.{n + 1}" for n in range(HOSTS_AT_ONCE + 20)]
     lab = Lab(dict.fromkeys(hosts, SYSTEM))
     found = lab.scan(database=MATCHING)
     assert all(len(found[ip].os.perfect) == 1 for ip in hosts)

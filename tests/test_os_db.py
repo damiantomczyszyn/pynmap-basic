@@ -186,6 +186,23 @@ def test_grades_remembered_between_tries_belong_to_one_fingerprint():
         assert _names(database, {"SEQ": {"TI": "Z"}, "T5": {"R": "Y", "W": window}})[0] == (best, 1)
 
 
+def test_common_lines_are_checked_first(monkeypatch):
+    """Od tego zależy czas: w bazie nmapa prawie każdy wpis ma linię, której nie ma nikt inny."""
+    grade, graded = OsDatabase._grade, []
+    monkeypatch.setattr(OsDatabase, "_grade", lambda self, line, found: (
+        graded.append(line.text), grade(self, line, found))[1])
+    database = _database(*(f"Fingerprint {n}\nSEQ(TI={n:X})\nT5(R=N)" for n in range(100)))
+    assert _names(database) == []
+    assert graded == ["T5(R=N)"]
+
+
+def test_entries_added_after_a_search_are_found_too():
+    database = _database("Fingerprint A\nT6(R=N)")
+    assert _names(database) == [("A", 1)]
+    database.add("Fingerprint B\nT6(R=N)", "moja", own=True)
+    assert _names(database) == [("B", 1), ("A", 1)]
+
+
 # ---------------------------------------------------------------------------
 # Wpis z odcisku
 # ---------------------------------------------------------------------------

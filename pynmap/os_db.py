@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import codecs
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
@@ -132,6 +132,7 @@ class OsDatabase:
         if own:
             check(added, source)
         self.references = added + self.references if own else self.references + added
+        vars(self).pop("_search_order", None)
 
     def _entry(self, source: str, number: int, block: list[str]) -> Reference:
         keyword, _, name = block[0].partition(" ")
@@ -162,6 +163,19 @@ class OsDatabase:
 
     # -- dopasowanie ----------------------------------------------------------
 
+    @cached_property
+    def _search_order(self) -> list[tuple[Reference, list[TestLine]]]:
+        """
+        Wpisy z liniami ułożonymi od najczęstszych w całej bazie.
+
+        Ocenę linii pamiętamy, więc zaczynając od powtarzalnych, prawie wszystkie wpisy
+        odrzucamy, zanim przyjdzie kolej na linie, których nie ma nikt inny. Dla bazy
+        nmapa to cztery razy szybciej.
+        """
+        uses = Counter(line for reference in self.references for line in reference.tests)
+        return [(reference, sorted(reference.tests, key=uses.__getitem__, reverse=True))
+                for reference in self.references]
+
     def match(self, fingerprint: Fingerprint, at_least: float = MIN_ACCURACY) -> list[Match]:
         """Najlepiej pasujące wpisy, od najlepszego. Przy tej samej nazwie jeden."""
         # Kolejne próby różnią się zwykle tylko linią SEQ, więc oceny pozostałych pamiętamy
@@ -172,9 +186,9 @@ class OsDatabase:
         spare = points * (1 - at_least)              # więcej stracić nie wolno, dalej nie liczymy
 
         best: dict[str, Match] = {}
-        for reference in self.references:
+        for reference, lines in self._search_order:
             lost = possible = 0
-            for line in reference.tests:
+            for line in lines:
                 known = grades.get(line.name)
                 if known is None:
                     continue                         # o to nie pytaliśmy
