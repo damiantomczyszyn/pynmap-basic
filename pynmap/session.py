@@ -110,7 +110,7 @@ def run(targets: Iterable[Target], opts: ScanOptions, plan: Plan) -> Iterator[Ho
         use_arp = plan.use_arp and bool(plan.ping or arp_despite_pn)
         plan.progress.begin(PING_STAGE, len(block))
         discover(block, opts, plan.ping_probes, use_arp, plan.ping)
-        if not plan.ping:
+        if plan.scans and not plan.ping:
             # Dla sąsiada, którego adresu MAC jeszcze nie zna, Windows trzyma tylko ostatni
             # pakiet (zmierzone), więc z pierwszej serii sond -sT i -sU dotarłaby jedna
             ask_system_arp([target for target in block if target.up and not target.mac])()

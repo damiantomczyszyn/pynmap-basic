@@ -95,6 +95,8 @@ def test_no_ping_scans_everyone(world, scans, use_arp, asks_arp):
     assert len(reports) == 2
     assert (("arp", 2) in world) == asks_arp
     assert world.count(("scan", ["10.0.0.1", "10.0.0.2"])) == len(scans)
+    # -sn -Pn nie wysyła niczego
+    assert world.count(("mac", ["10.0.0.1", "10.0.0.2"])) == bool(scans)
     assert not [entry for entry in world if entry[0] == "ping"]
 
 
