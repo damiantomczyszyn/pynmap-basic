@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        proba: [1, 2, 3, 4, 5, 6, 7, 8]
+        proba: [pomiar, pomiar2, pomiar3, 1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -31,4 +31,7 @@ jobs:
           $options = '/loopback_support=yes', '/winpcap_mode=no', '/S'
           $done = Start-Process $installer -ArgumentList $options -Wait -PassThru
           if ($done.ExitCode) { throw "Instalator zwrócił $($done.ExitCode)" }
-      - run: python -X utf8 ci/ethernet_lab.py
+      - if: startsWith(matrix.proba, 'pomiar')
+        run: python -X utf8 ci/pomiar.py
+      - if: "!startsWith(matrix.proba, 'pomiar')"
+        run: python -X utf8 ci/ethernet_lab.py

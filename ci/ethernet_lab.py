@@ -227,7 +227,8 @@ ROUTE = [*ROUTERS, HOST]
 # argumenty -> {adres: (po czym widać, że żyje; stany portów; trasa; a przy -O system i odległość)}
 SCENARIOS = {
     # Najpierw bez surowych pakietów, bo pytania ARP zadane przez pynmapa budzą też system
-    f"--unprivileged -Pn -p 22,80 {NEIGHBOUR}": {
+    # (bez ponowień, więc żadna sonda nie może przepaść w oczekiwaniu na adres MAC)
+    f"--unprivileged -Pn --max-retries 0 -p 22,80 {NEIGHBOUR}": {
         NEIGHBOUR: ("user-set", {"22": "closed conn-refused", "80": OPEN}, None)},
     "-sn 198.18.0.0/24": {
         ME: ("localhost-response", {}, None), NEIGHBOUR: (ARPED, {}, None),

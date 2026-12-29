@@ -308,10 +308,30 @@ def test_windows_arp_only_adds_the_mac_when_tcp_answered(windows, monkeypatch):
     assert (target.up_reason, target.mac) == (Reason.CONREFUSED, "AA:BB:CC:00:00:01")
 
 
-def test_windows_respects_disable_arp_ping(windows):
+def test_windows_learns_mac_addresses_also_without_ping(windows, methods):
+    """
+    Przy -Pn o niczym to nie rozstrzyga, ale bez tego pierwsze sondy skanu by przepadały.
+    """
+    targets = [Target(ip=ip) for ip in (
+        "192.168.1.20", "192.168.1.21", "203.0.113.9", "192.168.1.5")]
+    discover(targets, OPTS, ping=False)
+    assert sorted(windows) == ["192.168.1.20", "192.168.1.21"] and methods == {}
+    assert {(t.up, t.up_reason) for t in targets} == {(True, Reason.USERSET)}
+    assert [t.mac for t in targets] == ["AA:BB:CC:00:00:01", None, None, None]
+
+
+def test_system_is_not_asked_for_what_npcap_can_ask(windows, monkeypatch):
+    monkeypatch.setattr(discovery, "raw_scan_available", lambda: True)
+    monkeypatch.setattr(discovery, "ethernet_interface", lambda _ip: None)       # np. VPN
+    discover([Target(ip="192.168.1.20")], OPTS, ping=False)
+    assert windows == []
+
+
+@pytest.mark.parametrize("ping", [True, False])
+def test_windows_respects_disable_arp_ping(windows, ping):
     target = Target(ip="192.168.1.20")
-    discover([target], OPTS, use_arp=False)
-    assert (windows, target.up) == ([], False)
+    discover([target], OPTS, use_arp=False, ping=ping)
+    assert (windows, target.up) == ([], not ping)
 
 
 @pytest.mark.parametrize(

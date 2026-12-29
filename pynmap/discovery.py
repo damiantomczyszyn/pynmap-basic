@@ -358,6 +358,7 @@ def discover(
     raw = raw_scan_available()
     by_connect: list[Target] = []
     by_raw: list[Target] = []
+    unasked: list[Target] = []
     by_arp: dict[str, list[Target]] = defaultdict(list)
 
     for target in targets:
@@ -370,10 +371,17 @@ def discover(
         if not ping or own_address:
             target.up = True
             target.up_reason = Reason.LOCALHOST if ping else Reason.USERSET
+            if not own_address:
+                unasked.append(target)
         elif not raw or path_problem(target):
             by_connect.append(target)
         else:
             by_raw.append(target)
+
+    if use_arp and not raw:
+        # Skan portów i tak zacznie się od ARP, a Windows trzyma tylko jeden pakiet dla
+        # sąsiada, którego adresu MAC jeszcze nie zna. Reszta pierwszych sond by przepadła.
+        ask_system_arp(unasked)()
 
     # Samo -PU nie wyłącza pytań domyślnych po cichu, tylko je zastępuje
     ask_tcp_or_icmp = bool(others) or not udp_ports
