@@ -52,6 +52,7 @@ from impostor import Impostor  # noqa: E402
 ROUTERS = ("198.18.0.254", None, "198.18.3.1")
 NEIGHBOUR, SILENT, NOBODY = "198.18.0.10", "198.18.0.11", "198.18.0.77"
 WINDOWS_PC, LINUX_BOX = "198.18.0.12", "198.18.9.12"
+IN_OUR_NETWORK = NEIGHBOUR, SILENT, WINDOWS_PC, ROUTERS[0]
 SYSTEMS = {WINDOWS_PC: "Microsoft Windows 11 24H2 - 25H2", LINUX_BOX: "Linux 6.16 - 7.4"}
 ARP, IPV4 = b"\x08\x06", b"\x08\x00"
 ARP_FIELDS = struct.Struct("!HHBBH6s4s6s4s")
@@ -76,8 +77,7 @@ def reply_to(frame: bytes, mac: bytes, systems: dict[str, Impostor]) -> bytes | 
     destination, sender, kind, body = frame[:6], frame[6:12], frame[12:14], frame[14:]
     if kind == ARP:
         *kinds, operation, _mac, asking, _zeros, wanted = ARP_FIELDS.unpack_from(body)
-        neighbours = (NEIGHBOUR, SILENT, WINDOWS_PC, ROUTERS[0])
-        if operation != 1 or socket.inet_ntoa(wanted) not in neighbours:
+        if operation != 1 or socket.inet_ntoa(wanted) not in IN_OUR_NETWORK:
             return None
         reply = ARP_FIELDS.pack(*kinds, 2, mac, wanted, sender, asking)
     elif kind == IPV4 and destination == mac:
@@ -99,14 +99,17 @@ def reply_to(frame: bytes, mac: bytes, systems: dict[str, Impostor]) -> bytes | 
 # Dwie karty połączone kablem
 # ---------------------------------------------------------------------------
 
-Cable = tuple[Callable[[], bytes], Callable[[bytes], object], bytes]
+Cable = tuple[Callable[[], bytes], Callable[[bytes], object], bytes]     # odbierz, wyślij, MAC
 
 
-def linux_cable() -> Cable:
+def linux_cards() -> None:
     run("ip", "link", "add", "pynmap0", "type", "veth", "peer", "name", "pynmap1")
     for command in (f"address add {ME}/24 dev pynmap0", "link set pynmap1 up",
                     "link set pynmap0 up", f"route add {NETWORK} via {ROUTERS[0]}"):
         run("ip", *command.split())
+
+
+def linux_cable() -> Cable:
     card = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
     card.bind(("pynmap1", 0))
 
@@ -119,7 +122,7 @@ def linux_cable() -> Cable:
     return receive, card.send, card.getsockname()[4]
 
 
-NEW_CARDS = f"""
+WINDOWS_CARDS = f"""
 New-VMSwitch -Name pynmap -SwitchType Internal | Out-Null
 Add-VMNetworkAdapter -ManagementOS -SwitchName pynmap -Name pynmap1
 $ours = 'vEthernet (pynmap)'
@@ -128,8 +131,8 @@ New-NetIPAddress -InterfaceAlias $ours -IPAddress {ME} -PrefixLength 24 | Out-Nu
 New-NetRoute -InterfaceAlias $ours -DestinationPrefix {NETWORK} -NextHop {ROUTERS[0]} | Out-Null
 """
 THEIR_CARD = """
-$card = Get-NetAdapter | Where-Object Name -eq 'vEthernet (pynmap1)'
-if ($card) { "$($card.InterfaceGuid) $($card.MacAddress)" }
+$card = Get-NetAdapter -Name 'vEthernet (pynmap1)'
+"$($card.InterfaceGuid) $($card.MacAddress)"
 """
 
 
@@ -140,6 +143,11 @@ def powershell(script: str) -> str:
     if done.returncode:
         raise RuntimeError(done.stdout + done.stderr)
     return done.stdout
+
+
+def windows_cards() -> None:
+    if not powershell("Get-VMSwitch | Where-Object Name -eq pynmap"):    # nikt nie użył --cards
+        powershell(WINDOWS_CARDS)
 
 
 def wait_for_card(name: str) -> Card:
@@ -155,8 +163,6 @@ def wait_for_card(name: str) -> Card:
 
 
 def windows_cable() -> Cable:
-    if not powershell(THEIR_CARD):                   # nikt ich nie założył przez --cards
-        powershell(NEW_CARDS)
     guid, mac = powershell(THEIR_CARD).split()
     card = wait_for_card(f"NPF_{guid}")
     waiting: list[bytes] = []
@@ -177,8 +183,23 @@ def remove_cable() -> None:
         subprocess.run(["ip", "link", "delete", "pynmap0"], capture_output=True, check=False)
 
 
+def ask_too_early() -> None:
+    """
+    Niech system przekona się, że nikogo tu nie ma, choć za chwilę wszyscy odpowiedzą.
+
+    Windows omija takich sąsiadów jeszcze przez kilkadziesiąt sekund i wysyła pakiety do
+    nich przez bramę domyślną. Skaner ma mimo to znaleźć urządzenie włączone przed chwilą.
+    """
+    with socket.socket(type=socket.SOCK_DGRAM) as sock:
+        for address in (*IN_OUR_NETWORK, NOBODY):
+            sock.sendto(b"", (address, 9))
+    time.sleep(4)                                    # trzy pytania ARP, co sekundę jedno
+
+
 def start_network() -> None:
     """Od tej chwili sieć 198.18.0.0/16 istnieje."""
+    (windows_cards if WINDOWS else linux_cards)()
+    ask_too_early()
     receive, send, mac = (windows_cable if WINDOWS else linux_cable)()
     systems = impostors()
 
@@ -267,8 +288,7 @@ def main() -> int:
         print("Wirtualne karty może założyć tylko root: sudo python3 ci/ethernet_lab.py")
         return 2
     if WINDOWS and sys.argv[1:] == ["--cards"]:
-        remove_cable()
-        powershell(NEW_CARDS)
+        windows_cards()
         return 0
     if raw_problem():
         print(f"Nie ma czego sprawdzać: {raw_problem()}")

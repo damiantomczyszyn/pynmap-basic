@@ -11,6 +11,7 @@ import functools
 import socket
 import struct
 import sys
+import time
 import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -65,7 +66,10 @@ def disable_syn_retransmissions(sock: socket.socket) -> bool:
 # Trasy, karty sieciowe i ARP
 # ---------------------------------------------------------------------------
 
-_ROUTE_DIRECT = 3                    # MIB_IPROUTE_TYPE_DIRECT
+_ROUTE_DIRECT = 3                    # ipmib.h: MIB_IPROUTE_TYPE_DIRECT
+_ROUTE_ROW = "=4s4sL4s10L"           # MIB_IPFORWARDROW
+_ADDRESS_ROW = "=4sL4s4sLHH"         # MIB_IPADDRROW
+_BUFFER_TOO_SMALL = 122              # winerror.h: ERROR_INSUFFICIENT_BUFFER
 _ETHERNET, _LOOPBACK, _WIFI = 6, 24, 71      # ipifcons.h: IF_TYPE_*
 
 
@@ -75,24 +79,98 @@ class BestRoute(NamedTuple):
     card: int                        # numer karty dla network_card()
 
 
+class _Route(NamedTuple):
+    network: int                     # adresy są tu liczbami, np. 10.0.0.0 to 10 << 24
+    mask: int
+    metric: int
+    router: str | None               # None: cele tej trasy to nasi sąsiedzi
+    card: int
+
+
+def _number(address: bytes) -> int:
+    return int.from_bytes(address, "big")
+
+
 def _in_addr(ip: str):
     import ctypes
 
     return ctypes.c_ulong(struct.unpack("=L", socket.inet_aton(ip))[0])
 
 
-def best_route(ip: str) -> BestRoute | None:
-    """Którędy system wyśle pakiet na ten adres IPv4; None, gdy nie ma trasy."""
-    if sys.platform != "win32":
-        return None
-
+def _table(function: Callable, row: str) -> list[tuple]:
+    """Tablica z iphlpapi.dll. Zaczyna się od liczby wierszy."""
     import ctypes
 
-    row = (ctypes.c_ulong * 14)()    # MIB_IPFORWARDROW: 14 pól DWORD
-    if ctypes.windll.iphlpapi.GetBestRoute(_in_addr(ip), ctypes.c_ulong(0), ctypes.byref(row)):
+    size, status = ctypes.c_ulong(0), _BUFFER_TOO_SMALL
+    while status == _BUFFER_TOO_SMALL:           # za pierwszym razem pytamy tylko o rozmiar
+        buffer = ctypes.create_string_buffer(size.value)
+        status = function(buffer, ctypes.byref(size), False)
+    if status:
+        return []
+    count, = struct.unpack_from("=L", buffer)
+    return list(struct.iter_unpack(row, buffer[4:4 + count * struct.calcsize(row)]))
+
+
+# Trasy i adresy zmieniają się rzadko, a pytamy o nie przy każdym celu, więc
+# wystarczy czytać je raz na sekundę.
+
+
+@functools.lru_cache(maxsize=1)
+def _routes(_second: int) -> list[_Route]:
+    import ctypes
+
+    return [
+        _Route(_number(network), _number(mask), metric,
+               None if kind == _ROUTE_DIRECT else socket.inet_ntoa(router), card)
+        for network, mask, _policy, router, card, kind, _protocol, _age, _next_as, metric, *_unused
+        in _table(ctypes.windll.iphlpapi.GetIpForwardTable, _ROUTE_ROW)
+    ]
+
+
+@functools.lru_cache(maxsize=1)
+def _own_addresses(_second: int) -> list[tuple[int, int, int]]:
+    """(numer karty, nasz adres na niej, maska)"""
+    import ctypes
+
+    return [(card, _number(address), _number(mask)) for address, card, mask, *_unused
+            in _table(ctypes.windll.iphlpapi.GetIpAddrTable, _ADDRESS_ROW)]
+
+
+def best_route(ip: str) -> BestRoute | None:
+    """
+    Trasa do adresu IPv4 z tablicy tras: najdłuższa maska, a potem najniższa metryka.
+
+    GetBestRoute() i connect() zwykle mówią to samo, ale omijają sąsiada, który
+    ostatnio nie odpowiedział na ARP. Przez blisko minutę podają wtedy trasę przez
+    bramę domyślną, choćby to urządzenie właśnie się włączyło (zmierzone na
+    Windows Server 2025), więc skan by go nie znalazł.
+    """
+    if sys.platform != "win32":
         return None
-    direct = row[5] == _ROUTE_DIRECT
-    return BestRoute(direct, ip if direct else socket.inet_ntoa(struct.pack("=L", row[3])), row[4])
+    address = _number(socket.inet_aton(ip))
+    fitting = [route for route in _routes(int(time.monotonic()))
+               if address & route.mask == route.network]
+    if not fitting:
+        return None
+    route = max(fitting, key=lambda route: (route.mask, -route.metric))
+    return BestRoute(route.router is None, route.router or ip, route.card)
+
+
+def source_address(ip: str) -> str | None:
+    """Nasz adres IPv4 na karcie, przez którą prowadzi best_route()."""
+    route = best_route(ip)
+    if route is None:
+        return None
+    # Na jednej karcie bywa kilka adresów. Do samego siebie pakiet idzie z tego
+    # samego adresu, a poza tym najlepszy jest ten z sieci, w której stoi następny skok.
+    hop = _number(socket.inet_aton(route.next_hop))
+    candidates = [(address == hop, address & mask == hop & mask, address)
+                  for card, address, mask in _own_addresses(int(time.monotonic()))
+                  if card == route.card]
+    if not candidates:
+        return None
+    *_fitness, address = max(candidates, key=lambda candidate: candidate[:2])
+    return socket.inet_ntoa(address.to_bytes(4, "big"))
 
 
 @dataclass(frozen=True)
@@ -149,7 +227,8 @@ def arp_lookup(ip: str) -> str | None:
 
     Własnej ramki ARP bez Npcapa nie wyślemy, ale SendARP() robi to w naszym
     imieniu. Czeka na odpowiedź do kilku sekund, a adres, który system już
-    zna, podaje od razu.
+    zna, podaje od razu. Bez adresu źródłowego wybrałby kartę tak samo mylnie
+    jak GetBestRoute(), patrz best_route().
     """
     if sys.platform != "win32":
         return None
@@ -159,7 +238,8 @@ def arp_lookup(ip: str) -> str | None:
     mac = (ctypes.c_ubyte * 8)()
     length = ctypes.c_ulong(len(mac))
     status = ctypes.windll.iphlpapi.SendARP(
-        _in_addr(ip), ctypes.c_ulong(0), ctypes.byref(mac), ctypes.byref(length)
+        _in_addr(ip), _in_addr(source_address(ip) or "0.0.0.0"),
+        ctypes.byref(mac), ctypes.byref(length)
     )
     if status != 0 or length.value != 6:
         return None

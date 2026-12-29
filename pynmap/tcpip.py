@@ -12,9 +12,11 @@ from __future__ import annotations
 import os
 import socket
 import struct
+import sys
 from dataclasses import dataclass
 
 from .constants import Reason, TcpFlags
+from .winsock import source_address
 
 IPPROTO_TCP = socket.IPPROTO_TCP
 IPPROTO_UDP = socket.IPPROTO_UDP
@@ -409,8 +411,11 @@ def get_source_address(dst_ip: str) -> str | None:
 
     Trik z connect() na UDP: nie wysyła żadnego pakietu, ale każe jądru
     wybrać trasę i przypisać lokalny adres. nmap robi to "porządnie",
-    czytając tablicę routingu — tu wystarczy to.
+    czytając tablicę routingu. My robimy to tylko na Windowsie, bo tam
+    connect() bywa mylący, patrz winsock.best_route().
     """
+    if sys.platform == "win32" and ":" not in dst_ip:
+        return source_address(dst_ip)
     family = socket.AF_INET6 if ":" in dst_ip else socket.AF_INET
     try:
         with socket.socket(family, socket.SOCK_DGRAM) as probe:
