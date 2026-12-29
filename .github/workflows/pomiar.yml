@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        proba: [pomiar, pomiar2, pomiar3, 1, 2, 3, 4, 5]
+        proba: [pomiar, pomiar2, pomiar3, pomiar4, pomiar5, pomiar6]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
