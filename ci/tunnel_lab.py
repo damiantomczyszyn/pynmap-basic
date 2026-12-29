@@ -187,9 +187,23 @@ def windows_card() -> Card:
     return receive, send
 
 
+def open_card() -> Card:
+    """Od tej chwili sieć 198.18.0.0/16 istnieje, a odpowiada w niej ten, kto wziął kartę."""
+    card = (linux_card if LINUX else windows_card if WINDOWS else macos_card)()
+    deadline = time.monotonic() + 30
+    while True:                                      # Windows dodaje adres z opóźnieniem
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.bind((ME, 0))
+            return card
+        except OSError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.1)
+
+
 def start_network() -> None:
-    """Od tej chwili sieć 198.18.0.0/16 istnieje."""
-    receive, send = (linux_card if LINUX else windows_card if WINDOWS else macos_card)()
+    receive, send = open_card()
 
     def serve() -> None:
         while True:
@@ -198,16 +212,6 @@ def start_network() -> None:
                 send(reply)
 
     threading.Thread(target=serve, daemon=True).start()
-    deadline = time.monotonic() + 30
-    while True:                                      # Windows dodaje adres z opóźnieniem
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                sock.bind((ME, 0))
-            return
-        except OSError:
-            if time.monotonic() > deadline:
-                raise
-            time.sleep(0.1)
 
 
 # ---------------------------------------------------------------------------

@@ -445,6 +445,7 @@ def test_stages(options, stages):
 @pytest.mark.parametrize("options", [
     ["-sn", "-p", "80"], ["-sn", "-F"], ["-sL", "--top-ports", "5"], ["-sn", "-sS"],
     ["-sn", "-sU"], ["-sn", "-sV"], ["-sn", "-sC"], ["-sL", "--script", "http-title"], ["-sn", "-A"],
+    ["-sn", "-O"],
 ])
 def test_port_options_without_a_port_scan(options):
     with pytest.raises(UsageError, match="nie ma sensu"):
@@ -922,3 +923,56 @@ def test_system_without_any_way_to_trace(monkeypatch, capsys):
     plan = build_plan(_args(["-A", "10.0.0.1"]))
     assert plan.traceroute is None and plan.scripts
     assert "pomijam --traceroute: ten system nie umie" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# -O
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def raw_access(monkeypatch):
+    monkeypatch.setattr("pynmap.cli.raw_problem", lambda: None)
+
+
+def test_os_detection_options(raw_access):
+    assert build_plan(_args(["10.0.0.1"])).os is None
+    options = build_plan(_args(["-O", "10.0.0.1"])).os
+    assert (options.max_tries, options.guess, options.only_promising) == (5, False, False)
+    assert options.database.references
+    for guess in ("--osscan-guess", "--fuzzy"):
+        options = build_plan(_args(["-O", guess, "--osscan-limit", "--max-os-tries", "1", "10.0.0.1"])).os
+        assert (options.max_tries, options.guess, options.only_promising) == (1, True, True)
+
+
+@pytest.mark.parametrize("tries", ["0", "51", "dużo"])
+def test_wrong_number_of_tries(tries, capsys):
+    with pytest.raises(SystemExit):
+        _args(["-O", "--max-os-tries", tries, "10.0.0.1"])
+    assert "--max-os-tries" in capsys.readouterr().err
+
+
+def test_os_detection_needs_raw_packets(monkeypatch, capsys):
+    monkeypatch.setattr("pynmap.cli.raw_problem", lambda: "brakuje uprawnień")
+    assert main(["-O", "-p", "1", "127.0.0.1"]) == 1
+    captured = capsys.readouterr()
+    assert "-O nie zadziała, bo brakuje uprawnień" in captured.err and not captured.out
+
+
+@pytest.mark.parametrize("option", ["--osdb", "--osdb-add"])
+def test_broken_fingerprint_file_stops_before_the_scan(option, tmp_path, raw_access, capsys):
+    path = tmp_path / "odciski"
+    path.write_text("MatchPoints\nT5(R=100)\n\nFingerprint Mój router\nT5(R=Y%W=[)\n", encoding="utf-8")
+    assert main(["-O", option, str(path), "-p", "1", "127.0.0.1"]) == 2
+    captured = capsys.readouterr()
+    assert f"{path}:4: niedomknięty nawias w W" in captured.err and not captured.out
+    assert main(["-O", option, str(tmp_path / "nie ma"), "-p", "1", "127.0.0.1"]) == 2
+    assert "nie ma" in capsys.readouterr().err
+
+
+def test_own_fingerprints_come_first(tmp_path, raw_access):
+    for name in "AB":
+        (tmp_path / name).write_text(f"Fingerprint {name}\nT5(R=N)\n", encoding="utf-8")
+    options = [f"--osdb-add={tmp_path / name}" for name in "AB"]
+    names = [entry.name for entry in build_plan(_args(["-O", *options, "10.0.0.1"])).os.database.references]
+    assert names[:2] == ["A", "B"] and len(names) > 2

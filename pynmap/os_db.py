@@ -121,11 +121,17 @@ class OsDatabase:
             raise OsDatabaseError(f"{source}: brak wpisu MatchPoints, "
                                   "to nie jest baza odcisków systemów")
 
-    def add(self, text: str, source: str, first: bool = False) -> None:
-        """Dokłada wpisy z innego pliku. Wagi testów zostają te, które już są."""
+    def add(self, text: str, source: str, own: bool = False) -> None:
+        """
+        Dokłada wpisy z innego pliku. Wagi testów zostają te, które już są.
+
+        Przy równym wyniku wpisy użytkownika (`own`) mają być na liście pierwsze.
+        """
         added = [self._entry(source, number, block) for number, block in _blocks(text)
                  if block[0] != "MatchPoints"]
-        self.references = added + self.references if first else self.references + added
+        if own:
+            check(added, source)
+        self.references = added + self.references if own else self.references + added
 
     def _entry(self, source: str, number: int, block: list[str]) -> Reference:
         keyword, _, name = block[0].partition(" ")
@@ -153,15 +159,6 @@ class OsDatabase:
     def _remember(self, line: str) -> TestLine:
         self._lines[line] = TestLine(line)
         return self._lines[line]
-
-    def check(self, source: str) -> None:
-        """Czyta wszystko, co zwykle czeka, aż będzie potrzebne."""
-        for line in self._lines.values():
-            known = _TESTS.get(line.name)
-            unknown = [line.name] if known is None \
-                else [test for test, _ in line.tests if test not in known]
-            if unknown:
-                raise OsDatabaseError(f"{source}: nieznany test {unknown[0]} w '{line.text}'")
 
     # -- dopasowanie ----------------------------------------------------------
 
@@ -211,6 +208,19 @@ class OsDatabase:
                 if not satisfies(found[test], expression):
                     lost += points.get(test, 0)
         return lost, possible
+
+
+def check(references: Iterable[Reference], source: str) -> None:
+    """Szuka w liniach testów pomyłek, które przy dopasowaniu wyszłyby jako "nie pasuje"."""
+    for reference in references:
+        for line in reference.tests:
+            known = _TESTS.get(line.name)
+            wrong = [f"nieznany test {line.name}"] if known is None else [
+                f"nieznany test {test}" for test, _ in line.tests if test not in (*known, "R")
+            ] + [f"niedomknięty nawias w {test}" for test, expression in line.tests
+                 if expression.count("[") != expression.count("]")]
+            if wrong:
+                raise OsDatabaseError(f"{source}:{reference.line}: {wrong[0]}: {line.text}")
 
 
 def _blocks(text: str) -> Iterator[tuple[int, list[str]]]:
@@ -351,9 +361,10 @@ def load_os_database(path: str | None = None, own: Sequence[str] = ()) -> OsData
     system = find_nmap_file("nmap-os-db") if path is None else None
     source = path or system or str(BUILTIN_OS_DB)
     database = OsDatabase(_read(source), source)
+    if path:
+        check(database.references, path)
     if system:
         database.add(_read(BUILTIN_OS_DB), str(BUILTIN_OS_DB))
     for extra in reversed(own):
-        database.add(_read(extra), extra, first=True)
-        database.check(extra)
+        database.add(_read(extra), extra, own=True)
     return database

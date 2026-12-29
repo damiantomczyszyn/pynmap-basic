@@ -18,6 +18,7 @@ from pynmap.os_db import (
     OsClass,
     OsDatabase,
     OsDatabaseError,
+    check,
     generalised,
     load_os_database,
     satisfies,
@@ -259,13 +260,13 @@ def no_nmap(monkeypatch):
 @pytest.fixture
 def nmap(monkeypatch, tmp_path):
     path = tmp_path / "nmap-os-db"
-    path.write_text(POINTS + "\nFingerprint Z nmapa\nT6(R=N)\n")
+    path.write_text(POINTS + "\nFingerprint Z nmapa\nOPS(R=N)\nT6(R=N)\n")
     monkeypatch.setattr(module, "find_nmap_file", lambda name: str(path) if name == path.name else None)
 
 
 def test_builtin_database(no_nmap):
     database = load_os_database()
-    database.check(str(BUILTIN_OS_DB))
+    check(database.references, str(BUILTIN_OS_DB))
     assert database.references[0].line > 1 and set(database.points) == set(module.LINES)
 
 
@@ -312,15 +313,24 @@ def test_own_entries_go_first(nmap, tmp_path, encoding, newline):
         ["Żółw pierwszy", "Żółw drugi", "Z nmapa"]
 
 
-@pytest.mark.parametrize("text, message", [
-    ("Fingerprint A\nT6(R=N", "to nie jest linia testów"), ("Fingerprint A\nT8(R=N)", "nieznany test T8"),
-    ("Fingerprint A\nT6(R=N%X=1)", "nieznany test X w 'T6"), ("T6(R=N)", "moja:1: nieznany wpis"),
-])
+MISTAKES = [
+    ("Fingerprint A\nT6(R=N", "to nie jest linia testów"),
+    ("\nFingerprint A\nT8(R=N)", "moja:LINE: nieznany test T8: T8(R=N)"),
+    ("\nFingerprint A\nT6(R=N%X=1)", "moja:LINE: nieznany test X: T6(R=N%X=1)"),
+    ("\nFingerprint A\nOPS(O1=M[5B4)", "moja:LINE: niedomknięty nawias w O1"),
+    ("T6(R=N)", "nieznany wpis 'T6(R=N)'"),
+]
+
+
+@pytest.mark.parametrize("text, message", MISTAKES)
 def test_mistakes_in_an_own_file(nmap, tmp_path, monkeypatch, text, message):
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "moja").write_text(text)
-    with pytest.raises(OsDatabaseError, match=re.escape(message)):
+    (tmp_path / "moja").write_text(text, encoding="utf-8")
+    with pytest.raises(OsDatabaseError, match=re.escape(message.replace("LINE", "2"))):
         load_os_database(own=["moja"])
+    (tmp_path / "moja").write_text(f"{POINTS}\n{text}", encoding="utf-8")
+    with pytest.raises(OsDatabaseError, match=re.escape(message.replace("LINE", "7"))):
+        load_os_database("moja")
 
 
 def test_missing_file(tmp_path):
