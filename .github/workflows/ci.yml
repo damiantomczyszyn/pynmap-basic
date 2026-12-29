@@ -152,6 +152,13 @@ jobs:
           python -m pip install "pytest>=8.0"
           python -m pytest tests/ -q
 
+      # Npcap 0.96 widzi tylko karty, które były przy starcie sterownika, więc karty
+      # do udawanej sieci powstają przed nim.
+      - name: Karty do udawanej sieci ethernetowej
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        timeout-minutes: 5
+        run: python ci/ethernet_lab.py --cards
+
       # Npcapa nie wolno rozpowszechniać, więc instalator pochodzi stamtąd, skąd
       # bierze go CI Scapy. 0.96 to ostatnia darmowa wersja, która instaluje się
       # bez klikania; suma kontrolna pilnuje, żeby nikt jej nie podmienił.

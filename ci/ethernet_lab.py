@@ -14,7 +14,11 @@ a na drugiej ten program odpowiada za wszystko, co stoi w sieci lokalnej i za ni
     sudo python3 ci/ethernet_lab.py
 
 Na Windowsie uruchom go w konsoli administratora. Karty łączy tam wirtualny
-przełącznik Hyper-V, więc ta funkcja systemu musi być włączona.
+przełącznik Hyper-V, więc ta funkcja systemu musi być włączona. Npcap sprzed wersji
+0.9983 widzi tylko karty, które były przy starcie sterownika, dlatego do starego
+najpierw załóż karty, a dopiero potem go zainstaluj:
+
+    python ci/ethernet_lab.py --cards
 
 Od tunnel_lab.py różni się tym, że każdy pakiet trzeba tu zaadresować: znaleźć
 kartę, zapytać przez ARP o adres MAC sąsiada albo routera i złożyć ramkę. Na
@@ -115,36 +119,31 @@ def linux_cable() -> Cable:
     return receive, card.send, card.getsockname()[4]
 
 
-POWERSHELL = f"""
+NEW_CARDS = f"""
 New-VMSwitch -Name pynmap -SwitchType Internal | Out-Null
 Add-VMNetworkAdapter -ManagementOS -SwitchName pynmap -Name pynmap1
-$ours, $theirs = 'vEthernet (pynmap)', 'vEthernet (pynmap1)'
+$ours = 'vEthernet (pynmap)'
 Set-NetIPInterface -InterfaceAlias $ours -AddressFamily IPv4 -Dhcp Disabled -DadTransmits 0
 New-NetIPAddress -InterfaceAlias $ours -IPAddress {ME} -PrefixLength 24 | Out-Null
 New-NetRoute -InterfaceAlias $ours -DestinationPrefix {NETWORK} -NextHop {ROUTERS[0]} | Out-Null
-$card = Get-NetAdapter -Name $theirs
-"$($card.InterfaceGuid) $($card.MacAddress)"
+"""
+THEIR_CARD = """
+$card = Get-NetAdapter | Where-Object Name -eq 'vEthernet (pynmap1)'
+if ($card) { "$($card.InterfaceGuid) $($card.MacAddress)" }
 """
 
 
 def powershell(script: str) -> str:
     script = "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'\n" + script
     done = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                          capture_output=True, text=True, errors="replace", check=False)
+                          capture_output=True, text=True, errors="replace", timeout=90, check=False)
     if done.returncode:
         raise RuntimeError(done.stdout + done.stderr)
     return done.stdout
 
 
 def wait_for_card(name: str) -> Card:
-    """
-    Otwiera kartę, która dopiero powstała.
-
-    Npcap sprzed wersji 0.9983 widzi tylko karty, które były przy starcie sterownika,
-    a każdy podłącza się do nich dopiero po chwili.
-    """
-    for action in ("stop", "start"):
-        run("net", action, "npcap")
+    """Otwiera kartę, która dopiero powstała: Npcap podłącza się do niej po chwili."""
     deadline = time.monotonic() + 20
     while True:
         try:
@@ -156,7 +155,9 @@ def wait_for_card(name: str) -> Card:
 
 
 def windows_cable() -> Cable:
-    guid, mac = powershell(POWERSHELL).split()
+    if not powershell(THEIR_CARD):                   # nikt ich nie założył przez --cards
+        powershell(NEW_CARDS)
+    guid, mac = powershell(THEIR_CARD).split()
     card = wait_for_card(f"NPF_{guid}")
     waiting: list[bytes] = []
 
@@ -169,7 +170,7 @@ def windows_cable() -> Cable:
 
 
 def remove_cable() -> None:
-    """Usuwa obie karty, o ile są. Mogły zostać po przerwanym przebiegu."""
+    """Usuwa obie karty, o ile są."""
     if WINDOWS:
         powershell("Get-VMSwitch | Where-Object Name -eq pynmap | Remove-VMSwitch -Force")
     else:
@@ -260,10 +261,15 @@ def scan(arguments: str) -> dict[str, tuple]:
 
 
 def main() -> int:
-    sys.stdout.reconfigure(errors="replace")         # konsola Windowsa nie zna polskich liter
+    # konsola Windowsa nie zna polskich liter, a po zawieszeniu ma zostać to, co już wiadomo
+    sys.stdout.reconfigure(errors="replace", line_buffering=True)
     if not WINDOWS and os.geteuid():
         print("Wirtualne karty może założyć tylko root: sudo python3 ci/ethernet_lab.py")
         return 2
+    if WINDOWS and sys.argv[1:] == ["--cards"]:
+        remove_cable()
+        powershell(NEW_CARDS)
+        return 0
     if raw_problem():
         print(f"Nie ma czego sprawdzać: {raw_problem()}")
         return 2
@@ -272,7 +278,7 @@ def main() -> int:
         started = time.perf_counter()
         try:
             found: object = scan(arguments)
-        except (RuntimeError, KeyError, ValueError) as exc:
+        except (RuntimeError, KeyError, ValueError, subprocess.TimeoutExpired) as exc:
             found = exc
         right = found == SCENARIOS[arguments]
         print(f"  {'zgadza się' if right else 'NIEPRAWDA '}  "
@@ -280,7 +286,8 @@ def main() -> int:
               + ("" if right else f"\n      jest: {found}\n      ma być: {SCENARIOS[arguments]}"))
         return right
 
-    remove_cable()
+    if not WINDOWS:
+        remove_cable()
     try:
         start_network()
         with ThreadPoolExecutor(4) as pool:
