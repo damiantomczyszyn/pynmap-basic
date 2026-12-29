@@ -232,11 +232,13 @@ def add_host(name: str, icmp_limit_ms: int = 0) -> None:
     Nowa przestrzeń nazw. Bez limitu błędów ICMP powody są powtarzalne.
 
     Z limitem część portów odpowiadałaby raz "admin-prohibited", a raz wcale.
+    Przekazywanie pakietów przestrzeń dziedziczy po maszynie, a włącza je tam na przykład
+    Docker. Host, który nie jest routerem, odsyłałby wtedy błędy zamiast milczeć.
     """
     sh("ip", "netns", "add", f"pynmap-{name}")
     sh(*inside(name), "ip", "link", "set", "lo", "up")
     limit = f"icmp_ratelimit={icmp_limit_ms}" if icmp_limit_ms else "icmp_ratemask=0"
-    sh(*inside(name), "sysctl", "-qw", f"net.ipv4.{limit}")
+    sh(*inside(name), "sysctl", "-qw", f"net.ipv4.{limit}", "net.ipv4.ip_forward=0")
 
 
 def cable(left: str, net: int, right: str) -> None:
@@ -323,6 +325,9 @@ def lab(directory: Path):
             cable("", net, f"stado{net}")
             sh("ip", "route", "add", f"198.19.{net}.0/24", "via", impostor_host.router(net))
             serve(f"stado{net}", str(ROOT / "ci/impostor_host.py"), "pynmap-my", str(net))
+        # Tu jądro też próbuje przesłać pakiet dalej i nie ma dokąd, więc skaner dostaje
+        # "network unreachable" tuż przed odpowiedzią udawanego hosta
+        sh(*inside(f"stado{impostor_host.NOISY}"), "sysctl", "-qw", "net.ipv4.ip_forward=1")
         for server in servers:
             server.stdout.readline()
         yield
@@ -473,7 +478,7 @@ def systems(path: Path, screen: str) -> dict:
                          for name, what in (("distance", "value"), ("ipidsequence", "class"),
                                             ("tcptssequence", "class"))},
             # Z powodów złych warunków nmap podaje tylko pierwszy, a o wpisy prosi na nmap.org
-            "ekran": [re.sub(r"(because: [^;]*);.*|(OS matches for host)(?: \(If|\. Je).*", r"\1\2", line)
+            "ekran": [re.sub(r"(because: [^;]*);.*|(OS matches for host)(?: \(If|\. ).*", r"\1\2", line)
                       for line in printed],
         }
     return result
@@ -686,6 +691,8 @@ SCENARIOS = [
     Scenario("wykrywanie ack", f"-sn -PA --disable-arp-ping {TARGET}", "hosts"),
     Scenario("wykrywanie zablokowane", f"-sn -v -PS100,200 -PA300 --disable-arp-ping {TARGET}",
              "hosts"),
+    Scenario("wykrywanie mimo błędów z drogi", f"-sn -v -PE {impostor_host.targets(impostor_host.NOISY)} "
+             f"198.19.{impostor_host.NOISY}.77", "hosts"),
     Scenario("wykrywanie udp", f"-sn -PU --disable-arp-ping {TARGET}", "hosts"),
     Scenario("wykrywanie udp otwarty", f"-sn -PU7 --disable-arp-ping {TARGET}", "hosts"),
     Scenario("wykrywanie udp odmowa", f"-sn -PU2000 --disable-arp-ping {TARGET}", "hosts"),

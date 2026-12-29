@@ -147,18 +147,26 @@ def test_syn_and_ack_to_the_same_port_are_told_apart():
 
 
 @pytest.mark.parametrize("question", [ECHO, SYN443])
-@pytest.mark.parametrize("source, up", [(CEL, True), (ROUTER, False)])
-def test_icmp_error_proves_life_only_when_the_target_sent_it(question, source, up):
-    """
-    Host, który odrzuca pytanie własnym firewallem (REJECT), właśnie na nie
-    odpowiedział. Ten sam błąd od routera mówi tylko, że nie dotarliśmy.
-    """
+def test_icmp_error_from_the_target_proves_life(question):
+    """Host, który odrzuca pytanie własnym firewallem (REJECT), właśnie na nie odpowiedział."""
     scanner, host, target = _raw_ping(question)
-    packet = scanner._wire.packets[0]
-    error = _icmp(3, 13, b"\0" * 4, body=packet[:28], src=source)
+    error = _icmp(3, 13, b"\0" * 4, body=scanner._wire.packets[0][:28])
     scanner._handle_packet(error, now=1.0)
     _conclude(scanner, host)
-    assert (target.up, target.up_reason) == (up, Reason.ADMINPROHIBITED)
+    assert (target.up, target.up_reason) == (True, Reason.ADMINPROHIBITED)
+
+
+def test_icmp_error_from_a_router_decides_nothing():
+    """Sonda czeka dalej, więc odpowiedź, która przyjdzie zaraz po błędzie, nie przepadnie."""
+    scanner, host, target = _raw_ping(ECHO)
+    error = _icmp(3, 0, b"\0" * 4, body=scanner._wire.packets[0][:28], src=ROUTER)
+    scanner._handle_packet(error, now=1.0)
+    assert (host.in_flight, host.portlist.has_result(ECHO)) == (1, False)
+
+    ident = host.find_probes(ECHO)[0].seq
+    scanner._handle_packet(_icmp(0, 0, struct.pack("!HH", ident, 0)), now=1.0)
+    _conclude(scanner, host)
+    assert (target.up, target.up_reason) == (True, Reason.ECHOREPLY)
 
 
 def test_silence_means_down():

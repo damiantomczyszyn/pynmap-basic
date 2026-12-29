@@ -95,8 +95,8 @@ class _StopAtFirstAnswer:
     """
     Dokładany do skanera: zmienia skan portów w pytanie "czy żyjesz".
 
-    Stan `filtered` znaczy tu "przyszedł błąd ICMP z drogi" i niczego nie
-    rozstrzyga. Każdy inny stan to odpowiedź samego hosta.
+    Stan `filtered` znaczy tu "nie dotarliśmy" i niczego nie rozstrzyga. Każdy
+    inny to odpowiedź samego hosta.
     """
 
     def _answer(self, host, probe, state, reason, now, reason_ttl=None):
@@ -152,6 +152,10 @@ class UdpPing(_StopAtFirstAnswer, UdpScanner):
     """Datagramy na podane porty. Odmowa ICMP od celu dowodzi, że żyje."""
 
     default_state = PortState.FILTERED       # tu cisza niczego nie sugeruje
+
+    def _answer(self, host, probe, state, reason, now, reason_ttl=None):
+        if state is not PortState.FILTERED:  # błąd od routera, patrz RawPing
+            super()._answer(host, probe, state, reason, now, reason_ttl=reason_ttl)
 
     def _icmp_verdict(self, reason: Reason, from_target: bool) -> PortState:
         return PortState.OPEN if from_target else PortState.FILTERED
@@ -210,10 +214,10 @@ class RawPing(_StopAtFirstAnswer, RawScanner):
 
     def _icmp_error(self, host, probe, ip, icmp, reason, now):
         # Błąd wysłany przez SAM cel (np. firewall z REJECT) dowodzi, że cel
-        # żyje. Ten sam błąd od routera mówi tylko, że po drodze jest problem.
-        from_target = icmp.type == 3 and ip.src == host.target.ip
-        state = PortState.OPEN if from_target else PortState.FILTERED
-        self._answer(host, probe, state, reason, now, reason_ttl=ip.ttl)
+        # żyje. Ten sam błąd od routera niczego nie przesądza: odpowiedź może
+        # jeszcze przyjść albo ponowiona sonda dojdzie. Dlatego czekamy dalej.
+        if icmp.type == 3 and ip.src == host.target.ip:
+            self._answer(host, probe, PortState.OPEN, reason, now, reason_ttl=ip.ttl)
 
 
 # ---------------------------------------------------------------------------

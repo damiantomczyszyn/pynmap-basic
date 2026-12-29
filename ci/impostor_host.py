@@ -37,8 +37,9 @@ NMAP_OS_DB = Path("/usr/share/nmap/nmap-os-db")
 
 # Numer sieci -> ilu ma sąsiadów skanera (od 198.18.<sieć>.10), a ile hostów za udawanym
 # routerem (od 198.19.<sieć>.10), od jednego do trzech skoków dalej
-HERDS = {86: (40, 20), **dict.fromkeys(range(87, 93), (8, 6))}
+HERDS = {86: (40, 20), **dict.fromkeys(range(87, 93), (8, 6)), 93: (0, 3)}
 UNKNOWN = 92                             # dla nich w bazie nie ma idealnych wpisów
+NOISY = 93                               # zanim odpowiedzą, ktoś po drodze zgłasza błąd
 
 _ARP, _IPV4 = b"\x08\x06", b"\x08\x00"
 _EVERYTHING = 3                          # ETH_P_ALL
@@ -51,8 +52,8 @@ def router(net: int) -> str:
 
 def targets(net: int) -> str:
     """Całe stado z jednej sieci w zapisie nmapa."""
-    near, far = HERDS[net]
-    return f"198.18.{net}.10-{near + 9} 198.19.{net}.10-{far + 9}"
+    return " ".join(f"198.{area}.{net}.10-{count + 9}"
+                    for area, count in zip((18, 19), HERDS[net], strict=True) if count)
 
 
 def herd(net: int) -> list[Impostor]:

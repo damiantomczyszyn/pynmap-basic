@@ -16,7 +16,7 @@ import pytest
 from pynmap import scan_udp
 from pynmap.constants import PortState, Reason, ScanType
 from pynmap.discovery import PingKind, PingProbe, UdpPing, _ping_options, discover
-from pynmap.engine import Launch, ScanOptions
+from pynmap.engine import Launch, Probe, ScanOptions
 from pynmap.scan_udp import UdpScanner, udp_scan
 from pynmap.targets import Target
 from pynmap.tcpip import build_ip_header
@@ -470,6 +470,15 @@ def test_udp_ping(udp_server, closed_udp_port, defeat):
         target = Target(ip="127.0.0.1")
         UdpPing(_ping_options(opts, [port], ScanType.UDP)).scan([target])
         assert (target.up, target.up_reason) == (up, reason)
+
+
+def test_udp_ping_waits_on_after_an_error_from_a_router():
+    """Błąd z drogi niczego nie przesądza: odpowiedź hosta może jeszcze przyjść."""
+    ping = UdpPing(_ping_options(_opts(), [1], ScanType.UDP))
+    host, probe = ping._make_host(Target(ip="127.0.0.1")), Probe(port=1, tryno=0, sent_at=0.0)
+    host.register_sent(probe, now=0.0)
+    ping._answer(host, probe, PortState.FILTERED, Reason.HOSTUNREACH, now=0.1)
+    assert (host.in_flight, host.completed()) == (1, False)
 
 
 def test_udp_ping_asks_only_hosts_that_ignored_tcp(monkeypatch):
