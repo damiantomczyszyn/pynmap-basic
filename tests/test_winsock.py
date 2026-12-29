@@ -16,7 +16,7 @@ import pytest
 
 from pynmap import winsock
 from pynmap.tcpip import get_source_address
-from pynmap.winsock import best_route, source_address
+from pynmap.winsock import arp_lookup, best_route, source_address, wake_neighbour
 
 # Laptop na kablu (karta 7) i na Wi-Fi (karta 9). Na kablu ma drugi adres, w sieci,
 # z której router prowadzi do kolejnej.
@@ -136,6 +136,62 @@ def test_changed_network_is_noticed(system):
     system.routes = "0.0.0.0  0.0.0.0  192.168.2.1  9  4  55"
     system.now += 1
     assert best_route("192.168.1.20") == (False, "192.168.2.1", 9)
+
+
+# ---------------------------------------------------------------------------
+# Sąsiad, który przed chwilą milczał
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def events(system, monkeypatch):
+    """Co po kolei zobaczył Windows: datagramy (skąd, dokąd) i pytania SendARP()."""
+    seen = []
+
+    class Datagram(socket.socket):
+        def bind(self, address):
+            self.source = address
+
+        def sendto(self, data, address):
+            seen.append((self.source[0], address, data))
+            if address[0].endswith(".255"):
+                raise PermissionError(13, "adres rozgłoszeniowy")
+
+    def send_arp(target, source, mac, length):
+        ip, ours = (socket.inet_ntoa(struct.pack("=L", number.value)) for number in (target, source))
+        seen.append((ours, ip, "SendARP"))
+        if ip != "192.168.1.20":
+            return 67                                # ERROR_BAD_NET_NAME: nikt nie odpowiedział
+        ctypes.memmove(mac._obj, bytes.fromhex("A4CF12AABBCC"), 6)
+        length._obj.value = 6
+        return 0
+
+    system.SendARP = send_arp
+    monkeypatch.setattr(socket, "socket", Datagram)
+    return seen
+
+
+def test_neighbour_is_woken_before_the_system_asks(events):
+    """
+    Zmierzone na Windows Server 2025: gdy sąsiad raz nie odpowiedział, SendARP() bywa
+    głuche przez blisko minutę, a datagram z adresu właściwej karty od razu je budzi.
+    """
+    assert arp_lookup("192.168.1.20") == "A4:CF:12:AA:BB:CC"
+    assert events == [("192.168.1.5", ("192.168.1.20", 9), b""),
+                      ("192.168.1.5", "192.168.1.20", "SendARP")]
+
+
+@pytest.mark.parametrize("ip", ["192.168.1.21", "192.168.1.255"])
+def test_nobody_answers(events, ip):
+    assert arp_lookup(ip) is None
+    assert events[-1] == ("192.168.1.5", ip, "SendARP")
+
+
+def test_only_neighbours_are_woken(events):
+    wake_neighbour("203.0.113.9")                    # za routerem
+    assert events == []
+    wake_neighbour("192.168.2.20")
+    assert events == [("192.168.2.5", ("192.168.2.20", 9), b"")]
 
 
 # ---------------------------------------------------------------------------

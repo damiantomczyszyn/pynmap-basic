@@ -188,12 +188,14 @@ def ask_too_early() -> None:
     Niech system przekona się, że nikogo tu nie ma, choć za chwilę wszyscy odpowiedzą.
 
     Windows omija takich sąsiadów jeszcze przez kilkadziesiąt sekund i wysyła pakiety do
-    nich przez bramę domyślną. Skaner ma mimo to znaleźć urządzenie włączone przed chwilą.
+    nich przez bramę domyślną. Po drugiej próbie zwykle nie zadaje im nawet nowych pytań
+    ARP. Skaner ma mimo to znaleźć urządzenie włączone przed chwilą.
     """
     with socket.socket(type=socket.SOCK_DGRAM) as sock:
-        for address in (*IN_OUR_NETWORK, NOBODY):
-            sock.sendto(b"", (address, 9))
-    time.sleep(4)                                    # trzy pytania ARP, co sekundę jedno
+        for pause_s in 4, 0.5:                       # trzy pytania ARP, co sekundę jedno
+            for address in (*IN_OUR_NETWORK, NOBODY):
+                sock.sendto(b"", (address, 9))
+            time.sleep(pause_s)
 
 
 def start_network() -> None:
@@ -224,6 +226,9 @@ ROUTE = [*ROUTERS, HOST]
 
 # argumenty -> {adres: (po czym widać, że żyje; stany portów; trasa; a przy -O system i odległość)}
 SCENARIOS = {
+    # Najpierw bez surowych pakietów, bo pytania ARP zadane przez pynmapa budzą też system
+    f"--unprivileged -Pn -p 22,80 {NEIGHBOUR}": {
+        NEIGHBOUR: ("user-set", {"22": "closed conn-refused", "80": OPEN}, None)},
     "-sn 198.18.0.0/24": {
         ME: ("localhost-response", {}, None), NEIGHBOUR: (ARPED, {}, None),
         SILENT: (ARPED, {}, None), WINDOWS_PC: (ARPED, {}, None), ROUTERS[0]: (ARPED, {}, None)},
@@ -257,7 +262,10 @@ SCENARIOS = {
         NEIGHBOUR: (ARPED, {"22": CLOSED, "80": OPEN}, [NEIGHBOUR])},
     f"-sn --traceroute {HOST}": {HOST: (UP, {}, ROUTE)},
 }
-if WINDOWS:     # o adres MAC pyta tu pynmap; na Linuksie jądro, i samo decyduje, kiedy się poddać
+if WINDOWS:
+    # Milczka zdradza tylko ARP, a tu może o nie zapytać także zwykły użytkownik
+    SCENARIOS[f"--unprivileged -sn {SILENT} {NOBODY}"] = {SILENT: (ARPED, {}, None)}
+    # O adres MAC pyta tu pynmap; na Linuksie jądro, i samo decyduje, kiedy się poddać
     SCENARIOS[f"-sS -p 22 -Pn --disable-arp-ping {NOBODY}"] = {
         NOBODY: ("user-set", {"22": "filtered host-unreach"}, None)}
 
@@ -310,8 +318,11 @@ def main() -> int:
         remove_cable()
     try:
         start_network()
+        results = []
         with ThreadPoolExecutor(4) as pool:
-            results = list(pool.map(check, SCENARIOS))
+            for raw in False, True:
+                results += pool.map(check, [arguments for arguments in SCENARIOS
+                                            if ("--unprivileged" in arguments) != raw])
     finally:
         remove_cable()
     print(f"{sum(results)} z {len(results)} skanów zgodnych z prawdą")

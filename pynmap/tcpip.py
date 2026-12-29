@@ -400,6 +400,39 @@ def parse_icmp_quote(payload: bytes) -> IcmpQuote | None:
 
 
 # ---------------------------------------------------------------------------
+# ARP (RFC 826): całe ramki ethernetowe
+# ---------------------------------------------------------------------------
+
+_ARP_FRAME = b"\x08\x06"
+_ARP_REQUEST, _ARP_REPLY = 1, 2
+_ARP_HEADER = struct.Struct("!HHBBH6s4s6s4s")
+
+
+def build_arp_request(source_mac: bytes, source_ip: str, target_ip: str) -> bytes:
+    """Ramka ethernetowa z pytaniem "kto ma target_ip?" do wszystkich."""
+    return (
+        b"\xff" * 6 + source_mac + _ARP_FRAME
+        + _ARP_HEADER.pack(
+            1, 0x0800, 6, 4, _ARP_REQUEST,
+            source_mac, socket.inet_aton(source_ip),
+            b"\x00" * 6, socket.inet_aton(target_ip),
+        )
+    )
+
+
+def parse_arp_reply(frame: bytes) -> tuple[str, str] | None:
+    """(adres IP, adres MAC) nadawcy odpowiedzi albo None."""
+    if len(frame) < 14 + _ARP_HEADER.size or frame[12:14] != _ARP_FRAME:
+        return None
+    hardware, protocol, hw_len, proto_len, operation, mac, ip, _tmac, _tip = (
+        _ARP_HEADER.unpack_from(frame, 14)
+    )
+    if (hardware, protocol, hw_len, proto_len, operation) != (1, 0x0800, 6, 4, _ARP_REPLY):
+        return None
+    return socket.inet_ntoa(ip), mac.hex(":").upper()
+
+
+# ---------------------------------------------------------------------------
 # Pomocnicze
 # ---------------------------------------------------------------------------
 

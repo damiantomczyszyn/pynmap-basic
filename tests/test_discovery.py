@@ -17,10 +17,8 @@ from pynmap.discovery import (
     PingKind,
     PingProbe,
     RawPing,
-    build_arp_request,
     connect_ports,
     discover,
-    parse_arp_reply,
 )
 from pynmap.engine import Launch, ScanOptions
 from pynmap.targets import Target
@@ -181,8 +179,6 @@ def test_silence_means_down():
 # ARP
 # ---------------------------------------------------------------------------
 
-MAC = bytes.fromhex("0a1b2c3d4e5f")
-
 
 def test_arp_without_a_route_skips_the_host(monkeypatch):
     monkeypatch.setattr(discovery, "get_source_address", lambda _ip: None)
@@ -190,21 +186,6 @@ def test_arp_without_a_route_skips_the_host(monkeypatch):
     host = scanner._make_host(Target(ip=CEL))
     scanner._run([host])
     assert (host.target.up, host.target.problem) == (False, "brak trasy do tego adresu")
-
-
-def test_arp_request_and_reply():
-    request = build_arp_request(MAC, "10.0.0.1", "10.0.0.7")
-    assert request[:6] == b"\xff" * 6
-    assert len(request) == 42
-    assert parse_arp_reply(request) is None, "pytanie to nie odpowiedź"
-
-    # odpowiedź: zamienione strony, operacja 2
-    reply = MAC + bytes(6) + b"\x08\x06" + struct.pack(
-        "!HHBBH6s4s6s4s", 1, 0x0800, 6, 4, 2,
-        bytes.fromhex("a4cf12aabbcc"), bytes([10, 0, 0, 7]), MAC, bytes([10, 0, 0, 1]),
-    )
-    assert parse_arp_reply(reply + bytes(18)) == ("10.0.0.7", "A4:CF:12:AA:BB:CC")
-    assert parse_arp_reply(reply[:30]) is None
 
 
 # ---------------------------------------------------------------------------
@@ -300,6 +281,7 @@ def windows(methods, monkeypatch):
         discovery, "best_route", lambda ip: BestRoute(True, ip, 7)
         if ip[:ip.rindex(".")] == "192.168.1" else BestRoute(False, "192.168.1.1", 7))
     monkeypatch.setattr(winsock, "arp_lookup", arp_lookup)
+    monkeypatch.setattr(discovery, "wake_neighbour", lambda ip: asked.append(f"wake {ip}"))
     return asked
 
 
@@ -327,10 +309,15 @@ def test_windows_arp_only_adds_the_mac_when_tcp_answered(windows, monkeypatch):
     assert (target.up_reason, target.mac) == (Reason.CONREFUSED, "AA:BB:CC:00:00:01")
 
 
-def test_windows_respects_disable_arp_ping(windows):
-    target = Target(ip="192.168.1.20")
-    discover([target], OPTS, use_arp=False)
-    assert (windows, target.up) == ([], False)
+@pytest.mark.parametrize("ping, use_arp, up", [
+    (True, False, False), (False, True, True), (False, False, True),
+])
+def test_windows_without_arp_only_wakes_the_neighbour(windows, ping, use_arp, up):
+    """Przy -Pn i --disable-arp-ping connect() też ma trafić do sąsiada, a nie do bramy."""
+    target, own = Target(ip="192.168.1.20"), Target(ip="192.168.1.5")
+    ipv6 = Target(ip="2001:db8::1", family=socket.AF_INET6)
+    discover([target, own, ipv6], OPTS, use_arp=use_arp, ping=ping)
+    assert (windows, target.up) == (["wake 192.168.1.20"], up)
 
 
 @pytest.mark.parametrize(

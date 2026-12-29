@@ -27,12 +27,13 @@ import re
 import socket
 import struct
 import time
-from collections.abc import Iterable, Iterator
+from collections import defaultdict
+from collections.abc import Collection, Iterable, Iterator
 from ctypes import POINTER, byref, c_char_p, c_int, c_uint, c_void_p
 
 from .targets import Target
-from .tcpip import get_source_address
-from .winsock import NetworkCard, arp_lookup_all, best_route, network_card
+from .tcpip import build_arp_request, get_source_address, parse_arp_reply
+from .winsock import NetworkCard, best_route, network_card
 
 _ETHERNET, _NULL = 1, 0                  # pcap-dlt.h: DLT_EN10MB i DLT_NULL
 _IPV4_FRAME = struct.pack("!H", 0x0800)
@@ -46,6 +47,9 @@ _CRASHING_VERSIONS = (1, 81), (1, 86)
 
 # Ile ramek czytamy z jednej karty, zanim wrócimy do pętli skanera
 _MAX_FRAMES_AT_ONCE = 4096
+
+# Ile czekamy na odpowiedź ARP po pierwszym, drugim i trzecim pytaniu
+_ARP_PATIENCE_S = 0.1, 0.4, 0.8
 
 
 # ---------------------------------------------------------------------------
@@ -242,8 +246,10 @@ class NpcapWire:
             self.close()
             raise
 
-    def _open_cards(self, targets: Iterable[Target]) -> list[tuple[Target, str, bytes, Card]]:
-        """Zwraca cele za kartami ethernetowymi: (cel, następny skok, MAC karty, karta)."""
+    def _open_cards(
+        self, targets: Iterable[Target]
+    ) -> list[tuple[Target, str, NetworkCard, Card]]:
+        """Zwraca cele za kartami ethernetowymi: (cel, następny skok, opis karty, karta)."""
         by_ethernet = []
         for target in targets:
             route = best_route(target.ip)
@@ -253,18 +259,20 @@ class NpcapWire:
             elif route:
                 network = network_card(route.card)
                 card = self._open(f"NPF_{network.guid}")
-                by_ethernet.append((target, route.next_hop, network.mac, card))
+                by_ethernet.append((target, route.next_hop, network, card))
         return by_ethernet
 
-    def _find_macs(self, by_ethernet: list[tuple[Target, str, bytes, Card]]) -> None:
-        # Adres MAC sąsiada znamy zwykle z wykrywania hostów, a routera zna system.
-        # O resztę pytamy naraz, bo na każdą odpowiedź można czekać kilka sekund.
-        macs = arp_lookup_all(
-            next_hop for target, next_hop, _mac, _card in by_ethernet if not target.mac)()
-        for target, next_hop, own_mac, card in by_ethernet:
-            mac = target.mac or macs.get(next_hop)
+    def _find_macs(self, by_ethernet: list[tuple[Target, str, NetworkCard, Card]]) -> None:
+        # Sąsiadów znamy zwykle z wykrywania hostów, więc zostają głównie routery
+        unknown: dict[NetworkCard, set[str]] = defaultdict(set)
+        for target, next_hop, network, _card in by_ethernet:
+            if not target.mac:
+                unknown[network].add(next_hop)
+        macs = {network: find_macs(network, ips) for network, ips in unknown.items()}
+        for target, next_hop, network, card in by_ethernet:
+            mac = target.mac or macs[network].get(next_hop)
             if mac:
-                start = bytes.fromhex(mac.replace(":", "")) + own_mac + _IPV4_FRAME
+                start = bytes.fromhex(mac.replace(":", "")) + network.mac + _IPV4_FRAME
                 self._ways[target.ip] = card, start
 
     def _open(self, name: str) -> Card:
@@ -305,6 +313,36 @@ class NpcapArp:
 
     def close(self) -> None:
         self._card.close()
+
+
+def find_macs(network: NetworkCard, ips: Collection[str]) -> dict[str, str]:
+    """
+    Adresy MAC sąsiadów za tą kartą: {adres IP: adres MAC}.
+
+    Pytamy sami, jak nmap (doArp). SendARP() czeka na milczącego kilka sekund, a na
+    tego, który milczał przed chwilą, bywa głuche jeszcze przez blisko minutę.
+    """
+    found: dict[str, str] = {}
+    wire = NpcapArp(network)
+    try:
+        for patience_s in _ARP_PATIENCE_S:
+            for ip in ips:
+                if ip not in found:
+                    source = get_source_address(ip) or "0.0.0.0"
+                    wire.send(build_arp_request(network.mac, source, ip))
+            deadline = time.monotonic() + patience_s
+            left = patience_s
+            while left >= 0:
+                for frame in wire.receive(left):
+                    reply = parse_arp_reply(frame)
+                    if reply and reply[0] in ips:
+                        found[reply[0]] = reply[1]
+                if len(found) == len(ips):
+                    return found
+                left = deadline - time.monotonic()
+    finally:
+        wire.close()
+    return found
 
 
 # ---------------------------------------------------------------------------

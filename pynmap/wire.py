@@ -32,6 +32,10 @@ ETH_P_ARP = 0x0806
 MAX_PACKETS_AT_ONCE = 4096
 
 
+# --unprivileged: zachowuj się tak, jakby ten proces nie miał dostępu do surowych pakietów
+unprivileged = False
+
+
 class RawSocketError(RuntimeError):
     """Nie da się wysyłać surowych pakietów."""
 
@@ -71,6 +75,8 @@ def raw_problem() -> str | None:
     root" prowadziłaby w ślepy zaułek albo, jak na macOS, do skanu, w którym
     każdy port jest filtered.
     """
+    if unprivileged:
+        return "opcja --unprivileged wyłącza surowe pakiety. Bez nich działa -sT (connect scan)."
     problem = None
     if sys.platform == "win32":
         from .npcap import npcap_problem

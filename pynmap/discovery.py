@@ -45,11 +45,16 @@ from .scan_connect import ConnectScanner
 from .scan_raw import RawScanner
 from .scan_udp import UdpScanner
 from .targets import Target
-from .tcpip import build_icmp_query, get_source_address, random_seq
+from .tcpip import (
+    build_arp_request,
+    build_icmp_query,
+    get_source_address,
+    parse_arp_reply,
+    random_seq,
+)
 from .trace import RECEIVED, SENT
-from .winsock import arp_lookup_all, best_route
+from .winsock import arp_lookup_all, best_route, wake_neighbour
 from .wire import (
-    ETH_P_ARP,
     ArpWire,
     ethernet_interface,
     open_arp,
@@ -224,34 +229,6 @@ class RawPing(_StopAtFirstAnswer, RawScanner):
 # ARP
 # ---------------------------------------------------------------------------
 
-_ARP_REQUEST, _ARP_REPLY = 1, 2
-_ARP_HEADER = struct.Struct("!HHBBH6s4s6s4s")
-
-
-def build_arp_request(source_mac: bytes, source_ip: str, target_ip: str) -> bytes:
-    """Ramka ethernetowa z pytaniem "kto ma target_ip?" do wszystkich."""
-    return (
-        b"\xff" * 6 + source_mac + struct.pack("!H", ETH_P_ARP)
-        + _ARP_HEADER.pack(
-            1, 0x0800, 6, 4, _ARP_REQUEST,
-            source_mac, socket.inet_aton(source_ip),
-            b"\x00" * 6, socket.inet_aton(target_ip),
-        )
-    )
-
-
-def parse_arp_reply(frame: bytes) -> tuple[str, str] | None:
-    """(adres IP, adres MAC) nadawcy odpowiedzi albo None."""
-    if len(frame) < 14 + _ARP_HEADER.size or frame[12:14] != b"\x08\x06":
-        return None
-    hardware, protocol, hw_len, proto_len, operation, mac, ip, _tmac, _tip = (
-        _ARP_HEADER.unpack_from(frame, 14)
-    )
-    if (hardware, protocol, hw_len, proto_len, operation) != (1, 0x0800, 6, 4, _ARP_REPLY):
-        return None
-    return socket.inet_ntoa(ip), mac.hex(":").upper()
-
-
 class ArpPing(_StopAtFirstAnswer, UltraScan):
     """Pytania ARP w jednej sieci lokalnej."""
 
@@ -390,6 +367,8 @@ def discover(
             if interface:
                 by_arp[interface].append(target)
                 continue
+        if not (ping and use_arp) and not own_address and not target.is_ipv6:
+            wake_neighbour(target.ip)            # inaczej robi to pytanie ARP
         if not ping or own_address:
             target.up = True
             target.up_reason = Reason.LOCALHOST if ping else Reason.USERSET

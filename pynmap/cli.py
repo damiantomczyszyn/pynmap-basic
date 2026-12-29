@@ -24,6 +24,7 @@ from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from . import wire
 from .constants import Protocol, ScanType, TcpFlags
 from .discovery import PingKind, PingProbe
 from .engine import ScanOptions, ScanReport
@@ -70,6 +71,7 @@ _UNSUPPORTED = {
     "-e": "wybór interfejsu",
     "-iR": "losowe cele z internetu",
     "--script-updatedb": "niepotrzebne: katalog ze skryptami jest czytany za każdym razem",
+    "--privileged": "niepotrzebne: uprawnienia są sprawdzane wprost, a nie po nazwie konta",
 }
 
 
@@ -398,6 +400,8 @@ def build_parser() -> argparse.ArgumentParser:
                          help="adres źródłowy")
     packets.add_argument("--ttl", type=_bounded_int("--ttl", 1, 255), metavar="N",
                          help="TTL wysyłanych pakietów")
+    packets.add_argument("--unprivileged", action="store_true",
+                         help="nie używaj surowych pakietów, nawet jeśli można")
 
     out = parser.add_argument_group("wyjście (PLIK równy - to ekran)")
     out.add_argument("--open", dest="only_open", action="store_true",
@@ -899,6 +903,7 @@ def _main(argv: list[str]) -> int:
         build_parser().print_help()
         return 0
     args = parse_args(argv)
+    wire.unprivileged = args.unprivileged
     if args.script_help:
         print(describe_scripts(args.script_help))
         return 0

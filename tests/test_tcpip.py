@@ -14,6 +14,7 @@ import pytest
 from pynmap.constants import TcpFlags
 from pynmap.tcpip import (
     IP_HEADER_LEN,
+    build_arp_request,
     build_icmp_query,
     build_ip_header,
     build_mss_option,
@@ -22,6 +23,7 @@ from pynmap.tcpip import (
     build_tcp_probe,
     checksum,
     get_source_address,
+    parse_arp_reply,
     parse_icmp_header,
     parse_icmp_quote,
     parse_ip_header,
@@ -251,6 +253,27 @@ def test_tcp_probe_carries_flags_ack_and_optional_mss():
 def test_parse_icmp_quote_rejects_truncated():
     inner_ip = build_ip_header("10.0.0.1", "10.0.0.2", payload_len=20)
     assert parse_icmp_quote(inner_ip + b"\x00\x01") is None
+
+
+# ---------------------------------------------------------------------------
+# ARP
+# ---------------------------------------------------------------------------
+
+
+def test_arp_request_and_reply():
+    mac = bytes.fromhex("020000000001")
+    request = build_arp_request(mac, "10.0.0.1", "10.0.0.7")
+    assert request[:6] == b"\xff" * 6
+    assert len(request) == 42
+    assert parse_arp_reply(request) is None, "pytanie to nie odpowiedź"
+
+    # odpowiedź: zamienione strony, operacja 2
+    reply = mac + bytes(6) + b"\x08\x06" + struct.pack(
+        "!HHBBH6s4s6s4s", 1, 0x0800, 6, 4, 2,
+        bytes.fromhex("a4cf12aabbcc"), bytes([10, 0, 0, 7]), mac, bytes([10, 0, 0, 1]),
+    )
+    assert parse_arp_reply(reply + bytes(18)) == ("10.0.0.7", "A4:CF:12:AA:BB:CC")
+    assert parse_arp_reply(reply[:30]) is None
 
 
 # ---------------------------------------------------------------------------

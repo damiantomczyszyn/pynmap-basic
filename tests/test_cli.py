@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from pynmap import wire
 from pynmap.cli import (
     Outputs,
     UsageError,
@@ -343,6 +344,17 @@ def test_scan_types(option, scan_type):
 def test_default_scan_type_depends_on_privileges(monkeypatch, available, scan_type):
     monkeypatch.setattr("pynmap.cli.raw_scan_available", lambda: available)
     assert _opts().scan_type is scan_type
+
+
+def test_unprivileged(monkeypatch, capsys):
+    """--unprivileged działa także wtedy, gdy uprawnienia są, i tylko na ten jeden skan."""
+    monkeypatch.setattr("pynmap.wire.unprivileged", False)
+    assert main(["-sS", "-p", "80", "-n", "--unprivileged", "127.0.0.1"]) == 1
+    assert "-sS nie zadziała, bo opcja --unprivileged" in capsys.readouterr().err
+    assert main(["-p", "80", "-n", "--unprivileged", "127.0.0.1", "-oX", "-"]) == 0
+    assert '<scaninfo type="connect"' in capsys.readouterr().out
+    assert main(["-sL", "-n", "127.0.0.1"]) == 0
+    assert wire.unprivileged is False
 
 
 @pytest.mark.parametrize("options, allowed", [

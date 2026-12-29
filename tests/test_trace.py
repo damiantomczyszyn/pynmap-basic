@@ -9,8 +9,12 @@ import pytest
 
 from pynmap.cli import main
 from pynmap.constants import Reason, TcpFlags
-from pynmap.discovery import build_arp_request
-from pynmap.tcpip import build_icmp_query, build_ip_header, build_tcp_probe
+from pynmap.tcpip import (
+    build_arp_request,
+    build_icmp_query,
+    build_ip_header,
+    build_tcp_probe,
+)
 from pynmap.trace import (
     RECEIVED,
     SENT,

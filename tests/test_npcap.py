@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from pynmap import npcap, winsock, wire
+from pynmap import npcap, wire
 from pynmap.constants import PortState, Reason, ScanType, TcpFlags
 from pynmap.discovery import discover
 from pynmap.engine import ScanOptions
@@ -28,13 +28,15 @@ MY_MAC, PEER_MAC, ROUTER_MAC = b"\x02\0\0\0\0\x05", b"\x02\0\0\0\0\x20", b"\x02\
 ETHERNET = NetworkCard("Intel(R) Wi-Fi 6", "{AAAA}", 71, MY_MAC)
 TUNNEL = NetworkCard("WireGuard Tunnel", "{BBBB}", 53, b"")
 CARDS = {7: ETHERNET, 8: TUNNEL}
+MACS = {ROUTER: ROUTER_MAC, PEER: PEER_MAC}
 
 
 class Library:
     """
     wpcap.dll, która pamięta otwarte karty i wysłane ramki.
 
-    `answer(karta, ramka)` podaje ramki, które przyjdą w odpowiedzi.
+    `answer(karta, ramka)` podaje ramki, które przyjdą w odpowiedzi. Na pytania ARP
+    odpowiadają sąsiedzi z MACS, a w `asked` zostają adresy, o które padły.
     """
 
     def __init__(self):
@@ -43,7 +45,7 @@ class Library:
         self.links = {"NPF_Loopback": 0}         # DLT_NULL; reszta to Ethernet
         self.failing = {}                        # funkcja -> co zwraca zamiast 0
         self.opened = []
-        self.sent = []
+        self.sent, self.asked, self.waited = [], [], []
         self.answer = lambda _card, _frame: []
 
     def __getattr__(self, name):                 # pcap_set_snaplen() i podobne
@@ -84,8 +86,16 @@ class Library:
     def pcap_sendpacket(self, handle, frame, length):
         assert len(frame) == length
         card = self.opened[handle - 1]
-        self.sent.append((card.name, frame))
-        card.incoming += self.answer(card.name, frame)
+        if frame[12:14] == b"\x08\x06":
+            assert frame[:14] == b"\xff" * 6 + MY_MAC + b"\x08\x06"
+            wanted = socket.inet_ntoa(frame[38:42])
+            self.asked.append((card.name, wanted))
+            if wanted in MACS:
+                card.incoming.append(MY_MAC + MACS[wanted] + frame[12:20] + b"\0\x02"
+                                     + MACS[wanted] + frame[38:42] + frame[22:32] + bytes(18))
+        else:
+            self.sent.append((card.name, frame))
+            card.incoming += self.answer(card.name, frame)
         return self.failing.get("pcap_sendpacket", 0)
 
     def pcap_next_ex(self, handle, header, data):
@@ -117,19 +127,14 @@ def library(monkeypatch):
         direct = ip.startswith("192.168.1.")
         return BestRoute(direct, ip if direct else ROUTER, 7)
 
-    def arp_lookup(ip):
-        fake.asked.append(ip)
-        return {ROUTER: ROUTER_MAC, PEER: PEER_MAC}[ip].hex(":") if ip in (ROUTER, PEER) else None
-
     fake = Library()
-    fake.asked, fake.waited = [], []
     for function in CACHED:
         function.cache_clear()
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(npcap, "_library", lambda: fake)
     monkeypatch.setattr(npcap, "_wait", lambda cards, timeout_s: fake.waited.append(timeout_s))
     monkeypatch.setitem(sys.modules, "winreg", registry(None))
-    monkeypatch.setattr(winsock, "arp_lookup", arp_lookup)
+    monkeypatch.setattr(npcap, "_ARP_PATIENCE_S", (0, 0, 0))
     for module in (npcap, wire):
         monkeypatch.setattr(module, "best_route", best_route)
         monkeypatch.setattr(module, "network_card", CARDS.get)
@@ -300,8 +305,36 @@ def test_remote_target_goes_through_the_router(library, make_wire):
     cable = make_wire(REMOTE, "203.0.113.10", PEER)
     cable.send(b"pakiet", REMOTE)
     assert library.sent == [("NPF_{AAAA}", ROUTER_MAC + MY_MAC + b"\x08\x00pakiet")]
-    assert sorted(library.asked) == sorted([ROUTER, PEER])       # o router tylko raz
+    assert sorted(ip for _card, ip in library.asked) == sorted([ROUTER, PEER])  # router raz
     assert len([card for card in library.opened if not card.closed]) == 1
+
+
+def test_each_card_asks_only_its_own_neighbours(library, make_wire, monkeypatch):
+    other = NetworkCard("Realtek USB", "{BBBB}", 6, MY_MAC)
+    monkeypatch.setattr(npcap, "network_card", {7: ETHERNET, 8: other}.get)
+    monkeypatch.setitem(MACS, VPN, PEER_MAC)
+    cable = make_wire(PEER, VPN)
+    assert library.asked == [("NPF_{AAAA}", PEER), ("NPF_{BBBB}", VPN)]
+    for ip in (PEER, VPN):
+        cable.send(b"pakiet", ip)
+    assert [card for card, _frame in library.sent] == ["NPF_{AAAA}", "NPF_{BBBB}"]
+
+
+def test_lost_arp_question_is_repeated(library, make_wire, monkeypatch):
+    """Na Wi-Fi pytania do wszystkich giną, bo nikt ich nie potwierdza."""
+    monkeypatch.delitem(MACS, PEER)
+
+    def second_time_lucky(cards, timeout_s):
+        library.waited.append(timeout_s)
+        if len(library.asked) == 2:
+            monkeypatch.setitem(MACS, PEER, PEER_MAC)
+
+    monkeypatch.setattr(npcap, "_ARP_PATIENCE_S", (0.001, 0.001, 0.001))
+    monkeypatch.setattr(npcap, "_wait", second_time_lucky)
+    make_wire(PEER).send(b"pakiet", PEER)
+    assert library.asked == [("NPF_{AAAA}", PEER)] * 3
+    assert library.sent == [("NPF_{AAAA}", PEER_MAC + MY_MAC + b"\x08\x00pakiet")]
+    assert library.waited and all(0 <= waited <= 0.001 for waited in library.waited)
 
 
 @pytest.mark.parametrize("link, start", [(0, b"\x02\0\0\0"), (1, bytes(12) + b"\x08\x00")])
@@ -319,13 +352,13 @@ def test_neighbour_that_does_not_exist_is_unreachable(library, make_wire):
     with pytest.raises(OSError) as failure:
         make_wire("192.168.1.77").send(b"pakiet", "192.168.1.77")
     assert failure.value.errno == errno.EHOSTUNREACH
-    assert library.asked == ["192.168.1.77"] and library.sent == []
+    assert library.asked == [("NPF_{AAAA}", "192.168.1.77")] * 3 and library.sent == []
 
 
 def test_capture_filter_lets_in_only_answers(library, make_wire):
     make_wire(PEER)
-    assert library.opened[-1].capture == (
-        "ip and (tcp dst portrange 40000-40031 or icmp[0] = 3 or icmp[0] = 11)")
+    assert [card.capture for card in library.opened if not card.closed] == [
+        "ip and (tcp dst portrange 40000-40031 or icmp[0] = 3 or icmp[0] = 11)"]
 
 
 def test_padding_of_short_frames_is_cut_off(library, make_wire):
@@ -441,12 +474,7 @@ def test_ethernet_neighbours_do_not_need_npcap(library, monkeypatch):
 
 
 def neighbour(card, frame):
-    """Sąsiad PEER: odpowiada na ARP, ma otwarty port 80, a resztę zamkniętą."""
-    if frame[12:14] == b"\x08\x06":
-        if frame[38:42] != socket.inet_aton(PEER):
-            return []
-        return [MY_MAC + PEER_MAC + frame[12:20] + b"\0\x02" + PEER_MAC + frame[38:42]
-                + frame[22:32] + bytes(18)]
+    """Sąsiad PEER: ma otwarty port 80, a resztę zamkniętą."""
     start = 4 if card == "NPF_Loopback" else 14
     sent, tcp = parse_ip_header(frame[start:]), parse_tcp_header(frame[start + 20:])
     flags = TcpFlags.SYN if tcp.dport == 80 else TcpFlags.RST
@@ -456,13 +484,11 @@ def neighbour(card, frame):
 
 
 def test_arp_discovery_finds_the_neighbour(library):
-    library.answer = neighbour
     targets = [Target(PEER), Target("192.168.1.21"), Target(ME)]
     discover(targets, ScanOptions(max_retries=0))
     assert [target.up for target in targets] == [True, False, True]
     assert (targets[0].mac, targets[0].up_reason) == ("02:00:00:00:00:20", Reason.ARPRESPONSE)
-    asked = library.sent[0][1]
-    assert asked[:14] == b"\xff" * 6 + MY_MAC + b"\x08\x06"
+    assert library.asked == [("NPF_{AAAA}", PEER), ("NPF_{AAAA}", "192.168.1.21")]
     assert library.opened[-1].capture == "arp[6:2] = 2"
 
 
