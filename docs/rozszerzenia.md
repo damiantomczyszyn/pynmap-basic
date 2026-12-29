@@ -1,22 +1,21 @@
 # Plan rozwoju
 
-Stan na grudzień 2026, wersja 0.7. Oznaczenia: **[S]** dzień–dwa, **[M]**
+Stan na grudzień 2026, wersja 0.8. Oznaczenia: **[S]** dzień–dwa, **[M]**
 tydzień, **[L]** kilka tygodni, **[XL]** osobny projekt.
 
 **Jest:** 9 z 14 typów skanu portów (`-sS -sT -sU -sA -sW -sF -sN -sX -sM`)
 i `--scanflags`, wykrywanie hostów (ARP, ICMP, TCP, UDP), wersje usług (`-sV`),
-skrypty (`-sC`, `--script`), śledzenie trasy (`--traceroute`), skanowanie grupami,
-limity tempa, `-oN`/`-oG`/`-oX`/`-oJ`. Skany surowe działają na Linuksie i, przez
-Npcapa, na Windowsie. Wyniki i czasy zgodne z nmapem, sprawdzane w CI.
-
-**Nie ma** rozpoznawania systemu (`-O`), ostatniego brakującego składnika `-A`.
+system (`-O`), skrypty (`-sC`, `--script`), śledzenie trasy (`--traceroute`), czyli
+całe `-A`, skanowanie grupami, limity tempa, `-oN`/`-oG`/`-oX`/`-oJ`. Skany surowe
+i `-O` działają na Linuksie i, przez Npcapa, na Windowsie. Wyniki i czasy zgodne
+z nmapem, sprawdzane w CI.
 
 | | Element | Koszt | Po co |
 |---|---|---|---|
 | 1 | [Więcej skryptów](#1-więcej-skryptów-sm) | S–M | mamy 26, nmap ponad 600 |
 | 2 | [IPv6 w skanach surowych](#2-ipv6-w-skanach-surowych-m) | M | dziś IPv6 obsługują tylko `-sT` i `-sU` |
 | 3 | [Skany surowe na macOS](#3-skany-surowe-na-macos-m) | M | dziś Linux i Windows |
-| 4 | [System operacyjny](#4-system-operacyjny--o-xl) | XL | ostatni brakujący składnik `-A` |
+| 4 | [Więcej systemów w bazie `-O`](#4-więcej-systemów-w-bazie--o-s) | S | mamy 17 wpisów, nmap ok. 6000 |
 | 5 | [Drobniejsze rzeczy](#5-drobniejsze-rzeczy) | S–M | |
 
 ---
@@ -49,27 +48,34 @@ z innym pseudonagłówkiem, ICMPv6 z innymi typami i NDP zamiast ARP. Wykrywanie
 hostów w sieci lokalnej trzeba oprzeć na multicaście, bo `/64` nie da się
 przejrzeć po kolei.
 
+`-O` przez IPv6 to osobny temat **[XL]**: nmap nie porównuje tam odcisków, tylko
+pyta model wyuczony na zebranych odpowiedziach.
+
 ---
 
 ## 3. Skany surowe na macOS **[M]**
 
 Skanery nie wiedzą, na jakim są systemie: dostają „kabel" z `wire.py`, który
 wysyła i odbiera pakiety. Linux ma `RawSockets`, Windows `NpcapWire`, więc na
-macOS i BSD brakuje trzeciej takiej klasy. Wysyłanie działa tam przez surowe
-gniazdo, a odbierać trzeba z `/dev/bpf`; instrukcje filtra z `bpf.py` mają tam
+macOS i BSD brakuje trzeciej takiej klasy. Razem ze skanami ruszy tam też `-O`.
+
+Wysyłanie działa przez surowe gniazdo, z jednym haczykiem: długość pakietu
+i przesunięcie fragmentu w nagłówku IP muszą mieć kolejność bajtów procesora,
+a nie sieci. Odbierać trzeba z `/dev/bpf`; instrukcje filtra z `bpf.py` mają tam
 ten sam format. CI ma już macOS, na którym da się to sprawdzić.
 
 ---
 
-## 4. System operacyjny (`-O`) **[XL]**
+## 4. Więcej systemów w bazie `-O` **[S]**
 
-nmap wysyła 16 sond i z odpowiedzi wylicza cechy stosu TCP/IP: przyrost numerów
-sekwencyjnych, kolejność opcji, rozmiary okna, reakcje na nietypowe flagi.
-Potem szuka najbliższego z ok. 5700 odcisków w `nmap-os-db`, również na NPSL.
+Bez nmapa w systemie zostaje wbudowana baza, a w niej tylko to, co dało się
+uruchomić w maszynach wirtualnych i w CI. Brakuje prawdziwego sprzętu: ESP32
+z ESPHome, Windowsa 10, Androida, routera, kamery, drukarki.
 
-Realny zakres to wyliczyć cechy i pokazać je, a dopasowywać do bazy z systemu,
-jeśli jest nmap. Tani krok pośredni **[S]**: zgadywanie z samego TTL i okna
-(64 to zwykle Linux, 128 Windows, 255 sprzęt sieciowy).
+Każdy następny wpis to kilka minut, jeśli ma się urządzenie pod ręką: skan z `-O -vv`,
+wklejony odcisk i nazwa
+([krok po kroku](wykrywanie-systemu.md#własne-urządzenie-krok-po-kroku)).
+Wpis sprawdzony na dwóch egzemplarzach albo wersjach można przenieść do `pynmap/os-db`.
 
 ---
 

@@ -323,8 +323,9 @@ Jeśli chcesz wejść w oryginalne źródła:
 5. **`scan_engine_raw.cc:1700–2100`** — interpretacja odpowiedzi
    TCP i ICMP w SYN scanie.
 
-Dopiero potem `output.cc`, `service_scan.cc` i `FPEngine.cc` — ale to
-już osobne podsystemy, nie silnik skanowania.
+Dopiero potem `output.cc`, `service_scan.cc` (`-sV`), `osscan2.cc` (`-O`)
+i `FPEngine.cc` (`-O` dla IPv6), ale to już osobne podsystemy, nie silnik
+skanowania.
 
 ---
 

@@ -9,7 +9,7 @@ więc różnice w kodzie wynikają z języka, a nie z projektu.
 |---|---|---|---|
 | **nmap** (oryginał) | C++ | ~35 000 w plikach o podobnym zakresie, ~59 000 w głównym katalogu | wszystko |
 | **`c_reference/connect_scan.c`** | C11 | 731 | `-sT`, jeden host, IPv4 |
-| **`pynmap/`** | Python 3.10+ | 8 369 w 39 modułach, 940 w 26 skryptach | [README](../README.md#użycie) |
+| **`pynmap/`** | Python 3.10+ | 9 659 w 44 modułach, 940 w 26 skryptach | [README](../README.md#użycie) |
 | z tego silnik `-sT` | | 1 631 | `engine`, `scan_connect`, `scan_socket`, `timing`, `ports`, `constants` |
 
 \* dla C i Pythona bez komentarzy, pustych linii i docstringów; dla nmapa
@@ -304,7 +304,7 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)               # module.action to zwykła funkcja
 ```
 
-Cały silnik (`script_engine.py`) ma 347 wierszy, razem z wybieraniem po
+Cały silnik (`script_engine.py`) ma 356 wierszy, razem z wybieraniem po
 kategoriach i wyrażeniach. Oba rozwiązania łączy jedno: skrypt może wszystko, co
 program. Lua dałoby się zamknąć w piaskownicy, ale nmap tego nie robi, a w Pythonie
 się nie da.
@@ -338,9 +338,8 @@ go to samo: licznik kolejnych porażek przy pustym zbiorze sond.
 | Funkcja | Dlaczego |
 |---|---|
 | SCTP, protokoły IP, idle scan, FTP bounce | niezrobione; jest 9 z 14 typów skanu portów |
-| system (`-O`) | osobny, duży podsystem |
-| skany surowe na macOS | trzeba czytać `/dev/bpf` |
-| IPv6 w skanach surowych | inny nagłówek i suma kontrolna |
+| skany surowe i `-O` na macOS | trzeba czytać `/dev/bpf` |
+| IPv6 w skanach surowych i `-O` | inny nagłówek i suma kontrolna, a w `-O` także inna metoda |
 | fragmentacja, wabiki, fałszywy MAC | poza zakresem |
 
 Zrobione bez zewnętrznych bibliotek, choć w nmapie stoi za tym libpcap

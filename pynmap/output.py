@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from .os_report import OsReport
     from .traceroute import Hop, Route
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 TOOL = "pynmap-basic"
 PROJECT_URL = "https://github.com/damiantomczyszyn/pynmap-basic"
 

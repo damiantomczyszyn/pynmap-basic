@@ -82,10 +82,10 @@ Można też zainstalować polecenie `pynmap` przez `pip install -e .`
 
 ### Uprawnienia
 
-Bez uprawnień działają `-sT`, `-sU`, `--traceroute` i wykrywanie hostów przez `connect()`.
-Skany surowymi pakietami i ARP wymagają na Windowsie [Npcapa](#windows-i-macos), a na
-Linuksie `CAP_NET_RAW`, czyli `sudo` albo polecenia poniżej. Bez podanego typu skanu
-program sam wybiera: `-sS`, jeśli może, a jeśli nie, `-sT`.
+Bez uprawnień działają `-sT`, `-sV`, `-sU`, `--traceroute`, skrypty i wykrywanie hostów
+przez `connect()`. Skany surowymi pakietami, ARP i `-O` wymagają na Windowsie
+[Npcapa](#windows-i-macos), a na Linuksie `CAP_NET_RAW`, czyli `sudo` albo polecenia
+poniżej. Bez podanego typu skanu program sam wybiera: `-sS`, jeśli może, a jeśli nie, `-sT`.
 
 ```bash
 sudo setcap cap_net_raw+ep "$(readlink -f "$(which python3)")"
@@ -99,7 +99,7 @@ będzie mógł otwierać surowe sockety. Na maszynie współdzielonej lepsze jes
 
 `-sT`, `-sV` i skrypty działają wszędzie tak samo. Reszta zależy od systemu:
 
-| | skany surowe (`-sS`, `-sA`, …) | `-sU` | wykrywanie hostów | `--traceroute` |
+| | skany surowe (`-sS`, `-sA`, …) i `-O` | `-sU` | wykrywanie hostów | `--traceroute` |
 |---|---|---|---|---|
 | Linux | z `CAP_NET_RAW` | działa | ARP, ICMP i TCP; bez uprawnień `connect()` | działa |
 | Windows z Npcapem | **działają** | działa | ARP, ICMP i TCP | tylko IPv4 |
@@ -171,6 +171,9 @@ python3 -m pynmap -sT -p- 192.168.1.10
 # co działa na otwartych portach: program, wersja, urządzenie
 python3 -m pynmap -sT -sV 192.168.1.10
 
+# jaki system ma każde urządzenie w sieci
+sudo python3 -m pynmap -sS -O --osscan-guess -F -T4 192.168.1.0/24
+
 # urządzenia w domu: strony WWW, Home Assistant, ESPHome, MQTT, dyski sieciowe
 python3 -m pynmap -sT -sC --open -T4 -p 22,80,443,445,1883,6053,8080,8123 192.168.1.0/24
 
@@ -200,8 +203,9 @@ sudo python3 -m pynmap -sS -oA raport 192.168.1.10
 | Typ skanu | `-sS`, `-sT`, `-sU`, `-sA`, `-sW`, `-sF`, `-sN`, `-sX`, `-sM`, `--scanflags`; `-sU` można łączyć z jednym skanem TCP |
 | Porty | `-p 22,80-90`, `-p T:22,U:53`, `-p ssh,http*`, `-F`, `--top-ports`, `--exclude-ports`, `-r` |
 | Usługi i wersje | `-sV`, `--version-intensity`, `--version-light`, `--version-all`, `--version-trace`, `--allports`, `--versiondb`, `--versiondb-add` |
+| System | `-O`, `--osscan-guess`, `--osscan-limit`, `--max-os-tries`, `--osdb`, `--osdb-add` |
 | Skrypty | `-sC`, `--script`, `--script-args`, `--script-args-file`, `--script-help`, `--script-timeout`, `--script-trace` |
-| Trasa | `--traceroute`; `-A` to razem `-sV -sC --traceroute` |
+| Trasa | `--traceroute`; `-A` to razem `-O -sV -sC --traceroute` |
 | Tempo | `-T0`…`-T5`, `--min-rate`, `--max-rate`, `--max-retries`, `--host-timeout`, `--scan-delay`, `--max-scan-delay`, `--{initial,min,max}-rtt-timeout`, `--{min,max}-parallelism`, `--{min,max}-hostgroup`, `--defeat-icmp-ratelimit` |
 | Pakiety | `-g`, `-S`, `--ttl` |
 | Podgląd | Enter w trakcie skanu, `--stats-every`, `--noninteractive`, `--packet-trace` |
@@ -238,6 +242,41 @@ python3 -m pynmap -sT -sV --versiondb-add moje-urzadzenia.txt 192.168.1.50
 
 Jak to działa, ile trwa i jak napisać taki plik:
 [`docs/wykrywanie-wersji.md`](docs/wykrywanie-wersji.md).
+
+---
+
+## System operacyjny
+
+`-O` wysyła do hosta 16 nietypowych pakietów i poznaje system po tym, jak na nie
+odpowiada:
+
+```
+$ sudo python3 -m pynmap -n -O -p 22,81 10.77.0.2
+PORT   STATE  SERVICE
+22/tcp open   ssh
+81/tcp closed hosts2-ns
+MAC Address: 46:25:2F:5E:BF:59 (Unknown)
+Device type: general purpose
+Running: Linux 6.X|7.X
+OS CPE: cpe:/o:linux:linux_kernel:6 cpe:/o:linux:linux_kernel:7
+OS details: Linux 6.16 - 7.4
+Network Distance: 1 hop
+```
+
+Wbudowaną bazę zmierzyliśmy od zera. Zna Linuksa od 2.6.24 do 7.4, Windowsa 11,
+Windows Server 2022 i 2025, macOS 15 i 26, FreeBSD 14 i 15 oraz lwIP, czyli stos TCP/IP
+z ESP32 i ESP8266. Jeśli w systemie jest nmap, program bierze też ok. 6000 jego wpisów.
+Gdy nic nie pasuje idealnie, `--osscan-guess` pokazuje najbardziej podobne.
+
+Urządzenie, którego baza nie zna, dopiszesz sam: do pliku wystarczy wkleić odcisk
+z ekranu i dodać nazwę.
+
+```bash
+sudo python3 -m pynmap -O --osdb-add moje-systemy.txt 192.168.1.50
+```
+
+Jak to działa, jak często trafia i jak napisać taki plik:
+[`docs/wykrywanie-systemu.md`](docs/wykrywanie-systemu.md).
 
 ---
 
@@ -365,11 +404,11 @@ REJECT), uruchamia nmapa i pynmap **tymi samymi poleceniami** i porównuje wynik
 oraz czas. Drugi host udaje 250 usług, dla których porównywane jest wszystko, co
 `-sV` o nich mówi. Trzeci rozmawia ze skryptami, a ich wyniki mają się zgadzać co
 do znaku. Kolejne leżą za czterema routerami, z których jeden milczy, i tam
-porównywane są trasy. Test sprawdza też ślad pakietów i nasz XML ze schematem nmapa
-(`nmap.dtd`).
+porównywane są trasy. Na pytania `-O` odpowiada stado 144 udawanych systemów. Test
+sprawdza też ślad pakietów i nasz XML ze schematem nmapa (`nmap.dtd`).
 
-**66 z 66 scenariuszy zgodnych** z nmapem 7.94, a poza trasą IPv6 sprawdzone też
-z 7.98. Test chodzi w CI, a skan wyraźnie wolniejszy niż w nmapie też go oblewa.
+**75 z 75 scenariuszy zgodnych** z nmapem 7.98, a poza trasą IPv6 sprawdzone też
+z 7.94. Test chodzi w CI, a skan wyraźnie wolniejszy niż w nmapie też go oblewa.
 
 | Skan (czas w sekundach) | nmap | pynmap |
 |---|---|---|
@@ -379,6 +418,7 @@ z 7.98. Test chodzi w CI, a skan wyraźnie wolniejszy niż w nmapie też go oble
 | `-sS -p 1-1000 --open -T4` na `/24` | 5,4 | 4,6 |
 | `-sU -T4`, 140 portów, cel bez limitu ICMP | 1,4 | 1,8 |
 | `-sV -T5`, 218 usług | 16,2 | 17,6 |
+| `-O --max-os-tries 1`, 60 hostów | 2,0 | 2,1 |
 | `--script`, 18 skryptów na 13 portach | 17,4 | 2,3 |
 | `--traceroute` do hosta, który milczy | 9,1 | 3,3 |
 
@@ -387,6 +427,9 @@ z 7.98. Test chodzi w CI, a skan wyraźnie wolniejszy niż w nmapie też go oble
 - `-sU` nie zgaduje na celach z limitem ICMP (tabela wyżej) i działa bez roota,
 - `-sV` pokazuje nierozpoznane odpowiedzi
   ([pełna lista](docs/wykrywanie-wersji.md#różnice-względem-nmapa)),
+- `-O` podaje czas pracy tylko wtedy, gdy zegar celu naprawdę go zdradza, i wymienia
+  wszystkie powody niepewnego wyniku
+  ([pełna lista](docs/wykrywanie-systemu.md#różnice-względem-nmapa)),
 - skrypty są w Pythonie, nie w Lua, i mają limit czasu
   ([pełna lista](docs/skrypty.md#różnice-względem-nmapa)),
 - `--traceroute` kończy trasę na routerze, który odmówił, i podaje powód; nmap
@@ -421,8 +464,8 @@ Dlaczego nie zwykły hosting: [`docs/darmowy-hosting.md`](docs/darmowy-hosting.m
 ## Jak to działa
 
 ```
-cele ─> wykrywanie hostów ─> odwrotny DNS ─> skan portów ─> usługi ─> trasa ─> skrypty ─> raport
-        ARP / ICMP / TCP     tylko żywe      grupami        -sV                -sC
+cele ─> wykrywanie hostów ─> DNS ─> skan portów ─> usługi ─> system ─> trasa ─> skrypty ─> raport
+        ARP / ICMP / TCP            grupami        -sV       -O                 -sC
 ```
 
 Jeden silnik (`engine.py`) kolejkuje sondy, ponawia je i steruje tempem.
@@ -448,6 +491,12 @@ pynmap/
   service_scan.py  -sV: rozmowa z usługą                       <- service_scan.cc
   service_probes.py  -sV: czytnik bazy pytań i wzorców         <- service_scan.cc
   service-probes   -sV: wbudowana baza
+  os_scan.py       -O: kogo i kiedy pytać                      <- osscan2.cc
+  os_probes.py     -O: szesnaście sond                         <- osscan2.cc
+  os_fingerprint.py  -O: odcisk z odpowiedzi                   <- osscan2.cc
+  os_db.py         -O: czytnik bazy i dopasowanie              <- osscan.cc
+  os_report.py     -O: które dopasowania pokazać               <- output.cc
+  os-db            -O: wbudowana baza
   traceroute.py    --traceroute: o co i kiedy pytać             <- traceroute.cc
   route_probes.py  --traceroute: jak wysłać jedną sondę         <- traceroute.cc
   script_engine.py -sC: wczytywanie, wybór i uruchamianie      <- nse_main.lua
@@ -463,7 +512,7 @@ pynmap/
 
 c_reference/       silnik -sT w C11, do porównania
 ci/                porównanie z nmapem, sztuczne sieci, skan kontenerów, diagnostyka
-docs/              architektura nmapa, stany portów, wersje usług, skrypty, C a Python, plany
+docs/              architektura nmapa, stany portów, usługi, systemy, skrypty, C a Python, plany
 tests/             testy (pytest); simnet.py to symulowana sieć z wirtualnym zegarem
 ```
 
@@ -507,17 +556,18 @@ Na każdy push CI uruchamia testy na Linuksie (Python 3.10 i 3.13, zwykły
 użytkownik i root), Windowsie (z Npcapem i bez) i macOS, porównanie z nmapem, trasy
 przez sztuczne routery na wszystkich trzech systemach, surowe skany w sztucznej sieci
 ethernetowej na Linuksie i Windowsie, skan prawdziwych usług w kontenerach oraz
-kompilację wersji C z AddressSanitizerem.
+kompilację wersji C z AddressSanitizerem. Każdy z trzech systemów musi też rozpoznać
+sam siebie przez `-O`, a Windows i macOS także z włączoną zaporą.
 
 ---
 
 ## Czego tu nie ma
 
-- wykrywania systemu (`-O`),
 - skryptów NSE w Lua (są [własne, w Pythonie](docs/skrypty.md)),
 - skanu SCTP i protokołów IP, idle scanu,
-- IPv6 w skanach surowych (`-sT` i `-sU` obsługują oba protokoły, `--traceroute` na Linuksie),
-- skanów surowych na macOS,
+- IPv6 w skanach surowych i `-O` (`-sT` i `-sU` obsługują oba protokoły, `--traceroute`
+  na Linuksie),
+- skanów surowych i `-O` na macOS,
 - fragmentacji, wabików i innych technik unikania wykrycia.
 
 Program na opcję nmapa, której nie zna, odpowiada, czego mu brakuje. Plan
