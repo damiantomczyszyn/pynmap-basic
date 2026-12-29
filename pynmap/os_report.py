@@ -182,7 +182,6 @@ class OsReport:
                              for attempt in self.attempts if name in attempt.fingerprint)
         return lines
 
-
     def fingerprint_text(self, version: str) -> list[str]:
         """
         Odcisk do wydrukowania, połamany na wiersze "OS:...", jak w nmapie.

@@ -308,9 +308,15 @@ def test_no_exact_match_in_good_conditions():
     """nmap prosi tu o przysłanie odcisku na nmap.org, a my o dopisanie do własnej bazy."""
     lines = _screen(_found(*GUESSES, points=CLOSE, hops=1)).split("\n")
     assert lines[:3] == [
-        "No exact OS matches for host. Jeśli wiesz, co to za system, dopisz go do własnej bazy "
-        "(--osdb-add):", "TCP/IP fingerprint:", lines[2]]
+        "No exact OS matches for host. Podobne pokaże --osscan-guess. Jeśli wiesz, co to za "
+        "system, dopisz go do własnej bazy (--osdb-add):", "TCP/IP fingerprint:", lines[2]]
     assert all(line.startswith("OS:") for line in lines[2:])
+
+
+def test_nothing_similar_to_show():
+    lines = _screen(_found(_other("Inny", "V | F | 1.X | phone"), points="MatchPoints\nT5(W=9)",
+                           hops=1)).split("\n")
+    assert lines[0].startswith("No OS matches for host. Jeśli wiesz")
 
 
 def test_guessing_on_demand():
@@ -318,7 +324,7 @@ def test_guessing_on_demand():
     assert lines[:4] == [
         "Device type: phone", "Running (JUST GUESSING): V F 1.X|2.X (96%)",
         "Aggressive OS guesses: Pierwszy (96%), Drugi (93%)", lines[3]]
-    assert lines[3].startswith("No exact OS matches for host. ")
+    assert lines[3].startswith("No exact OS matches for host. Jeśli wiesz")
 
 
 def test_guessing_in_bad_conditions():

@@ -346,8 +346,10 @@ class NormalFormat(_Format):
                 lines.append(f"{what} (test conditions non-ideal)." if found.guesses else what)
             else:
                 print_fingerprint = True
-                lines.append(f"{what}. Jeśli wiesz, co to za system, dopisz go do własnej bazy "
-                             "(--osdb-add):")
+                hint = "" if found.shows_guesses or not found.guesses \
+                    else "Podobne pokaże --osscan-guess. "
+                lines.append(f"{what}. {hint}Jeśli wiesz, co to za system, dopisz go do własnej "
+                             "bazy (--osdb-add):")
         if print_fingerprint:
             lines += ["TCP/IP fingerprint:", *found.fingerprint_text(VERSION), ""]
         return lines + self._system_counters(found, distance)
