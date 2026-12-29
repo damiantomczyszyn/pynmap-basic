@@ -8,9 +8,24 @@ wyglądającą bzdurę, co jest groźniejsze niż czysty błąd.
 """
 
 import json
+import subprocess
+import sys
 
 import bridge
+import build_site
 import pytest
+
+
+def test_page_has_every_module_it_needs(tmp_path):
+    """Przeglądarka dostaje kilka modułów, więc żaden z nich nie może sięgać po resztę."""
+    assert build_site.build(tmp_path) == 0
+    script = (tmp_path / "modules.js").read_text(encoding="utf-8")
+    (tmp_path / "pynmap").mkdir()
+    for path, text in json.loads(script[script.index("{"):script.rindex(";")]).items():
+        (tmp_path / path).write_text(text, encoding="utf-8")
+    done = subprocess.run([sys.executable, "-c", "import bridge"], cwd=tmp_path,
+                          capture_output=True, text=True, check=False)
+    assert done.returncode == 0, done.stderr
 
 # ---------------------------------------------------------------------------
 # Rozpoznawanie, czy specyfikacja wymaga DNS

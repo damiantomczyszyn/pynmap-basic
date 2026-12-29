@@ -16,7 +16,6 @@ import sys
 from dataclasses import dataclass
 
 from .constants import Reason, TcpFlags
-from .winsock import source_address
 
 IPPROTO_TCP = socket.IPPROTO_TCP
 IPPROTO_UDP = socket.IPPROTO_UDP
@@ -415,6 +414,9 @@ def get_source_address(dst_ip: str) -> str | None:
     connect() bywa mylący, patrz winsock.best_route().
     """
     if sys.platform == "win32" and ":" not in dst_ip:
+        # nie na górze pliku, bo strona w przeglądarce dostaje tylko kilka modułów
+        from .winsock import source_address
+
         return source_address(dst_ip)
     family = socket.AF_INET6 if ":" in dst_ip else socket.AF_INET
     try:
