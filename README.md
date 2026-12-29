@@ -5,26 +5,18 @@ algorytmy, bez zależności. Projekt edukacyjny, z drugą implementacją silnika
 w C do porównania.
 
 ```
-$ sudo python3 -m pynmap -sS -sV -sC -T4 -n -p 22,443,6053,8123 10.98.0.2
-Starting pynmap-basic 0.5.0 ( https://github.com/damiantomczyszyn/pynmap-basic ) at 2026-12-25 07:40 UTC
+$ sudo python3 -m pynmap -A -T4 -n -p 22,1883,6053,8123 10.98.0.2
+Starting pynmap-basic 0.8.0 ( https://github.com/damiantomczyszyn/pynmap-basic ) at 2026-12-29 07:53 UTC
 pynmap-basic scan report for 10.98.0.2
-Host is up (0.00017s latency).
-PORT     STATE SERVICE  VERSION
-22/tcp   open  ssh      OpenSSH 10.2p1 Ubuntu 2ubuntu3.8 (Ubuntu Linux; protocol 2.0)
+Host is up (0.00016s latency).
+PORT     STATE  SERVICE VERSION
+22/tcp   open   ssh     OpenSSH 10.2p1 Ubuntu 2ubuntu3.8 (Ubuntu Linux; protocol 2.0)
 | ssh-hostkey: 
 |   3072 4c:9b:eb:5d:56:22:2c:a1:ac:d0:be:ba:3e:02:b1:d5 (RSA)
 |   256 fe:85:66:9e:0d:41:21:5d:2d:39:5c:76:df:90:c1:2e (ECDSA)
 |_  256 00:47:bd:e6:01:34:10:3d:a7:18:63:d0:5a:fa:d2:bf (ED25519)
-443/tcp  open  ssl/http nginx 1.28.3
-|_http-title: Test
-| ssl-cert: Subject: commonName=test
-| Not valid before: 2026-12-25T01:39:03
-|_Not valid after:  2027-01-24T01:39:03
-| tls-alpn: 
-|   http/1.1
-|   http/1.0
-|_  http/0.9
-6053/tcp open  esphome  ESPHome native API 2026.12.2
+1883/tcp closed mqtt
+6053/tcp open   esphome ESPHome native API 2026.12.2
 | esphome-info: 
 |   Name: kuchnia
 |   Friendly name: Czujnik w kuchni
@@ -35,17 +27,26 @@ PORT     STATE SERVICE  VERSION
 |   MAC address: 98:35:69:AB:F6:79
 |   Encryption: no
 |_  WARNING: Anyone on the network can control this device without a password
-8123/tcp open  http     Home Assistant
+8123/tcp open   http    Home Assistant
 | home-assistant-info: 
 |   Login methods: 
 |_    Home Assistant Local
 | http-robots.txt: 1 disallowed entry 
 |_/
 |_http-title: Home Assistant
-MAC Address: 0E:3C:3F:F7:3E:32 (Unknown)
+MAC Address: 82:94:0A:8F:FD:86 (Unknown)
+Device type: general purpose
+Running: Linux 6.X|7.X
+OS CPE: cpe:/o:linux:linux_kernel:6 cpe:/o:linux:linux_kernel:7
+OS details: Linux 6.16 - 7.4
+Network Distance: 1 hop
 Service Info: Host: kuchnia; OS: Linux; Device: ESP32 or ESP8266 device; CPE: cpe:/o:linux:linux_kernel
 
-pynmap-basic done: 1 IP address (1 host up) scanned in 12.43 seconds
+TRACEROUTE
+HOP RTT     ADDRESS
+1   0.16 ms 10.98.0.2
+
+pynmap-basic done: 1 IP address (1 host up) scanned in 7.47 seconds
 ```
 
 Wyniki porównuje z prawdziwym nmapem test w CI:
