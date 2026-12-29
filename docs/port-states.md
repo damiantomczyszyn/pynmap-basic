@@ -246,8 +246,9 @@ znaleźć. Dlatego pynmap:
 
 - trasę czyta z tablicy systemu, zamiast pytać `GetBestRoute()` albo `connect()`,
 - z Npcapem pyta przez ARP sam, jak nmap,
-- bez Npcapa wysyła najpierw do każdego sąsiada pusty datagram UDP na port 9, ze
-  wskazaniem właściwej karty. To wystarcza, żeby Windows od razu zapytał jeszcze raz.
+- zwykłym gniazdom każe wysyłać tą kartą, za którą stoi sąsiad (`IP_UNICAST_IF`); system
+  od razu pyta wtedy o niego jeszcze raz,
+- przed każdym `SendARP` wysyła tak do sąsiada pusty datagram UDP na port 9.
 
 Linux nie ma tego problemu: trasy nie zmienia, a o milczącego sąsiada pyta przy
 każdej próbie.

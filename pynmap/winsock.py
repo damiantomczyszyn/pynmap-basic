@@ -224,23 +224,30 @@ def network_card(number: int) -> NetworkCard | None:
     )
 
 
-def wake_neighbour(ip: str) -> None:
+def neighbour_card(ip: str) -> int | None:
     """
-    Każe systemowi znowu zapytać przez ARP o sąsiada, który ostatnio nie odpowiedział.
-
-    Windows jeszcze przez kilkadziesiąt sekund wysyła pakiety do niego przez bramę
-    domyślną, a SendARP() umie wtedy tylko czekać, o nic nie pytając. Pusty datagram
-    wysłany właściwą kartą budzi go od razu (zmierzone na Windows Server 2025).
-    Poza Windowsem i dla celów za routerem nic nie robi.
+    Numer karty, za którą stoi sąsiad; None dla celów za routerem, dla nas samych
+    i poza Windowsem.
     """
     route = best_route(ip)
-    if route is None or not route.direct:
-        return
-    with contextlib.suppress(OSError), socket.socket(type=socket.SOCK_DGRAM) as sock:
-        # bind() do adresu karty też by wystarczył, ale o gniazda, które ktoś jawnie
-        # wiąże z adresem, zapora Windows potrafi pytać użytkownika
-        sock.setsockopt(socket.IPPROTO_IP, _IP_UNICAST_IF, struct.pack("!L", route.card))
-        sock.sendto(b"", (ip, _DISCARD))
+    if route is None or not route.direct or ip.startswith("127.") or source_address(ip) == ip:
+        return None
+    return route.card
+
+
+def send_through(sock: socket.socket, card: int) -> None:
+    """
+    Każe gniazdu wysyłać tą kartą, zamiast zdawać się na system.
+
+    Pakiety do sąsiada, który ostatnio nie odpowiedział na ARP, Windows wysyła przez
+    bramę domyślną, patrz best_route(). Gniazdo z wybraną kartą nie ma dokąd zbłądzić,
+    więc system od razu pyta przez ARP jeszcze raz (zmierzone na Windows Server 2025).
+
+    Wystarczyłby też bind() do adresu karty, ale o gniazda UDP jawnie związane
+    z adresem zapora Windows potrafi pytać użytkownika.
+    """
+    with contextlib.suppress(OSError):           # np. Wine tej opcji nie zna
+        sock.setsockopt(socket.IPPROTO_IP, _IP_UNICAST_IF, struct.pack("!L", card))
 
 
 def arp_lookup(ip: str) -> str | None:
@@ -251,13 +258,20 @@ def arp_lookup(ip: str) -> str | None:
     imieniu. Czeka na odpowiedź do kilku sekund, a adres, który system już
     zna, podaje od razu. Bez adresu źródłowego wybrałby kartę tak samo mylnie
     jak GetBestRoute(), patrz best_route().
+
+    O sąsiada, który ostatnio milczał, bywa jednak głuche: czeka, o nic nie pytając.
+    Budzi je pusty datagram, bo jego wysłanie wymaga od systemu nowego pytania ARP.
     """
     if sys.platform != "win32":
         return None
 
     import ctypes
 
-    wake_neighbour(ip)
+    card = neighbour_card(ip)
+    if card is not None:
+        with contextlib.suppress(OSError), socket.socket(type=socket.SOCK_DGRAM) as sock:
+            send_through(sock, card)
+            sock.sendto(b"", (ip, _DISCARD))
     mac = (ctypes.c_ubyte * 8)()
     length = ctypes.c_ulong(len(mac))
     status = ctypes.windll.iphlpapi.SendARP(

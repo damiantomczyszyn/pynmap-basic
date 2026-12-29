@@ -281,7 +281,6 @@ def windows(methods, monkeypatch):
         discovery, "best_route", lambda ip: BestRoute(True, ip, 7)
         if ip[:ip.rindex(".")] == "192.168.1" else BestRoute(False, "192.168.1.1", 7))
     monkeypatch.setattr(winsock, "arp_lookup", arp_lookup)
-    monkeypatch.setattr(discovery, "wake_neighbour", lambda ip: asked.append(f"wake {ip}"))
     return asked
 
 
@@ -309,15 +308,10 @@ def test_windows_arp_only_adds_the_mac_when_tcp_answered(windows, monkeypatch):
     assert (target.up_reason, target.mac) == (Reason.CONREFUSED, "AA:BB:CC:00:00:01")
 
 
-@pytest.mark.parametrize("ping, use_arp, up", [
-    (True, False, False), (False, True, True), (False, False, True),
-])
-def test_windows_without_arp_only_wakes_the_neighbour(windows, ping, use_arp, up):
-    """Przy -Pn i --disable-arp-ping connect() też ma trafić do sąsiada, a nie do bramy."""
-    target, own = Target(ip="192.168.1.20"), Target(ip="192.168.1.5")
-    ipv6 = Target(ip="2001:db8::1", family=socket.AF_INET6)
-    discover([target, own, ipv6], OPTS, use_arp=use_arp, ping=ping)
-    assert (windows, target.up) == (["wake 192.168.1.20"], up)
+def test_windows_respects_disable_arp_ping(windows):
+    target = Target(ip="192.168.1.20")
+    discover([target], OPTS, use_arp=False)
+    assert (windows, target.up) == ([], False)
 
 
 @pytest.mark.parametrize(

@@ -16,7 +16,7 @@ import pytest
 
 from pynmap import winsock
 from pynmap.tcpip import get_source_address
-from pynmap.winsock import arp_lookup, best_route, source_address, wake_neighbour
+from pynmap.winsock import arp_lookup, best_route, neighbour_card, send_through, source_address
 
 # Laptop na kablu (karta 7) i na Wi-Fi (karta 9). Na kablu ma drugi adres, w sieci,
 # z której router prowadzi do kolejnej.
@@ -189,11 +189,22 @@ def test_nobody_answers(events, ip):
     assert events[-1] == ("192.168.1.5", ip, "SendARP")
 
 
-def test_only_neighbours_are_woken(events):
-    wake_neighbour("203.0.113.9")                    # za routerem
-    assert events == []
-    wake_neighbour("192.168.2.20")
-    assert events == [(9, ("192.168.2.20", 9), b"")]
+@pytest.mark.parametrize("ip, card", [
+    ("192.168.1.20", 7), ("192.168.2.20", 9), ("10.8.3.4", 7),
+    ("203.0.113.9", None), ("10.9.3.4", None),                       # za routerem
+    ("192.168.1.5", None), ("10.8.0.2", None), ("127.0.0.5", None),  # my sami
+])
+def test_only_neighbours_need_a_chosen_card(system, ip, card):
+    """
+    Trasę przez router zostawiamy systemowi: gdy jeden router padnie, umie on przejść na drugi.
+    """
+    assert neighbour_card(ip) == card
+
+
+def test_system_without_this_option_still_scans():
+    """Linux też nie zna opcji numer 31 dla IP, więc odmówi jak Wine."""
+    with socket.socket() as sock:
+        send_through(sock, 7)
 
 
 # ---------------------------------------------------------------------------

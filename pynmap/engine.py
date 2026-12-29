@@ -401,6 +401,8 @@ class HostScanStats:
         self.timed_out = False
         # adres źródłowy wybrany dla tej trasy (skany surowe, a w zwykłych -S i -g)
         self.source_ip: str | None = None
+        # karta wskazywana zwykłym gniazdom (sąsiedzi na Windowsie)
+        self.card: int | None = None
         # powód pominięcia hosta (np. brak IPv6 w jądrze) — gdy jest
         # ustawiony, host nie trafia do raportu jako przeskanowany
         self.skip_reason: str | None = None

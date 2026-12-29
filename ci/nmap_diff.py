@@ -665,6 +665,7 @@ SCENARIOS = [
     Scenario("syn", f"-sS {WIDE}"),
     Scenario("connect", f"-sT {WIDE}"),
     Scenario("syn -Pn", f"-sS -Pn --disable-arp-ping -T5 -p 20-90,1095-1110 {TARGET}"),
+    Scenario("bez surowych pakietów", f"--unprivileged -T4 -p 22,80,85,100,2000 {SUBNET}/29"),
     Scenario("syn port źródłowy", f"-sS -g 53 {NARROW}"),
     Scenario("ack", f"-sA {NARROW}"),
     Scenario("window", f"-sW {NARROW}"),

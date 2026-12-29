@@ -53,7 +53,7 @@ from .tcpip import (
     random_seq,
 )
 from .trace import RECEIVED, SENT
-from .winsock import arp_lookup_all, best_route, wake_neighbour
+from .winsock import arp_lookup_all, best_route
 from .wire import (
     ArpWire,
     ethernet_interface,
@@ -367,8 +367,6 @@ def discover(
             if interface:
                 by_arp[interface].append(target)
                 continue
-        if not (ping and use_arp) and not own_address and not target.is_ipv6:
-            wake_neighbour(target.ip)            # inaczej robi to pytanie ARP
         if not ping or own_address:
             target.up = True
             target.up_reason = Reason.LOCALHOST if ping else Reason.USERSET

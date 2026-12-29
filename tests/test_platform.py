@@ -19,8 +19,9 @@ import pytest
 from pynmap import npcap
 from pynmap.constants import WINDOWS_MAX_SOCKETS, PortState, Reason
 from pynmap.engine import ScanOptions
-from pynmap.scan_connect import connect_scan
+from pynmap.scan_connect import ConnectScanner, connect_scan
 from pynmap.scan_raw import syn_scan
+from pynmap.scan_udp import udp_scan
 from pynmap.targets import Target
 from pynmap.winsock import (
     arp_lookup,
@@ -116,6 +117,45 @@ def test_every_probe_turns_off_kernel_syn_retries(monkeypatch, closed_port):
                         lambda _sock: calls.append("bez ponowień"))
     connect_scan([Target(ip="127.0.0.1")], ScanOptions(ports=[closed_port], max_retries=0))
     assert calls == ["bez ponowień", "connect"]
+
+
+@pytest.mark.parametrize("scan", [connect_scan, udp_scan])
+@pytest.mark.parametrize("card, source_ip, expected", [
+    (7, None, ["karta 7", "connect"]), (None, None, ["connect"]), (7, "127.0.0.1", ["connect"]),
+])
+def test_every_probe_goes_through_the_card_of_the_neighbour(
+        monkeypatch, closed_port, scan, card, source_ip, expected):
+    """
+    Pakiety do sąsiada, który przed chwilą milczał, Windows wysyła przez bramę domyślną,
+    więc kartę trzeba wskazać każdemu gniazdu, i to przed connect(). Skutek sprawdza na
+    prawdziwym Windowsie ci/ethernet_lab.py. Przy -S kartę wyznacza podany adres.
+    """
+    calls = []
+
+    class Spy(socket.socket):
+        def connect(self, address):
+            calls.append("connect")
+            return super().connect(address)
+
+        def connect_ex(self, address):
+            calls.append("connect")
+            return super().connect_ex(address)
+
+    monkeypatch.setattr(socket, "socket", Spy)
+    monkeypatch.setattr("pynmap.scan_socket.neighbour_card", lambda _ip: card)
+    monkeypatch.setattr("pynmap.scan_socket.send_through",
+                        lambda _sock, number: calls.append(f"karta {number}"))
+    scan([Target(ip="127.0.0.1")],
+         ScanOptions(ports=[closed_port], max_retries=0, source_ip=source_ip))
+    assert calls == expected
+
+
+def test_card_is_not_chosen_for_ipv6(monkeypatch):
+    """Tablica tras, z której ją czytamy, jest tylko dla IPv4."""
+    monkeypatch.setattr("pynmap.scan_socket.neighbour_card", lambda _ip: 7)
+    scanner = ConnectScanner(ScanOptions(ports=[80]))
+    assert scanner._make_host(Target(ip="10.0.0.1")).card == 7
+    assert scanner._make_host(Target(ip="2001:db8::1", family=socket.AF_INET6)).card is None
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="dotyczy tylko Windowsa")

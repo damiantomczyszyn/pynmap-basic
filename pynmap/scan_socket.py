@@ -27,6 +27,7 @@ from .engine import (
 from .targets import Target
 from .tcpip import get_source_address
 from .timing import ScanPerformanceVars
+from .winsock import neighbour_card, send_through
 
 # Chwilowy brak zasobów po naszej stronie. Nic nie mówi o porcie.
 _NO_DESCRIPTORS = {errno.EMFILE, errno.ENFILE}
@@ -59,6 +60,12 @@ class SocketScanner(UltraScan):
             for _host, probe in list(self._pending.values()):
                 self._release(probe)
             self._selector.close()
+
+    def _make_host(self, target: Target) -> HostScanStats:
+        host = super()._make_host(target)
+        if not target.is_ipv6 and not self.opts.source_ip:
+            host.card = neighbour_card(target.ip)
+        return host
 
     def _resources_left(self) -> bool:
         return len(self._pending) < self.max_sockets
@@ -112,12 +119,15 @@ class SocketScanner(UltraScan):
         return Launch.DEFERRED
 
     def _configure_socket(self, sock: socket.socket, host: HostScanStats) -> None:
-        """--ttl, -S i -g. Rzuca OSError, gdy nie da się zająć źródła."""
+        """--ttl, karta, -S i -g. Rzuca OSError, gdy nie da się zająć źródła."""
         if self.opts.ttl:
             if host.target.is_ipv6:
                 sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_UNICAST_HOPS, self.opts.ttl)
             else:
                 sock.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, self.opts.ttl)
+
+        if host.card is not None:
+            send_through(sock, host.card)
 
         if self.opts.source_ip or self.opts.source_port:
             # wiele gniazd naraz ma wychodzić z tego samego portu źródłowego
