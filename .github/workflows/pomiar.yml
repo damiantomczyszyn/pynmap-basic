@@ -1,0 +1,19 @@
+name: Pomiar
+on:
+  push:
+    branches: ["claude/**"]
+    paths: ["ci/pomiar.py", ".github/workflows/pomiar.yml"]
+concurrency:
+  group: pomiar-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  pomiar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq nmap nftables iproute2 openssl > /dev/null
+      - run: sudo "$(which python)" ci/pomiar.py 5
