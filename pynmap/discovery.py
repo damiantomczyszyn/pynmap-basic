@@ -303,8 +303,7 @@ def ask_system_arp(targets: list[Target]) -> Callable[[], None]:
 
     Bez tego na Windowsie ginęłoby każde urządzenie, które blokuje porty 80
     i 443. Zwraca funkcję, która zbiera odpowiedzi; w międzyczasie działa
-    connect(). Brak odpowiedzi nic nie zmienia, bo sieć lokalna bez adresów
-    MAC (np. VPN) wygląda dla nas tak samo jak martwy host.
+    connect(). Brak odpowiedzi niczego nie przesądza.
     """
     neighbours = [target for target in targets if neighbour_card(target.ip) is not None]
     answers = arp_lookup_all(target.ip for target in neighbours)

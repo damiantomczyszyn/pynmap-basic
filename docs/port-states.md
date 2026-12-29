@@ -247,11 +247,19 @@ znaleźć. Dlatego pynmap:
 - trasę czyta z tablicy systemu, zamiast pytać `GetBestRoute()` albo `connect()`,
 - z Npcapem pyta przez ARP sam, jak nmap,
 - zwykłym gniazdom każe wysyłać tą kartą, za którą stoi sąsiad (`IP_UNICAST_IF`); system
-  od razu pyta wtedy o niego jeszcze raz,
+  pyta wtedy o niego jeszcze raz, zwykle od razu, a czasem po sekundzie,
 - przed każdym `SendARP` wysyła tak do sąsiada pusty datagram UDP na port 9.
 
 Linux nie ma tego problemu: trasy nie zmienia, a o milczącego sąsiada pyta przy
 każdej próbie.
+
+**Pierwsze sondy przy `-Pn`.** Dla sąsiada, którego adresu MAC jeszcze nie zna, Windows
+trzyma tylko ostatni pakiet: z ośmiu `connect()` wysłanych naraz dochodził jeden
+(zmierzone). Po wykrywaniu hostów system ten adres już zna, a przy `-Pn` pynmap
+najpierw o niego pyta. Linux przechowuje takich pakietów ponad 200 kB na sąsiada.
+
+W tunelu VPN nie ma ani adresów MAC, ani tych kłopotów, więc pynmap o nic tam nie pyta.
+`SendARP` czekałoby na odpowiedź 4 sekundy przy każdym skanie.
 
 ---
 

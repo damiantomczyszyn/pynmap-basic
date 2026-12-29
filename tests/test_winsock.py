@@ -16,14 +16,23 @@ import pytest
 
 from pynmap import winsock
 from pynmap.tcpip import get_source_address
-from pynmap.winsock import arp_lookup, best_route, neighbour_card, send_through, source_address
+from pynmap.winsock import (
+    NetworkCard,
+    arp_lookup,
+    best_route,
+    neighbour_card,
+    send_through,
+    source_address,
+)
 
-# Laptop na kablu (karta 7) i na Wi-Fi (karta 9). Na kablu ma drugi adres, w sieci,
-# z której router prowadzi do kolejnej.
+# Laptop na kablu (karta 7), na Wi-Fi (karta 9) i z VPN-em (karta 12). Na kablu ma drugi
+# adres, w sieci, z której router prowadzi do kolejnej. O karcie 13 system nic nie mówi.
 #        sieć           maska            następny skok  karta  typ  metryka
 ROUTES = """
          0.0.0.0        0.0.0.0          192.168.2.1    9      4    55
          0.0.0.0        0.0.0.0          192.168.1.1    7      4    35
+         10.6.0.0       255.255.0.0      10.6.0.2       13     3    5
+         10.7.0.0       255.255.0.0      10.7.0.2       12     3    5
          10.8.0.0       255.255.0.0      10.8.0.2       7      3    291
          10.9.0.0       255.255.0.0      10.8.0.1       7      4    36
          127.0.0.0      255.0.0.0        127.0.0.1      1      3    331
@@ -34,10 +43,14 @@ ROUTES = """
 """
 ADDRESSES = """
          192.168.1.5    7  255.255.255.0
+         10.6.0.2       13 255.255.0.0
+         10.7.0.2       12 255.255.0.0
          10.8.0.2       7  255.255.0.0
          192.168.2.5    9  255.255.255.0
          127.0.0.1      1  255.0.0.0
 """
+CARDS = {number: NetworkCard(name, "{…}", kind, mac) for number, name, kind, mac in (
+    (7, "kabel", 6, b"\2laptp"), (9, "Wi-Fi", 71, b"\2lapwi"), (12, "VPN", 53, b""))}
 
 
 class Iphlpapi:
@@ -88,6 +101,7 @@ def system(monkeypatch):
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(ctypes, "windll", SimpleNamespace(iphlpapi=fake), raising=False)
     monkeypatch.setattr(winsock, "time", SimpleNamespace(monotonic=lambda: fake.now))
+    monkeypatch.setattr(winsock, "network_card", CARDS.get)
     yield fake
     winsock._routes.cache_clear()
     winsock._own_addresses.cache_clear()
@@ -194,6 +208,7 @@ def test_nobody_answers(events, ip):
     ("203.0.113.9", None), ("10.9.3.4", None),                       # za routerem
     ("192.168.1.5", None), ("10.8.0.2", None), ("127.0.0.5", None),  # my sami
     ("fe80::1", None),                                               # tablica tras jest dla IPv4
+    ("10.7.3.4", None), ("10.6.3.4", 13),                            # w tunelu nie ma ARP
 ])
 def test_only_neighbours_need_a_chosen_card(system, ip, card):
     """

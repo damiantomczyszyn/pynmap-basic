@@ -228,13 +228,17 @@ def neighbour_card(ip: str) -> int | None:
     """
     Numer karty, za którą stoi sąsiad; None dla celów za routerem, dla IPv6, dla nas
     samych i poza Windowsem.
+
+    Także dla celów w tunelu (VPN), bo nie ma w nim adresów MAC, a SendARP() czekałoby
+    na nie za każdym razem 4 sekundy (zmierzone).
     """
     if ":" in ip or ip.startswith("127."):
         return None
     route = best_route(ip)
     if route is None or not route.direct or source_address(ip) == ip:
         return None
-    return route.card
+    card = network_card(route.card)
+    return None if card and not card.is_ethernet else route.card
 
 
 def send_through(sock: socket.socket, card: int) -> None:

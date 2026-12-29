@@ -247,7 +247,7 @@ ROUTE = [*ROUTERS, HOST]
 # Zapora Windows zatrzymuje odmowy ICMP, a Npcap nie podsłucha ich w tunelu
 REFUSED, UNREACHABLE = ("open|filtered",) * 2 if WINDOWS else ("closed", "filtered")
 SCENARIOS = {
-    # Drugi nie istnieje. Windows pyta o oba przez ARP, którego w tunelu nie ma
+    # Drugi nie istnieje. O tym, że w tunelu nie ma ARP, Windows ma wiedzieć bez pytania
     f"-sn --traceroute {HOST} {NOWHERE}": {HOST: ({}, ROUTE, None)},
     f"-p 22,80 --traceroute {HOST}": {HOST: ({"22": "closed", "80": "open"}, ROUTE, None)},
     f"-sn --traceroute {HOST} {NO_PING}": {
@@ -267,12 +267,14 @@ def main() -> int:
 
     def check(scenario: tuple[str, bool]) -> bool:
         arguments, privileged = scenario
+        started = time.perf_counter()
         try:
             found: object = scan(arguments, privileged)
         except (RuntimeError, KeyError, ValueError) as exc:
             found = exc
         right = found == SCENARIOS[arguments]
         print(f"  {'zgadza się' if right else 'NIEPRAWDA '}  "
+              f"{time.perf_counter() - started:4.1f} s  "
               f"{'root          ' if privileged else 'bez uprawnień '}  {arguments}"
               + ("" if right else f"\n      jest: {found}\n      ma być: {SCENARIOS[arguments]}"))
         return right
