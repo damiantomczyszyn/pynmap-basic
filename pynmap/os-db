@@ -33,7 +33,7 @@ IE(R=50%DFI=20%T=5%TG=5%CD=25)
 
 Fingerprint Linux 2.6.24 - 2.6.28
 Class Linux | Linux | 2.6.X | general purpose
-CPE cpe:/o:linux:linux_kernel:2.6 auto
+CPE cpe:/o:linux:linux_kernel:2.6
 SEQ(SP=A8-D3|E8-10C%GCD=1-6%ISR=B6-DA|F6-113%TI=Z%CI=Z%II=I|RI%TS=7|8|A)
 OPS(O1=M[4D8-FFFF]ST11NW[1-7]%O2=M[4D8-FFFF]ST11NW[1-7]%O3=M[4D8-FFFF]NNT11NW[1-7]%O4=M[4D8-FFFF]ST11NW[1-7]%O5=M[4D8-FFFF]ST11NW[1-7]%O6=M[4D8-FFFF]ST11)
 WIN(W1=1330-16A0|45E8%W2=1330-16A0|45E8%W3=1330-16A0|45E8%W4=1330-16A0|45E8%W5=1330-16A0|45E8%W6=1330-16A0|45E8)
@@ -50,7 +50,7 @@ IE(R=Y|N%DFI=N%T=3B-45%TG=40%CD=S)
 
 Fingerprint Linux 2.6.32 - 2.6.35
 Class Linux | Linux | 2.6.X | general purpose
-CPE cpe:/o:linux:linux_kernel:2.6 auto
+CPE cpe:/o:linux:linux_kernel:2.6
 SEQ(SP=A8-D3|E8-10C%GCD=1-6%ISR=B6-DA|F6-113%TI=Z%CI=Z%II=I|RI%TS=7|8|A)
 OPS(O1=M[4D8-FFFF]ST11NW[1-7]%O2=M[4D8-FFFF]ST11NW[1-7]%O3=M[4D8-FFFF]NNT11NW[1-7]%O4=M[4D8-FFFF]ST11NW[1-7]%O5=M[4D8-FFFF]ST11NW[1-7]%O6=M[4D8-FFFF]ST11)
 WIN(W1=1330-16A0|45E8%W2=1330-16A0|45E8%W3=1330-16A0|45E8%W4=1330-16A0|45E8%W5=1330-16A0|45E8%W6=1330-16A0|45E8)
@@ -67,9 +67,9 @@ IE(R=Y|N%DFI=N%T=3B-45%TG=40%CD=S)
 
 Fingerprint Linux 2.6.38 - 3.1
 Class Linux | Linux | 2.6.X | general purpose
-CPE cpe:/o:linux:linux_kernel:2.6 auto
+CPE cpe:/o:linux:linux_kernel:2.6
 Class Linux | Linux | 3.X | general purpose
-CPE cpe:/o:linux:linux_kernel:3 auto
+CPE cpe:/o:linux:linux_kernel:3
 SEQ(SP=A8-D3|E8-10C%GCD=1-6%ISR=B6-DA|F6-113%TI=Z%CI=Z%II=I|RI%TS=7|8|A)
 OPS(O1=M[4D8-FFFF]ST11NW[1-7]%O2=M[4D8-FFFF]ST11NW[1-7]%O3=M[4D8-FFFF]NNT11NW[1-7]%O4=M[4D8-FFFF]ST11NW[1-7]%O5=M[4D8-FFFF]ST11NW[1-7]%O6=M[4D8-FFFF]ST11)
 WIN(W1=2FF8-3890|45E8%W2=2FF8-3890|45E8%W3=2FF8-3890|45E8%W4=2FF8-3890|45E8%W5=2FF8-3890|45E8%W6=2FF8-3890|45E8)
@@ -86,7 +86,7 @@ IE(R=Y|N%DFI=N%T=3B-45%TG=40%CD=S)
 
 Fingerprint Linux 3.2 - 3.8
 Class Linux | Linux | 3.X | general purpose
-CPE cpe:/o:linux:linux_kernel:3 auto
+CPE cpe:/o:linux:linux_kernel:3
 SEQ(SP=E8-10C%GCD=1-6%ISR=F6-113%TI=Z%CI=I|Z%II=I|RI%TS=7|8|A)
 OPS(O1=M[4D8-FFFF]ST11NW[1-7]%O2=M[4D8-FFFF]ST11NW[1-7]%O3=M[4D8-FFFF]NNT11NW[1-7]%O4=M[4D8-FFFF]ST11NW[1-7]%O5=M[4D8-FFFF]ST11NW[1-7]%O6=M[4D8-FFFF]ST11)
 WIN(W1=2FF8-3890|45E8%W2=2FF8-3890|45E8%W3=2FF8-3890|45E8%W4=2FF8-3890|45E8%W5=2FF8-3890|45E8%W6=2FF8-3890|45E8)
@@ -103,9 +103,9 @@ IE(R=Y|N%DFI=N%T=3B-45%TG=40%CD=S)
 
 Fingerprint Linux 3.11 - 4.17
 Class Linux | Linux | 3.X | general purpose
-CPE cpe:/o:linux:linux_kernel:3 auto
+CPE cpe:/o:linux:linux_kernel:3
 Class Linux | Linux | 4.X | general purpose
-CPE cpe:/o:linux:linux_kernel:4 auto
+CPE cpe:/o:linux:linux_kernel:4
 SEQ(SP=E8-10C%GCD=1-6%ISR=F6-113%TI=Z%CI=I|RI%II=I|RI%TS=7|8|A)
 OPS(O1=M[4D8-FFFF]ST11NW[1-7]%O2=M[4D8-FFFF]ST11NW[1-7]%O3=M[4D8-FFFF]NNT11NW[1-7]%O4=M[4D8-FFFF]ST11NW[1-7]%O5=M[4D8-FFFF]ST11NW[1-7]%O6=M[4D8-FFFF]ST11)
 WIN(W1=5FF0-7120%W2=5FF0-7120%W3=5FF0-7120%W4=5FF0-7120%W5=5FF0-7120%W6=5FF0-7120)
@@ -122,7 +122,7 @@ IE(R=Y|N%DFI=N%T=3B-45%TG=40%CD=S)
 
 Fingerprint Linux 4.9 - 4.19
 Class Linux | Linux | 4.X | general purpose
-CPE cpe:/o:linux:linux_kernel:4 auto
+CPE cpe:/o:linux:linux_kernel:4
 SEQ(SP=E8-10C%GCD=1-6%ISR=F6-113%TI=Z%CI=Z%II=I|RI%TS=7|8|A)
 OPS(O1=M[4D8-FFFF]ST11NW[1-7]%O2=M[4D8-FFFF]ST11NW[1-7]%O3=M[4D8-FFFF]NNT11NW[1-7]%O4=M[4D8-FFFF]ST11NW[1-7]%O5=M[4D8-FFFF]ST11NW[1-7]%O6=M[4D8-FFFF]ST11)
 WIN(W1=5FF0-7120%W2=5FF0-7120%W3=5FF0-7120%W4=5FF0-7120%W5=5FF0-7120%W6=5FF0-7120)
@@ -139,11 +139,11 @@ IE(R=Y|N%DFI=N%T=3B-45%TG=40%CD=S)
 
 Fingerprint Linux 4.19 - 6.15 (or newer with less than 2 GB of RAM)
 Class Linux | Linux | 4.X | general purpose
-CPE cpe:/o:linux:linux_kernel:4 auto
+CPE cpe:/o:linux:linux_kernel:4
 Class Linux | Linux | 5.X | general purpose
-CPE cpe:/o:linux:linux_kernel:5 auto
+CPE cpe:/o:linux:linux_kernel:5
 Class Linux | Linux | 6.X | general purpose
-CPE cpe:/o:linux:linux_kernel:6 auto
+CPE cpe:/o:linux:linux_kernel:6
 SEQ(SP=E8-10C%GCD=1-6%ISR=F6-113%TI=Z%CI=Z%II=I|RI%TS=A|1F-23)
 OPS(O1=M[4D8-FFFF]ST11NW[1-7]%O2=M[4D8-FFFF]ST11NW[1-7]%O3=M[4D8-FFFF]NNT11NW[1-7]%O4=M[4D8-FFFF]ST11NW[1-7]%O5=M[4D8-FFFF]ST11NW[1-7]%O6=M[4D8-FFFF]ST11)
 WIN(W1=7C00-8200|F400-FFFF%W2=7C00-8200|F400-FFFF%W3=7C00-8200|F400-FFFF%W4=7C00-8200|F400-FFFF%W5=7C00-8200|F400-FFFF%W6=7C00-8200|F400-FFFF)
@@ -160,9 +160,9 @@ IE(R=Y|N%DFI=N%T=3B-45%TG=40%CD=S)
 
 Fingerprint Linux 6.16 - 7.4
 Class Linux | Linux | 6.X | general purpose
-CPE cpe:/o:linux:linux_kernel:6 auto
+CPE cpe:/o:linux:linux_kernel:6
 Class Linux | Linux | 7.X | general purpose
-CPE cpe:/o:linux:linux_kernel:7 auto
+CPE cpe:/o:linux:linux_kernel:7
 SEQ(SP=E8-10C%GCD=1-6%ISR=F6-113%TI=Z%CI=Z%II=I|RI%TS=A|1F-23)
 OPS(O1=M[4D8-FFFF]ST11NW[8-A]%O2=M[4D8-FFFF]ST11NW[8-A]%O3=M[4D8-FFFF]NNT11NW[8-A]%O4=M[4D8-FFFF]ST11NW[8-A]%O5=M[4D8-FFFF]ST11NW[8-A]%O6=M[4D8-FFFF]ST11)
 WIN(W1=7C00-8200|F400-FFFF%W2=7C00-8200|F400-FFFF%W3=7C00-8200|F400-FFFF%W4=7C00-8200|F400-FFFF%W5=7C00-8200|F400-FFFF%W6=7C00-8200|F400-FFFF)
@@ -232,12 +232,35 @@ T7(R=Y|N%DF=Y%T=7B-85%TG=80%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
 U1(R=Y|N%DF=N%T=7B-85%TG=80%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
 IE(R=Y|N%DFI=N%T=7B-85%TG=80%CD=Z)
 
+# macOS 15.8 i 26.7 (między nimi nie było innych), zmierzone w CI programem ci/own_stack.py.
+# W trybie niewidocznym nie odpowiadają zamknięte porty, UDP ani ping. iPhone i iPad mają to
+# samo jądro, więc mogą wyglądać tak samo, ale tego nie sprawdziliśmy.
+
+Fingerprint Apple macOS 15 or 26
+Class Apple | macOS | 15.X | general purpose
+CPE cpe:/o:apple:macos:15
+Class Apple | macOS | 26.X | general purpose
+CPE cpe:/o:apple:macos:26
+SEQ(SP=E8-10C%GCD=1-6%ISR=F6-113%TI=Z%CI=RD|RI%II=RI%TS=1F-24)
+OPS(O1=M[4D8-FFFF]NW6NNT11SLL%O2=M[4D8-FFFF]NW6NNT11SLL%O3=M[4D8-FFFF]NW6NNT11%O4=M[4D8-FFFF]NW6NNT11SLL%O5=M[4D8-FFFF]NW6NNT11SLL%O6=M[4D8-FFFF]NNT11SLL)
+WIN(W1=FFFF%W2=FFFF%W3=FFFF%W4=FFFF%W5=FFFF%W6=FFFF)
+ECN(R=Y%DF=Y%T=3B-45%TG=40%W=FFFF%O=M[4D8-FFFF]NW6SLL%CC=Y%Q=)
+T1(R=Y%DF=Y%T=3B-45%TG=40%S=O%A=S+%F=AS%RD=0%Q=)
+T2(R=N)
+T3(R=N)
+T4(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
+T5(R=Y|N%DF=N%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+T6(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
+T7(R=Y|N%DF=N%T=3B-45%TG=40%W=0%S=Z%A=S%F=AR%O=%RD=0%Q=)
+U1(R=Y|N%DF=N%T=3B-45%TG=40%IPL=38%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=0%RUD=G)
+IE(R=Y|N%DFI=S%T=3B-45%TG=40%CD=S)
+
 # FreeBSD 14.5 i 15.2, zmierzone w maszynach wirtualnych. Na wersję wskazuje skala okna
 # (NW...), bo większa domyślna wartość kern.ipc.maxsockbuf ją zwiększa.
 
 Fingerprint FreeBSD 14.X
 Class FreeBSD | FreeBSD | 14.X | general purpose
-CPE cpe:/o:freebsd:freebsd:14 auto
+CPE cpe:/o:freebsd:freebsd:14
 SEQ(SP=E8-10C%GCD=1-6%ISR=F6-113%TI=Z%CI=Z%II=I%TS=1F-23)
 OPS(O1=M[4D8-FFFF]NW6ST11%O2=M[4D8-FFFF]NW6ST11%O3=M[4D8-FFFF]NW6NNT11%O4=M[4D8-FFFF]NW6ST11%O5=M[4D8-FFFF]NW6ST11%O6=M[4D8-FFFF]ST11)
 WIN(W1=FFFF%W2=FFFF%W3=FFFF%W4=FFFF%W5=FFFF%W6=FFFF)
@@ -254,7 +277,7 @@ IE(R=Y|N%DFI=N%T=3B-45%TG=40%CD=S)
 
 Fingerprint FreeBSD 15.X
 Class FreeBSD | FreeBSD | 15.X | general purpose
-CPE cpe:/o:freebsd:freebsd:15 auto
+CPE cpe:/o:freebsd:freebsd:15
 SEQ(SP=E8-10C%GCD=1-6%ISR=F6-113%TI=Z%CI=Z%II=I%TS=1F-23)
 OPS(O1=M[4D8-FFFF]NW8ST11%O2=M[4D8-FFFF]NW8ST11%O3=M[4D8-FFFF]NW8NNT11%O4=M[4D8-FFFF]NW8ST11%O5=M[4D8-FFFF]NW8ST11%O6=M[4D8-FFFF]ST11)
 WIN(W1=FFFF%W2=FFFF%W3=FFFF%W4=FFFF%W5=FFFF%W6=FFFF)

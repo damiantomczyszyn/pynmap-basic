@@ -32,6 +32,10 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 
+import impostor_host
+
+from pynmap.os_db import TestLine, generalised, satisfies
+
 ROOT = Path(__file__).resolve().parent.parent
 NMAP_DATA = Path("/usr/share/nmap")
 
@@ -57,7 +61,8 @@ ROUTES = (                              # kto, do jakiej sieci (None: wszędzie)
     ("r3", None, "82.1"), ("r4", None, "84.1"), ("lan3", None, "83.1"), ("lan4", None, "85.1"),
 )
 MORE_ADDRESSES = (("lan3", "83.3"), ("lan3", "83.4"), ("lan3", "83.5"), ("lan4", "85.3"))
-HOSTS = ("lab", "lim", "srv", "skr", *(right for _left, _net, right in CABLES))
+HOSTS = ("lab", "lim", "srv", "skr", *(right for _left, _net, right in CABLES),
+         *(f"stado{net}" for net in impostor_host.HERDS))
 HAS_IPV6 = Path("/proc/net/if_inet6").exists()
 SILENT_HOSTS = """
 table inet lab {
@@ -313,6 +318,11 @@ def lab(directory: Path):
         add_host("skr")
         cable("", 95, "skr")
         serve("skr", str(ROOT / "ci/script_host.py"), str(certificate), SCRIPT_HOST)
+        for net in impostor_host.HERDS:
+            add_host(f"stado{net}")
+            cable("", net, f"stado{net}")
+            sh("ip", "route", "add", f"198.19.{net}.0/24", "via", impostor_host.router(net))
+            serve(f"stado{net}", str(ROOT / "ci/impostor_host.py"), "pynmap-my", str(net))
         for server in servers:
             server.stdout.readline()
         yield
@@ -337,6 +347,14 @@ def nmap_without_scripts(directory: Path) -> Path:
         if path.name != "scripts":
             (copy / path.name).symlink_to(path)
     return copy
+
+
+def os_database(directory: Path) -> Path:
+    """Katalog danych nmapa z wymyśloną bazą odcisków; resztę plików znajdzie w swoim."""
+    data = directory / "systems"
+    data.mkdir()
+    (data / "nmap-os-db").write_text(impostor_host.database(), encoding="utf-8")
+    return data
 
 
 def remove_lab() -> None:
@@ -433,6 +451,55 @@ def trace_lines(output: str) -> dict:
     return lines
 
 
+SYSTEM_LINES = re.compile(
+    "Warning: OSScan|OS fingerprint not ideal|Device type|Running|OS CPE|Too many|OS details"
+    "|Aggressive OS guesses|No (exact )?OS matches|Network Distance|IP ID Sequence")
+
+
+def systems(path: Path, screen: str) -> dict:
+    """Wszystko, co -O mówi o każdym hoście, w XML-u i na ekranie."""
+    sections = dict(re.findall(r"scan report for (\S+)\n(.*?)(?=\n\S+ scan report for |\Z)", screen, re.S))
+    result = {}
+    for host in ET.parse(path).getroot().findall("host"):
+        address = next(a.get("addr") for a in host.findall("address") if "ip" in a.get("addrtype"))
+        printed = [line for line in sections.get(address, "").splitlines() if SYSTEM_LINES.match(line)]
+        result[address] = {
+            "odcisk": _fingerprint(host.find("os/osfingerprint")),
+            "porty": [port.attrib for port in host.iterfind("os/portused") if port.get("proto") == "tcp"],
+            "dopasowania": [(match.get("name"), match.get("accuracy"), match.get("line"),
+                             [(kind.attrib, [cpe.text for cpe in kind]) for kind in match])
+                            for match in host.iterfind("os/osmatch")],
+            "liczniki": {name: (host.find(name).attrib.get(what) if host.find(name) is not None else None)
+                         for name, what in (("distance", "value"), ("ipidsequence", "class"),
+                                            ("tcptssequence", "class"))},
+            # Z powodów złych warunków nmap podaje tylko pierwszy, a o wpisy prosi na nmap.org
+            "ekran": [re.sub(r"(because: [^;]*);.*|(OS matches for host)(?: \(If|\. Je).*", r"\1\2", line)
+                      for line in printed],
+        }
+    return result
+
+
+def _fingerprint(element: ET.Element | None) -> dict:
+    """{linia: {test: wartość}}; bez SCAN, w którym jest wersja programu i losowy port."""
+    if element is None:
+        return {}
+    text = re.sub(r"\n(OS:)?", "", element.get("fingerprint")).removeprefix("OS:")
+    lines = map(TestLine, re.findall(r"\w+\([^()]*\)", text))
+    return {line.name: dict(line.tests) for line in lines if line.name != "SCAN"}
+
+
+def forgive_random_numbers(nmap: dict, pynmap: dict) -> None:
+    """SP, GCD i ISR zależą też od chwili wysłania sond, więc wystarczy, że są blisko siebie."""
+    for address in nmap.keys() & pynmap.keys():
+        theirs, ours = (report[address]["odcisk"].get("SEQ") for report in (nmap, pynmap))
+        if theirs and ours:
+            if address == TARGET:            # Linux zwiększa ten licznik o losową liczbę
+                theirs.pop("II", None), ours.pop("II", None)
+            expected = TestLine(generalised([("SEQ", theirs)])[0])
+            ours.update((test, theirs[test]) for test, expression in expected.tests
+                        if satisfies(ours.get(test, ""), expression))
+
+
 def _route(trace: ET.Element | None, is_ipv6: bool) -> dict:
     if trace is None:
         return {}
@@ -507,6 +574,9 @@ class Scenario:
         if self.what == "services":            # obaj dostają tę samą bazę wzorców
             programs[0] += ["--datadir", str(directory / "nmap")]
             programs[1] += ["--versiondb", str(NMAP_DATA / "nmap-service-probes")]
+        elif self.what == "systems":
+            programs[0] += ["--datadir", str(directory / "systems")]
+            programs[1] += ["--osdb", str(directory / "systems/nmap-os-db")]
         for program in programs:
             time.sleep(self.pause_s if times else 0)
             path = directory / f"{self.name}-{len(times)}.xml".replace(" ", "_")
@@ -525,9 +595,12 @@ class Scenario:
             if problem:
                 return [f"{program[0]}: {problem}"], *[*times, 0.0][:2]
             reports.append(trace_lines(done.stdout + done.stderr) if self.what == "trace"
+                           else systems(path, done.stdout) if self.what == "systems"
                            else read_report(path, self.what))
         if self.what == "scripts":
             forget_extra_data(*reports)
+        elif self.what == "systems":
+            forgive_random_numbers(*reports)
         problems = differences(*reports)
         if problems:      # np. "Skipping 198.18.99.2 (...)", czego w XML-u nie widać
             problems += [f"pynmap: {line}" for line in (done.stdout + done.stderr).splitlines()
@@ -577,6 +650,11 @@ UDP_SCRIPTS = "snmp-sysdescr,dns-recursion,nbstat,dns-service-discovery,upnp-inf
 NEWER_FORMAT = {"ssl-cert", "smb2-security-mode", "dns-service-discovery", "upnp-info"}
 SCRIPT_PORTS = "21,22,25,80,143,443,445,1883,5900,6379,8000,8008,8080"
 SCRIPT_ARGS = "mqtt-subscribe.listen-msgs=1,banner.timeout=2s"
+
+# Stada z impostor_host.py. Każdy scenariusz ma własne i na osobnym kablu, bo nmap, który
+# słyszy pakiety innego nmapa, gubi rytm i ponawia sondy.
+HERD = [impostor_host.targets(net) for net in impostor_host.HERDS]
+ONE_TRY = "-O -vv --max-os-tries 1"
 
 SCENARIOS = [
     Scenario("syn", f"-sS {WIDE}"),
@@ -652,6 +730,14 @@ SCENARIOS = [
     Scenario("trasa donikąd", "-sn -Pn --traceroute 198.18.83.4-5", "route"),
     Scenario("trasy do routerów", f"-sn --traceroute 198.18.80-82.1-2 {TARGET} 127.0.0.1",
              "route"),
+    Scenario("systemy", f"{ONE_TRY} -p 22,81 {HERD[0]}", "systems"),
+    Scenario("systemy bez portu zamkniętego", f"{ONE_TRY} -p 22 {HERD[1]}", "systems"),
+    Scenario("systemy bez portu otwartego", f"{ONE_TRY} -p 81 {HERD[2]}", "systems"),
+    Scenario("systemy, zgadywanie", f"-O --osscan-guess -p 22,81 {HERD[3]}", "systems"),
+    Scenario("systemy, tylko pewne", f"-O --osscan-limit -p 22 {HERD[4]}", "systems"),
+    Scenario("systemy connect", f"-sT {ONE_TRY} -p 22,81 {HERD[5]}", "systems"),
+    Scenario("systemy spoza bazy", f"-O --osscan-guess --max-os-tries 3 -p 22,81 {HERD[6]}", "systems"),
+    Scenario("prawdziwy system", f"{ONE_TRY} -p 22,50 {TARGET}", "systems"),
     Scenario("lista celów", f"-sL {NETWORK}/28 198.18.98-99.7,30-32 --exclude {NETWORK}/30",
              "targets"),
     Scenario("porty domyślne", "-sS 127.0.0.1", "scanned"),
@@ -686,6 +772,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp, lab(Path(tmp)), \
             concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         nmap_without_scripts(Path(tmp))
+        os_database(Path(tmp))
         jobs = {s: pool.submit(s.run, Path(tmp)) for s in scenarios}
         for scenario, job in jobs.items():
             problems, nmap_s, pynmap_s = job.result()

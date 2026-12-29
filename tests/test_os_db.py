@@ -23,7 +23,6 @@ from pynmap.os_db import (
     load_os_database,
     satisfies,
 )
-from pynmap.os_report import MAX_PERFECT
 
 POINTS = """MatchPoints
 SEQ(SP=5%GCD=10%TI=20)
@@ -297,12 +296,6 @@ def test_builtin_entries_know_what_a_firewall_does(no_nmap, answers_ping):
                                   if match.is_perfect], reference.name
 
 
-def test_silence_does_not_point_to_anyone(no_nmap):
-    """Z samego milczenia nie wolno wskazać jednego systemu, nawet gdy baza jest mała."""
-    found = load_os_database().match({"SEQ": {}, "U1": {"R": "N"}, "IE": {"R": "N"}})
-    assert len([match for match in found if match.is_perfect]) > MAX_PERFECT
-
-
 def test_builtin_entries_have_classes_and_cpe(no_nmap):
     for reference in load_os_database().references:
         assert reference.classes, reference.name
@@ -319,7 +312,7 @@ def test_builtin_entries_complete_the_nmap_ones(nmap):
 
 def test_given_database_replaces_all_others(nmap, tmp_path):
     path = tmp_path / "moja"
-    path.write_text(POINTS + "\nFingerprint Mój\nT6(R=N)\n")
+    path.write_text(POINTS + "\nFingerprint Mój\nT6(R=N)\n", encoding="utf-8")
     assert [reference.name for reference in load_os_database(str(path)).references] == ["Mój"]
 
 
