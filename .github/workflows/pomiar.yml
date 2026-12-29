@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, windows-2025, windows-11-arm, macos-15, macos-26]
+        os: [macos-14, macos-15, macos-26, macos-15-intel, macos-26-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -19,74 +19,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: macOS
-        if: runner.os == 'macOS'
-        run: |
+      - run: |
           sw_vers
           fw=/usr/libexec/ApplicationFirewall/socketfilterfw
-          $fw --getglobalstate; $fw --getstealthmode; $fw --getblockall; $fw --getallowsigned
-          sudo pfctl -s info 2>/dev/null | head -3; sudo pfctl -s rules 2>/dev/null | head
-          sysctl net.inet.ip.check_interface net.inet.ip.forwarding || true
           (sudo tcpdump -n -l -i any host 198.18.0.1 > tcpdump.log 2>&1 &)
           sleep 3
           sudo "$(which python)" ci/own_stack.py || true
-          sleep 1; echo "=== tcpdump"; head -60 tcpdump.log
-          sudo $fw --setstealthmode off; sudo $fw --setblockall off; sudo $fw --setglobalstate off
-          echo "=== bez zapory"
+          sleep 1; echo "=== tcpdump"; head -50 tcpdump.log
+          sudo $fw --setglobalstate on; sudo $fw --setstealthmode on
+          echo "=== zapora i tryb niewidoczny"
           sudo "$(which python)" ci/own_stack.py || true
-      - name: Windows
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          cd "$RUNNER_TEMP"
-          curl -fsSL --retry 5 --retry-all-errors -O https://www.wintun.net/builds/wintun-0.14.1.zip
-          echo "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51 *wintun-0.14.1.zip" | sha256sum -c
-          python -m zipfile -e wintun-0.14.1.zip .
-          arch=amd64; [ "${{ runner.arch }}" = ARM64 ] && arch=arm64
-          export WINTUN_DLL="$RUNNER_TEMP\\wintun\\bin\\$arch\\wintun.dll"
-          cd "$GITHUB_WORKSPACE"
-          echo "=== zapora wlaczona, python przepuszczony"
-          powershell -NoProfile -Command "New-NetFirewallRule -DisplayName pynmap -Direction Inbound -Action Allow -Program (Get-Command python).Source | Format-List DisplayName, Enabled, Action"
-          python ci/own_stack.py || true
-          echo "=== i jeszcze ping"
-          powershell -NoProfile -Command "New-NetFirewallRule -DisplayName pynmap2 -Direction Inbound -Action Allow -Protocol ICMPv4 -IcmpType 8 | Format-List DisplayName, Enabled, Action"
-          python ci/own_stack.py || true
-  freebsd:
-    strategy:
-      fail-fast: false
-      matrix:
-        major: ["13", "14", "15"]
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - name: Obraz z freebsd.org
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-x86 dnsmasq-base xz-utils genisoimage > /dev/null 2>&1
-          for root in https://download.freebsd.org/releases/VM-IMAGES http://ftp-archive.freebsd.org/pub/FreeBSD-Archive/old-releases/VM-IMAGES; do
-            echo "$root: $(curl -fsSL "$root/" | grep -oE '[0-9]+\.[0-9]+-RELEASE' | sort -uV | tr '\n' ' ')"
-            version=$(curl -fsSL "$root/" | grep -oE '${{ matrix.major }}\.[0-9]+-RELEASE' | sort -uV | tail -1)
-            [ -n "$version" ] && break
-          done
-          dir="$root/$version/amd64/Latest"
-          files=$(curl -fsSL "$dir/" | grep -oE 'FreeBSD-[^"<> ]*\.raw\.xz' | sort -u); echo "$files"
-          file=$(echo "$files" | grep -E 'CLOUDINIT.*ufs' | head -1); [ -n "$file" ] || file=$(echo "$files" | grep -E 'CLOUDINIT' | head -1)
-          [ -n "$file" ] || file=$(echo "$files" | grep -vE 'zfs|CI' | head -1)
-          echo "biore $file"; curl -fsSL --retry 3 -o obraz.xz "$dir/$file"; xz -d < obraz.xz > obraz.raw; rm obraz.xz; ls -la obraz.raw
-      - name: Pomiar
-        run: |
-          sudo ip tuntap add mode tap name tap0; sudo ip addr add 10.79.0.1/24 dev tap0; sudo ip link set tap0 up
-          sudo dnsmasq --interface=tap0 --bind-interfaces --except-interface=lo --port=0 --dhcp-range=10.79.0.2,10.79.0.2,1h --log-dhcp --log-facility="$PWD/dhcp.log"
-          mkdir -p dane; printf 'instance-id: pomiar\nlocal-hostname: pomiar\n' > dane/meta-data
-          printf '#cloud-config\nruncmd:\n  - service sshd onestart\n' > dane/user-data
-          genisoimage -quiet -o dane.iso -V cidata -r -J dane; ls -la dane.iso /dev/kvm
-          sudo qemu-system-x86_64 -enable-kvm -cpu host -m 1024 -smp 2 -display none -serial file:konsola.log -monitor unix:monitor,server,nowait \
-            -drive file=obraz.raw,format=raw,if=virtio -cdrom dane.iso -netdev tap,id=n,ifname=tap0,script=no,downscript=no -device virtio-net-pci,netdev=n &
-          for i in $(seq 100); do ping -c1 -W1 10.79.0.2 > /dev/null 2>&1 && break; sleep 2; done
-          sleep 25
-          sudo tail -c 2500 konsola.log; sudo tail -8 dhcp.log || true
-          sudo "$(which python)" -m pynmap -n -Pn -T4 -p 21,22,23,25,80,111,443 10.79.0.2
-          sudo "$(which python)" -m pynmap -n -Pn -p 21,22,23,25,80 -O -vv --osscan-guess --osdb pynmap/os-db 10.79.0.2

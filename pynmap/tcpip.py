@@ -25,11 +25,6 @@ TCP_HEADER_LEN = 20
 UDP_HEADER_LEN = 8
 ICMP_HEADER_LEN = 8
 
-# Linux oczekuje total_length w kolejności sieciowej przy IP_HDRINCL,
-# klasyczne BSD (i macOS) — w kolejności hosta. Stąd ten przełącznik.
-_BSD_LENGTH_QUIRK = os.uname().sysname in ("Darwin", "FreeBSD", "OpenBSD", "NetBSD") \
-    if hasattr(os, "uname") else False
-
 
 # ---------------------------------------------------------------------------
 # Suma kontrolna (RFC 1071) — odpowiednik ip_checksum() z libnetutil
@@ -83,13 +78,11 @@ def build_ip_header(
         ip_id = int.from_bytes(os.urandom(2), "big")
     frag_off = 0x4000 if df else 0  # bit DF
 
-    length_field = socket.htons(total_length) if _BSD_LENGTH_QUIRK else total_length
-
     header = struct.pack(
         "!BBHHHBBH4s4s",
         version_ihl,
         tos,
-        length_field,
+        total_length,
         ip_id,
         frag_off,
         ttl,

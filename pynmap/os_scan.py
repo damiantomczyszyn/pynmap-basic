@@ -247,7 +247,7 @@ class _Scanner:
             if not hosts:
                 return
             self._sleep(pause_until)
-            self._try(hosts, self._first_port + number * SOURCE_PORTS)
+            self._try(hosts, number)
             hosts = [host for host in hosts if self._judge(host)]
 
     def _needs_another(self, host: _Host, tries: int) -> bool:
@@ -261,7 +261,8 @@ class _Scanner:
 
     # -- jedna próba --------------------------------------------------------------
 
-    def _try(self, hosts: list[_Host], first_port: int) -> None:
+    def _try(self, hosts: list[_Host], number: int) -> None:
+        first_port = self._first_port + number * SOURCE_PORTS
         waiting = deque(hosts)
         active: dict[str, _Host] = {}                # adres -> host
         while True:
@@ -282,9 +283,10 @@ class _Scanner:
                 return
             wake_at = min((host.wake_at for host in active.values()), default=now)
             self._receive(active, min(wake_at - clock(), CHECK_EVERY_S))
-            if self._opts.on_progress:
-                self._opts.on_progress(
-                    lambda: sum(host.completion() for host in hosts) / len(hosts))
+            if self._opts.on_progress:       # liczymy, jakby miały być potrzebne wszystkie próby
+                self._opts.on_progress(lambda: (
+                    number + sum(host.completion() for host in hosts) / len(hosts)
+                ) / self._options.max_tries)
 
     def _send(self, host: _Host, now: float) -> None:
         name = host.next_probe(now)

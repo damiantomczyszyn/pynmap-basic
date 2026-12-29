@@ -67,18 +67,11 @@ def test_ip_header_length_and_roundtrip():
     assert ip.version == 4
     assert ip.ihl == 5
     assert ip.header_len == 20
+    assert ip.total_length == 40
     assert ip.src == "10.0.0.1"
     assert ip.dst == "10.0.0.2"
     assert ip.ttl == 64
     assert ip.proto == socket.IPPROTO_TCP
-
-
-@pytest.mark.parametrize("bsd, byte_order", [(False, "!H"), (True, "=H")])
-def test_total_length_is_written_the_way_the_kernel_expects(monkeypatch, bsd, byte_order):
-    """macOS i BSD chcą tego pola w kolejności bajtów maszyny, a nie sieciowej."""
-    monkeypatch.setattr("pynmap.tcpip._BSD_LENGTH_QUIRK", bsd)
-    raw = build_ip_header("10.0.0.1", "10.0.0.2", payload_len=20)
-    assert struct.unpack_from(byte_order, raw, 2)[0] == 40
 
 
 def test_ip_header_checksum_is_valid():

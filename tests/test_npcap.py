@@ -126,7 +126,6 @@ def library(monkeypatch):
     for function in CACHED:
         function.cache_clear()
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr("pynmap.tcpip._BSD_LENGTH_QUIRK", False)
     monkeypatch.setattr(npcap, "_library", lambda: fake)
     monkeypatch.setattr(npcap, "_wait", lambda cards, timeout_s: fake.waited.append(timeout_s))
     monkeypatch.setitem(sys.modules, "winreg", registry(None))

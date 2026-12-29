@@ -7,13 +7,14 @@
 # Format jest ten sam co w nmap-os-db. Skrócony opis jest w nagłówku os_db.py, a jak
 # dopisać własne urządzenie: docs/wykrywanie-systemu.md.
 
-# Ile jest wart każdy test. Każda linia jest warta 100 punktów. Tam, gdzie jest R (czy
-# cel w ogóle odpowiedział), to połowa z nich, bo bez odpowiedzi nie ma reszty testów.
-# Najmniej są warte wartości, które cel losuje, i te, które zależą od drogi do niego.
+# Ile jest wart każdy test. Linia jest warta 100 punktów, a tam, gdzie jest R (czy cel
+# w ogóle odpowiedział), to połowa z nich, bo bez odpowiedzi nie ma reszty testów. OPS i WIN
+# są tańsze: ich sześć wartości zmienia się razem, wystarczy wyłączyć znaczniki czasu albo
+# powiększyć bufor. Najmniej są warte liczby losowane i te, które zależą od drogi do celu.
 MatchPoints
-SEQ(SP=5%GCD=10%ISR=5%TI=20%CI=15%II=15%SS=10%TS=20)
-OPS(O1=17%O2=17%O3=17%O4=17%O5=16%O6=16)
-WIN(W1=17%W2=17%W3=17%W4=17%W5=16%W6=16)
+SEQ(SP=5%GCD=10%ISR=5%TI=20%CI=15%II=15%SS=15%TS=15)
+OPS(O1=13%O2=13%O3=13%O4=12%O5=12%O6=12)
+WIN(W1=13%W2=13%W3=13%W4=12%W5=12%W6=12)
 ECN(R=50%DF=5%T=5%TG=5%W=10%O=10%CC=15%Q=5)
 T1(R=50%DF=10%T=5%TG=5%S=10%A=10%F=10%RD=2%Q=3)
 T2(R=50%DF=5%T=5%TG=5%W=10%S=7%A=7%F=7%O=3%RD=3%Q=3)
@@ -39,13 +40,13 @@ WIN(W1=1330-16A0|45E8%W2=1330-16A0|45E8%W3=1330-16A0|45E8%W4=1330-16A0|45E8%W5=1
 ECN(R=Y%DF=Y%T=3B-45%TG=40%W=1360-16D0|4600%O=M[4D8-FFFF]NNSNW[1-7]%CC=N%Q=)
 T1(R=Y%DF=Y%T=3B-45%TG=40%S=O%A=S+%F=AS%RD=0%Q=)
 T2(R=N)
-T3(R=Y%DF=Y%T=3B-45%TG=40%W=1330-16A0|45E8%S=O%A=S+%F=AS%O=M[4D8-FFFF]ST11NW[1-7]%RD=0%Q=)
-T4(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
-T5(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
-T6(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
-T7(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
-U1(R=Y%DF=N%T=3B-45%TG=40%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
-IE(R=Y%DFI=N%T=3B-45%TG=40%CD=S)
+T3(R=Y|N%DF=Y%T=3B-45%TG=40%W=1330-16A0|45E8%S=O%A=S+%F=AS%O=M[4D8-FFFF]ST11NW[1-7]%RD=0%Q=)
+T4(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
+T5(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+T6(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
+T7(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+U1(R=Y|N%DF=N%T=3B-45%TG=40%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
+IE(R=Y|N%DFI=N%T=3B-45%TG=40%CD=S)
 
 Fingerprint Linux 2.6.32 - 2.6.35
 Class Linux | Linux | 2.6.X | general purpose
@@ -57,12 +58,12 @@ ECN(R=Y%DF=Y%T=3B-45%TG=40%W=1360-16D0|4600%O=M[4D8-FFFF]NNSNW[1-7]%CC=Y%Q=)
 T1(R=Y%DF=Y%T=3B-45%TG=40%S=O%A=S+%F=AS%RD=0%Q=)
 T2(R=N)
 T3(R=Y|N%DF=Y%T=3B-45%TG=40%W=1330-16A0|45E8%S=O%A=S+%F=AS%O=M[4D8-FFFF]ST11NW[1-7]%RD=0%Q=)
-T4(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
-T5(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
-T6(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
-T7(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
-U1(R=Y%DF=N%T=3B-45%TG=40%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
-IE(R=Y%DFI=N%T=3B-45%TG=40%CD=S)
+T4(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
+T5(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+T6(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
+T7(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+U1(R=Y|N%DF=N%T=3B-45%TG=40%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
+IE(R=Y|N%DFI=N%T=3B-45%TG=40%CD=S)
 
 Fingerprint Linux 2.6.38 - 3.1
 Class Linux | Linux | 2.6.X | general purpose
@@ -76,12 +77,12 @@ ECN(R=Y%DF=Y%T=3B-45%TG=40%W=3070-3908|4600%O=M[4D8-FFFF]NNSNW[1-7]%CC=Y%Q=)
 T1(R=Y%DF=Y%T=3B-45%TG=40%S=O%A=S+%F=AS%RD=0%Q=)
 T2(R=N)
 T3(R=Y|N%DF=Y%T=3B-45%TG=40%W=2FF8-3890|45E8%S=O%A=S+%F=AS%O=M[4D8-FFFF]ST11NW[1-7]%RD=0%Q=)
-T4(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
-T5(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
-T6(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
-T7(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
-U1(R=Y%DF=N%T=3B-45%TG=40%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
-IE(R=Y%DFI=N%T=3B-45%TG=40%CD=S)
+T4(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
+T5(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+T6(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
+T7(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+U1(R=Y|N%DF=N%T=3B-45%TG=40%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
+IE(R=Y|N%DFI=N%T=3B-45%TG=40%CD=S)
 
 Fingerprint Linux 3.2 - 3.8
 Class Linux | Linux | 3.X | general purpose
@@ -93,12 +94,12 @@ ECN(R=Y%DF=Y%T=3B-45%TG=40%W=3070-3908|4600%O=M[4D8-FFFF]NNSNW[1-7]%CC=Y%Q=)
 T1(R=Y%DF=Y%T=3B-45%TG=40%S=O%A=S+%F=AS%RD=0%Q=)
 T2(R=N)
 T3(R=N)
-T4(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
-T5(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
-T6(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
-T7(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
-U1(R=Y%DF=N%T=3B-45%TG=40%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
-IE(R=Y%DFI=N%T=3B-45%TG=40%CD=S)
+T4(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
+T5(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+T6(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
+T7(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+U1(R=Y|N%DF=N%T=3B-45%TG=40%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
+IE(R=Y|N%DFI=N%T=3B-45%TG=40%CD=S)
 
 Fingerprint Linux 3.11 - 4.17
 Class Linux | Linux | 3.X | general purpose
@@ -112,12 +113,12 @@ ECN(R=Y%DF=Y%T=3B-45%TG=40%W=60E0-7210%O=M[4D8-FFFF]NNSNW[1-7]%CC=Y%Q=)
 T1(R=Y%DF=Y%T=3B-45%TG=40%S=O%A=S+%F=AS%RD=0%Q=)
 T2(R=N)
 T3(R=N)
-T4(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
-T5(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
-T6(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
-T7(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
-U1(R=Y%DF=N%T=3B-45%TG=40%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
-IE(R=Y%DFI=N%T=3B-45%TG=40%CD=S)
+T4(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
+T5(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+T6(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
+T7(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+U1(R=Y|N%DF=N%T=3B-45%TG=40%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
+IE(R=Y|N%DFI=N%T=3B-45%TG=40%CD=S)
 
 Fingerprint Linux 4.9 - 4.19
 Class Linux | Linux | 4.X | general purpose
@@ -129,12 +130,12 @@ ECN(R=Y%DF=Y%T=3B-45%TG=40%W=60E0-7210%O=M[4D8-FFFF]NNSNW[1-7]%CC=Y%Q=)
 T1(R=Y%DF=Y%T=3B-45%TG=40%S=O%A=S+%F=AS%RD=0%Q=)
 T2(R=N)
 T3(R=N)
-T4(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
-T5(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
-T6(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
-T7(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
-U1(R=Y%DF=N%T=3B-45%TG=40%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
-IE(R=Y%DFI=N%T=3B-45%TG=40%CD=S)
+T4(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
+T5(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+T6(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
+T7(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+U1(R=Y|N%DF=N%T=3B-45%TG=40%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
+IE(R=Y|N%DFI=N%T=3B-45%TG=40%CD=S)
 
 Fingerprint Linux 4.19 - 6.15 (or newer with less than 2 GB of RAM)
 Class Linux | Linux | 4.X | general purpose
@@ -150,12 +151,12 @@ ECN(R=Y%DF=Y%T=3B-45%TG=40%W=7C00-8200|F400-FFFF%O=M[4D8-FFFF]NNSNW[1-7]%CC=Y%Q=
 T1(R=Y%DF=Y%T=3B-45%TG=40%S=O%A=S+%F=AS%RD=0%Q=)
 T2(R=N)
 T3(R=N)
-T4(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
-T5(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
-T6(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
-T7(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
-U1(R=Y%DF=N%T=3B-45%TG=40%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
-IE(R=Y%DFI=N%T=3B-45%TG=40%CD=S)
+T4(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
+T5(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+T6(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
+T7(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+U1(R=Y|N%DF=N%T=3B-45%TG=40%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
+IE(R=Y|N%DFI=N%T=3B-45%TG=40%CD=S)
 
 Fingerprint Linux 6.16 - 7.4
 Class Linux | Linux | 6.X | general purpose
@@ -169,34 +170,50 @@ ECN(R=Y%DF=Y%T=3B-45%TG=40%W=7C00-8200|F400-FFFF%O=M[4D8-FFFF]NNSNW[8-A]%CC=Y%Q=
 T1(R=Y%DF=Y%T=3B-45%TG=40%S=O%A=S+%F=AS%RD=0%Q=)
 T2(R=N)
 T3(R=N)
-T4(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
-T5(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
-T6(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
-T7(R=Y%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
-U1(R=Y%DF=N%T=3B-45%TG=40%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
-IE(R=Y%DFI=N%T=3B-45%TG=40%CD=S)
+T4(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
+T5(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+T6(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
+T7(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+U1(R=Y|N%DF=N%T=3B-45%TG=40%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
+IE(R=Y|N%DFI=N%T=3B-45%TG=40%CD=S)
 
-# Windows, zmierzony w CI programem ci/own_stack.py: Windows 11 25H2, Server 2022 i Server
-# 2025. ECN (CC=Y) Microsoft włączył tylko na serwerach.
+# Windows, zmierzony w CI programem ci/own_stack.py: Windows 11 25H2 oraz Server 2022 i 2025.
+# Server 2025 ma to samo jądro co Windows 11 24H2, a różni je tylko ECN (CC), domyślnie
+# włączone na serwerach. Zapora Windowsa przepuszcza najwyżej SYN do otwartego portu i ping.
 
-Fingerprint Microsoft Windows 11 24H2 - 25H2 or Server 2025
+Fingerprint Microsoft Windows 11 24H2 - 25H2
 Class Microsoft | Windows | 11 | general purpose
 CPE cpe:/o:microsoft:windows_11
+SEQ(SP=E8-10C%GCD=1-6%ISR=F6-113%TI=I%CI=I%II=I%SS=S%TS=A)
+OPS(O1=M[4D8-FFD7]NW8ST11%O2=M[4D8-FFD7]NW8ST11%O3=M[4D8-FFD7]NW8NNT11%O4=M[4D8-FFD7]NW8ST11%O5=M[4D8-FFD7]NW8ST11%O6=M[4D8-FFD7]ST11)
+WIN(W1=FFFF%W2=FFFF%W3=FFFF%W4=FFFF%W5=FFFF%W6=FFFF)
+ECN(R=Y%DF=Y%T=7B-85%TG=80%W=FFFF%O=M[4D8-FFD7]NW8NNS%CC=N%Q=)
+T1(R=Y%DF=Y%T=7B-85%TG=80%S=O%A=S+%F=AS%RD=0%Q=)
+T2(R=Y|N%DF=Y%T=7B-85%TG=80%W=0%S=Z%A=S%F=AR%O=%RD=0%Q=)
+T3(R=Y|N%DF=Y%T=7B-85%TG=80%W=0%S=Z%A=O%F=AR%O=%RD=0%Q=)
+T4(R=Y|N%DF=Y%T=7B-85%TG=80%W=0%S=A%A=O%F=R%O=%RD=0%Q=)
+T5(R=Y|N%DF=Y%T=7B-85%TG=80%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+T6(R=Y|N%DF=Y%T=7B-85%TG=80%W=0%S=A%A=O%F=R%O=%RD=0%Q=)
+T7(R=Y|N%DF=Y%T=7B-85%TG=80%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+U1(R=Y|N%DF=N%T=7B-85%TG=80%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
+IE(R=Y|N%DFI=N%T=7B-85%TG=80%CD=Z)
+
+Fingerprint Microsoft Windows Server 2025
 Class Microsoft | Windows | 2025 | general purpose
 CPE cpe:/o:microsoft:windows_server_2025
 SEQ(SP=E8-10C%GCD=1-6%ISR=F6-113%TI=I%CI=I%II=I%SS=S%TS=A)
 OPS(O1=M[4D8-FFD7]NW8ST11%O2=M[4D8-FFD7]NW8ST11%O3=M[4D8-FFD7]NW8NNT11%O4=M[4D8-FFD7]NW8ST11%O5=M[4D8-FFD7]NW8ST11%O6=M[4D8-FFD7]ST11)
 WIN(W1=FFFF%W2=FFFF%W3=FFFF%W4=FFFF%W5=FFFF%W6=FFFF)
-ECN(R=Y%DF=Y%T=7B-85%TG=80%W=FFFF%O=M[4D8-FFD7]NW8NNS%CC=N|Y%Q=)
+ECN(R=Y%DF=Y%T=7B-85%TG=80%W=FFFF%O=M[4D8-FFD7]NW8NNS%CC=Y%Q=)
 T1(R=Y%DF=Y%T=7B-85%TG=80%S=O%A=S+%F=AS%RD=0%Q=)
-T2(R=Y%DF=Y%T=7B-85%TG=80%W=0%S=Z%A=S%F=AR%O=%RD=0%Q=)
-T3(R=Y%DF=Y%T=7B-85%TG=80%W=0%S=Z%A=O%F=AR%O=%RD=0%Q=)
-T4(R=Y%DF=Y%T=7B-85%TG=80%W=0%S=A%A=O%F=R%O=%RD=0%Q=)
-T5(R=Y%DF=Y%T=7B-85%TG=80%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
-T6(R=Y%DF=Y%T=7B-85%TG=80%W=0%S=A%A=O%F=R%O=%RD=0%Q=)
-T7(R=Y%DF=Y%T=7B-85%TG=80%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
-U1(R=Y%DF=N%T=7B-85%TG=80%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
-IE(R=Y%DFI=N%T=7B-85%TG=80%CD=Z)
+T2(R=Y|N%DF=Y%T=7B-85%TG=80%W=0%S=Z%A=S%F=AR%O=%RD=0%Q=)
+T3(R=Y|N%DF=Y%T=7B-85%TG=80%W=0%S=Z%A=O%F=AR%O=%RD=0%Q=)
+T4(R=Y|N%DF=Y%T=7B-85%TG=80%W=0%S=A%A=O%F=R%O=%RD=0%Q=)
+T5(R=Y|N%DF=Y%T=7B-85%TG=80%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+T6(R=Y|N%DF=Y%T=7B-85%TG=80%W=0%S=A%A=O%F=R%O=%RD=0%Q=)
+T7(R=Y|N%DF=Y%T=7B-85%TG=80%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+U1(R=Y|N%DF=N%T=7B-85%TG=80%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
+IE(R=Y|N%DFI=N%T=7B-85%TG=80%CD=Z)
 
 Fingerprint Microsoft Windows Server 2022
 Class Microsoft | Windows | 2022 | general purpose
@@ -206,14 +223,51 @@ OPS(O1=M[4D8-FFD7]NW8ST11%O2=M[4D8-FFD7]NW8ST11%O3=M[4D8-FFD7]NW8NNT11%O4=M[4D8-
 WIN(W1=FFFF%W2=FFFF%W3=FFFF%W4=FFFF%W5=FFFF%W6=FFDC)
 ECN(R=Y%DF=Y%T=7B-85%TG=80%W=FFFF%O=M[4D8-FFD7]NW8NNS%CC=Y%Q=)
 T1(R=Y%DF=Y%T=7B-85%TG=80%S=O%A=S+%F=AS%RD=0%Q=)
-T2(R=Y%DF=Y%T=7B-85%TG=80%W=0%S=Z%A=S%F=AR%O=%RD=0%Q=)
-T3(R=Y%DF=Y%T=7B-85%TG=80%W=0%S=Z%A=O%F=AR%O=%RD=0%Q=)
-T4(R=Y%DF=Y%T=7B-85%TG=80%W=0%S=A%A=O%F=R%O=%RD=0%Q=)
-T5(R=Y%DF=Y%T=7B-85%TG=80%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
-T6(R=Y%DF=Y%T=7B-85%TG=80%W=0%S=A%A=O%F=R%O=%RD=0%Q=)
-T7(R=Y%DF=Y%T=7B-85%TG=80%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
-U1(R=Y%DF=N%T=7B-85%TG=80%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
-IE(R=Y%DFI=N%T=7B-85%TG=80%CD=Z)
+T2(R=Y|N%DF=Y%T=7B-85%TG=80%W=0%S=Z%A=S%F=AR%O=%RD=0%Q=)
+T3(R=Y|N%DF=Y%T=7B-85%TG=80%W=0%S=Z%A=O%F=AR%O=%RD=0%Q=)
+T4(R=Y|N%DF=Y%T=7B-85%TG=80%W=0%S=A%A=O%F=R%O=%RD=0%Q=)
+T5(R=Y|N%DF=Y%T=7B-85%TG=80%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+T6(R=Y|N%DF=Y%T=7B-85%TG=80%W=0%S=A%A=O%F=R%O=%RD=0%Q=)
+T7(R=Y|N%DF=Y%T=7B-85%TG=80%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+U1(R=Y|N%DF=N%T=7B-85%TG=80%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
+IE(R=Y|N%DFI=N%T=7B-85%TG=80%CD=Z)
+
+# FreeBSD 14.5 i 15.2, zmierzone w maszynach wirtualnych. Na wersję wskazuje skala okna
+# (NW...), bo większa domyślna wartość kern.ipc.maxsockbuf ją zwiększa.
+
+Fingerprint FreeBSD 14.X
+Class FreeBSD | FreeBSD | 14.X | general purpose
+CPE cpe:/o:freebsd:freebsd:14 auto
+SEQ(SP=E8-10C%GCD=1-6%ISR=F6-113%TI=Z%CI=Z%II=I%TS=1F-23)
+OPS(O1=M[4D8-FFFF]NW6ST11%O2=M[4D8-FFFF]NW6ST11%O3=M[4D8-FFFF]NW6NNT11%O4=M[4D8-FFFF]NW6ST11%O5=M[4D8-FFFF]NW6ST11%O6=M[4D8-FFFF]ST11)
+WIN(W1=FFFF%W2=FFFF%W3=FFFF%W4=FFFF%W5=FFFF%W6=FFFF)
+ECN(R=Y%DF=Y%T=3B-45%TG=40%W=FFFF%O=M[4D8-FFFF]NW6SLL%CC=Y%Q=)
+T1(R=Y%DF=Y%T=3B-45%TG=40%S=O%A=S+%F=AS%RD=0%Q=)
+T2(R=N)
+T3(R=Y|N%DF=Y%T=3B-45%TG=40%W=FFFF%S=O%A=S+%F=AS%O=M[4D8-FFFF]NW6ST11%RD=0%Q=)
+T4(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
+T5(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+T6(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
+T7(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+U1(R=Y|N%DF=N%T=3B-45%TG=40%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
+IE(R=Y|N%DFI=N%T=3B-45%TG=40%CD=S)
+
+Fingerprint FreeBSD 15.X
+Class FreeBSD | FreeBSD | 15.X | general purpose
+CPE cpe:/o:freebsd:freebsd:15 auto
+SEQ(SP=E8-10C%GCD=1-6%ISR=F6-113%TI=Z%CI=Z%II=I%TS=1F-23)
+OPS(O1=M[4D8-FFFF]NW8ST11%O2=M[4D8-FFFF]NW8ST11%O3=M[4D8-FFFF]NW8NNT11%O4=M[4D8-FFFF]NW8ST11%O5=M[4D8-FFFF]NW8ST11%O6=M[4D8-FFFF]ST11)
+WIN(W1=FFFF%W2=FFFF%W3=FFFF%W4=FFFF%W5=FFFF%W6=FFFF)
+ECN(R=Y%DF=Y%T=3B-45%TG=40%W=FFFF%O=M[4D8-FFFF]NW8SLL%CC=Y%Q=)
+T1(R=Y%DF=Y%T=3B-45%TG=40%S=O%A=S+%F=AS%RD=0%Q=)
+T2(R=N)
+T3(R=Y|N%DF=Y%T=3B-45%TG=40%W=FFFF%S=O%A=S+%F=AS%O=M[4D8-FFFF]NW8ST11%RD=0%Q=)
+T4(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
+T5(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+T6(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)
+T7(R=Y|N%DF=Y%T=3B-45%TG=40%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)
+U1(R=Y|N%DF=N%T=3B-45%TG=40%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)
+IE(R=Y|N%DFI=N%T=3B-45%TG=40%CD=S)
 
 # lwIP to mały stos TCP/IP, na którym działają ESP32, ESP8266 i mnóstwo innych drobnych
 # urządzeń. Zmierzony jako program pod Linuksem, z ustawieniami domyślnymi i takimi jak

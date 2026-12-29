@@ -101,7 +101,7 @@ def main() -> int:
         numbers = "%".join(f"{test}={value}" for test, value in fingerprint["SEQ"].items())
         print(f"  {numbers}: " + (f"{match.reference.name} ({match.accuracy:.1%})" if match else "nieznany"))
     known = [match for match in best if match and match.is_perfect
-             and match.reference.name.startswith(FAMILY)]
+             and FAMILY in match.reference.name]
     print(f"baza rozpoznała ten system w {len(known)} z {len(best)} prób")
     return 0 if len(known) == len(best) else 1
 

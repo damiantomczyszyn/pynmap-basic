@@ -7,7 +7,6 @@ import struct
 
 import pytest
 
-from pynmap import tcpip
 from pynmap.cli import main
 from pynmap.constants import Reason, TcpFlags
 from pynmap.discovery import build_arp_request
@@ -22,12 +21,6 @@ from pynmap.trace import (
 )
 
 US, TARGET = "10.0.0.1", "10.0.0.2"
-
-
-@pytest.fixture(autouse=True)
-def packets_as_on_the_wire(monkeypatch):
-    """Na macOS wysyłany pakiet ma długość zapisaną odwrotnie, bo tak chce tamtejsze jądro."""
-    monkeypatch.setattr(tcpip, "_BSD_LENGTH_QUIRK", False)
 
 
 def _tcp(flags, mss=1460, **fields):

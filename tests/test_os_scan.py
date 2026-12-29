@@ -361,13 +361,17 @@ def test_send_errors_are_lost_packets():
     assert found.best.fingerprint["T2"] == {"R": "N"} and found.best.fingerprint["T3"]["R"] == "Y"
 
 
-def test_progress_and_packet_trace():
-    seen, lines = [], []
-    opts = ScanOptions(on_progress=lambda share: seen.append(share()), trace=PacketTrace(lines.append))
-    Lab({HOST: SYSTEM}).scan(opts=opts, max_tries=1)
-    assert seen == sorted(seen) and seen[0] < 0.1 and seen[-1] > 0.9
-    assert [line.split()[0] for line in lines].count("SENT") == 16
-    assert [line.split()[0] for line in lines].count("RCVD") == 16
+def test_progress_grows_through_all_tries():
+    seen = []
+    Lab({HOST: SYSTEM}).scan(opts=ScanOptions(on_progress=lambda share: seen.append(share())))
+    assert seen == sorted(seen) and seen[0] < 0.02 and seen[-1] > 0.98
+
+
+def test_packet_trace():
+    lines = []
+    Lab({HOST: SYSTEM}).scan(opts=ScanOptions(trace=PacketTrace(lines.append)), max_tries=1)
+    directions = [line.split()[0] for line in lines]
+    assert (directions.count("SENT"), directions.count("RCVD")) == (16, 16)
 
 
 # ---------------------------------------------------------------------------

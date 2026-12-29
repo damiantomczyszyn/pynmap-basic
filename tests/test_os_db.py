@@ -23,6 +23,7 @@ from pynmap.os_db import (
     load_os_database,
     satisfies,
 )
+from pynmap.os_report import MAX_PERFECT
 
 POINTS = """MatchPoints
 SEQ(SP=5%GCD=10%TI=20)
@@ -278,6 +279,28 @@ def test_every_builtin_entry_recognises_its_own_system(no_nmap):
             found = interrogate(Impostor(system, "10.1.2.3", seed)).fingerprint()
             assert reference.name in [match.reference.name for match in database.match(found)
                                       if match.is_perfect], (reference.name, seed)
+
+
+@pytest.mark.parametrize("answers_ping", [True, False])
+def test_builtin_entries_know_what_a_firewall_does(no_nmap, answers_ping):
+    """Zapora przepuszcza zwykle SYN do otwartego portu, czasem ping, i nic więcej."""
+    silent = {"T2", "T3", "T4", "T5", "T6", "T7", "U1", *(() if answers_ping else ("IE",))}
+    database = load_os_database()
+    for reference in database.references:
+        if reference.name.startswith("lwIP"):        # drobne urządzenia nie mają zapory
+            continue
+        system = {line.name: {"R": "N"} if line.name in silent
+                  else {test: value.replace("Y|N", "Y") if test == "R" else value
+                        for test, value in line.tests} for line in reference.tests}
+        found = interrogate(Impostor(system, "10.1.2.3")).fingerprint()
+        assert reference.name in [match.reference.name for match in database.match(found)
+                                  if match.is_perfect], reference.name
+
+
+def test_silence_does_not_point_to_anyone(no_nmap):
+    """Z samego milczenia nie wolno wskazać jednego systemu, nawet gdy baza jest mała."""
+    found = load_os_database().match({"SEQ": {}, "U1": {"R": "N"}, "IE": {"R": "N"}})
+    assert len([match for match in found if match.is_perfect]) > MAX_PERFECT
 
 
 def test_builtin_entries_have_classes_and_cpe(no_nmap):
