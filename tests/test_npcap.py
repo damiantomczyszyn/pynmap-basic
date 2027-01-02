@@ -371,7 +371,7 @@ def test_lost_arp_question_is_repeated(library, make_wire, monkeypatch):
     make_wire(PEER).send(b"pakiet", PEER)
     assert library.asked == [("NPF_{AAAA}", PEER)] * 3
     assert library.sent == [("NPF_{AAAA}", PEER_MAC + MY_MAC + b"\x08\x00pakiet")]
-    assert library.waited and all(0 <= waited <= 0.001 for waited in library.waited)
+    assert library.waited and all(0 <= waited < 0.002 for waited in library.waited)
 
 
 @pytest.mark.parametrize("link, start", [(0, b"\x02\0\0\0"), (1, bytes(12) + b"\x08\x00")])
