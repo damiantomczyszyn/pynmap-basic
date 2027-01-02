@@ -185,6 +185,11 @@ class Web:
                   page(known) if isinstance(known, str) else known)
 
 
+async def _expects_tls(_say, listen):
+    """Serwer szyfrowanej usługi, do którego ktoś mówi otwartym tekstem: rozłącza się."""
+    await listen()
+
+
 class Network:
     """
     Host w pamięci. `tcp` i `udp` to rozmowy na poszczególnych portach, a reszta
@@ -207,8 +212,10 @@ class Network:
         if port not in self.tcp:
             raise ConnectionRefusedError("port zamknięty")
         ready = self.encrypted.get(port)
-        if (tls is None) != (ready is None):
-            raise ConnectionResetError("jedna strona szyfruje, a druga nie")
+        if ready and tls is None:
+            return MemoryLink(_expects_tls)
+        if tls and ready is None:
+            raise ConnectionResetError("serwer nie rozumie TLS")
         return MemoryLink(self.tcp[port], ready and ready.agree(tls), self.starttls.get(port))
 
     async def _open_udp(self, _target, port, _opts):

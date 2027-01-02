@@ -30,19 +30,39 @@ _PORTS = {21: "ftp", 25: "smtp", 110: "pop3", 143: "imap", 587: "smtp", 3389: "m
 _starttls = port_or_service(_PORTS, [*_IN_TEXT, *_IN_BINARY, "submission"])
 
 
+class NoEncryption(NoAnswer):
+    """Na tym porcie na pewno nie da się porozmawiać przez TLS."""
+
+
 def can_encrypt(host: Host, port: Port) -> bool:
     """Port, na którym da się porozmawiać przez TLS: od razu albo po prośbie."""
     return tls(host, port) or _starttls(host, port)
 
 
+def _must_ask(net: Net) -> bool:
+    if net.port.protocol != "tcp":
+        raise NoEncryption("szyfrowanie datagramów to DTLS, a tego nie znamy")
+    return _starttls(net.host, net.port) and not tls(net.host, net.port)
+
+
 @asynccontextmanager
 async def encrypted_connection(net: Net, alpn: Sequence[str] = ()) -> AsyncIterator[Connection]:
     """Szyfrowane połączenie z badanym portem. NoAnswer, gdy serwer odmówi."""
-    at_once = tls(net.host, net.port)
-    async with net.connect(encrypted=at_once, alpn=alpn) as connection:
-        if not at_once:
+    must_ask = _must_ask(net)
+    async with net.connect(encrypted=not must_ask, alpn=alpn) as connection:
+        if must_ask:
             await _ask(connection, net.port)
             await connection.start_tls(alpn)
+        yield connection
+
+
+@asynccontextmanager
+async def connection_before_tls(net: Net) -> AsyncIterator[Connection]:
+    """Zwykłe połączenie, na którym serwer czeka już na początek TLS, czyli ClientHello."""
+    must_ask = _must_ask(net)
+    async with net.connect(encrypted=False) as connection:
+        if must_ask:
+            await _ask(connection, net.port)
         yield connection
 
 
@@ -62,7 +82,7 @@ async def _ask(connection: Connection, port: Port) -> None:
         await connection.send(bytes.fromhex(question))
         agreed = (await connection.read_exactly(size))[position] == consent
     if not agreed:
-        raise NoAnswer("serwer nie chce szyfrować")
+        raise NoEncryption("serwer nie chce szyfrować")
 
 
 async def _reply(connection: Connection) -> bytes:

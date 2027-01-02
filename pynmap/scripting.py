@@ -19,9 +19,10 @@ Skrypt to zwykły plik Pythona. Ten pyta stację pogodową o wersję:
         return {"version": answer.decode().strip()}
 
 `portrule` mówi, na których portach go uruchomić, a `action` robi resztę. Wynikiem
-może być tekst, słownik albo lista (wtedy ładnie wyglądają i w tabeli, i w XML-u),
-para (dane, tekst) albo None, gdy nie ma nic do powiedzenia. Skrypt z `hostrule`
-zamiast `portrule` uruchamia się raz na hosta.
+może być tekst, słownik albo lista (wtedy ładnie wyglądają i w tabeli, i w XML-u)
+albo None, gdy nie ma nic do powiedzenia. Gdy w tabeli ma być co innego niż w XML-u,
+wynikiem jest para (dane, tekst). Skrypt z `hostrule` zamiast `portrule` uruchamia się
+raz na hosta.
 
 Gdy usługa milczy, zrywa połączenie albo mówi czymś innym, skrypt po prostu się
 kończy, bez wyniku. Nie trzeba tego obsługiwać.

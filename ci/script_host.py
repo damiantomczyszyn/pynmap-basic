@@ -17,7 +17,10 @@ import struct
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
+
+from tls_server import SSL3, TLS10, TLS11, TLS12, TLS13, TlsServer, dhe_key, ecdhe_key  # noqa: E402
 
 from pynmap import asn1  # noqa: E402
 from pynmap.dnsmessage import PTR, SRV, TXT, A  # noqa: E402
@@ -206,6 +209,36 @@ async def mqtt(reader, writer):
     await reader.read()
 
 
+# Serwery TLS z szyframi, których nowy OpenSSL już nie zna. Numery z rejestru IANA.
+RC4, DES3, AES, AES_GCM, CAMELLIA, IDEA = 0x0005, 0x000A, 0x002F, 0x009C, 0x0041, 0x0007
+DHE_AES, DHE_DES, DHE_EXPORT, ANON_AES, NULL_SHA = 0x0033, 0x0015, 0x0014, 0x0034, 0x0002
+ECDHE_RC4, ECDHE_AES, ECDHE_GCM, ECDHE_CHACHA = 0xC011, 0xC013, 0xC02F, 0xCCA8
+PSK_AES, ECDHE_CCM, ECDHE_ARIA = 0x008C, 0xC0AC, 0xC060
+OLD_TLS = {
+    636: {"versions": {SSL3: [RC4, DES3, AES], TLS10: [AES, CAMELLIA, IDEA, NULL_SHA], TLS12: [AES]}},
+    990: {"versions": {TLS10: [DHE_AES, DHE_DES, DHE_EXPORT, ANON_AES], TLS11: [AES, DHE_AES]},
+           "key": dhe_key(1024), "compressors": (1, 0)},
+    993: {"versions": {TLS12: [PSK_AES, ECDHE_ARIA, ECDHE_GCM, ECDHE_RC4, ECDHE_AES, ECDHE_CCM],
+                        TLS13: [0x1303, 0x1301, 0x1302, 0x1304]}},
+    995: {"versions": {TLS12: [ECDHE_GCM, ECDHE_CHACHA, AES_GCM], TLS13: [0x1301, 0x1302]},
+           "own_order": False, "key": ecdhe_key(0x1D), "no_version": b""},
+}
+
+
+def old_tls(port: int):
+    """Początek rozmowy i nic więcej: ssl-enum-ciphers niczego nie szyfruje."""
+    der = ssl.PEM_cert_to_DER_cert(Path(CERTIFICATE).read_text().partition("-----BEGIN PRIVATE")[0])
+
+    async def talk(reader, writer):
+        async def say(data):
+            writer.write(data)
+            await writer.drain()
+
+        await TlsServer(**OLD_TLS[port], certificate=der)(say, lambda: reader.read(10_000))
+
+    return talk
+
+
 # ---------------------------------------------------------------------------
 # UDP: funkcja z pytania w odpowiedź
 # ---------------------------------------------------------------------------
@@ -280,10 +313,12 @@ def mdns(data: bytes) -> bytes:
 TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 TLS.load_cert_chain(CERTIFICATE)
 TLS.set_ciphers("ALL:@SECLEVEL=0")                           # tls-alpn z nmapa zna tylko stare szyfry
+TLS.set_ecdh_curve("prime256v1")                             # a nmap 7.94 nie zna postkwantowych krzywych
 TLS.set_alpn_protocols(["h2", "http/1.1"])
 
 TCP = {21: FTP, FTP_DATA_PORT: ftp_listing, 22: ssh, 25: SMTP, 143: IMAP, 445: smb, 1883: mqtt,
-       5900: vnc, 6379: redis, **{port: website(port) for port in SITES}}
+       5900: vnc, 6379: redis, **{port: website(port) for port in SITES},
+       **{port: old_tls(port) for port in OLD_TLS}}
 UDP = {53: dns, 137: nbstat, 161: snmp, 1900: ssdp, 5353: mdns}
 
 

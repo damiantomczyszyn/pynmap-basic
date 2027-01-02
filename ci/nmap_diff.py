@@ -651,6 +651,7 @@ SCRIPTS = ("http-title,http-methods,http-robots.txt,http-auth,http-cookie-flags,
            "http-headers,ssl-cert,tls-alpn,ssh-hostkey,ftp-anon,smtp-commands,redis-info,vnc-info,"
            "mqtt-subscribe,smb2-security-mode,smb2-time,banner")
 UDP_SCRIPTS = "snmp-sysdescr,dns-recursion,nbstat,dns-service-discovery,upnp-info"
+TLS_PORTS = "21,25,80,143,443,636,990,993,995"      # FTP i poczta dopiero na prośbę, a 80 wcale
 # Te cztery od nmapa 7.98 układają wynik inaczej, a my naśladujemy nowszą wersję
 NEWER_FORMAT = {"ssl-cert", "smb2-security-mode", "dns-service-discovery", "upnp-info"}
 SCRIPT_PORTS = "21,22,25,80,143,443,445,1883,5900,6379,8000,8008,8080"
@@ -724,6 +725,7 @@ SCENARIOS = [
                         f"{SCRIPT_HOST}", "scripts"),
     Scenario("skrypty udp", f"-sU -sS -T4 -p U:53,137,161,1900,5353,T:445 --script {UDP_SCRIPTS} "
                             f"{SCRIPT_HOST}", "scripts"),
+    Scenario("szyfry", f"-sS -T4 -p {TLS_PORTS} --script ssl-enum-ciphers {SCRIPT_HOST}", "scripts"),
     Scenario("ślad pakietów", f"-sS -T4 -p 22,81,100,200-206 --packet-trace {TARGET}", "trace"),
     Scenario("ślad połączeń", f"-sT -T4 -Pn -p 22,81,201 --packet-trace {TARGET}", "trace"),
     # Najlepszy jest zamknięty port, potem otwarty, a gdy żaden nie odpowiedział, to ping

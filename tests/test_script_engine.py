@@ -79,12 +79,13 @@ def test_file_that_is_not_a_script(tmp_path, text, message):
 def test_built_in_scripts():
     """Każdy ma opis, kategorie i nazwę zgodną z plikiem. Domyślne muszą być bezpieczne."""
     scripts = load_directory(BUILTIN_SCRIPTS)
-    assert len(scripts) >= 26
-    known = {"auth", "default", "discovery", "safe", "vuln"}
+    assert len(scripts) >= 27
+    known = {"auth", "default", "discovery", "intrusive", "safe", "vuln"}
     for script in scripts:
         assert script.description.partition("\n")[0].endswith("."), script.id
         assert script.categories and script.categories <= known, script.id
         assert "default" not in script.categories or "safe" in script.categories, script.id
+        assert not {"safe", "intrusive"} <= script.categories, script.id
         assert asyncio.iscoroutinefunction(script.action), script.id
 
 

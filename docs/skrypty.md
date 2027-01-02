@@ -102,6 +102,7 @@ Pogrubione należą do domyślnych (`-sC`).
 | **`http-generator`** | WordPress, Joomla, Hugo… |
 | `http-headers` | wszystkie nagłówki odpowiedzi |
 | **`ssl-cert`** | certyfikat: dla kogo i do kiedy; także SMTP, IMAP, POP3, FTP, PostgreSQL i RDP |
+| `ssl-enum-ciphers` | wersje TLS i szyfry z ocenami od A do F; tam, gdzie `ssl-cert` |
 | **`tls-alpn`** | protokoły wewnątrz TLS: `h2`, `http/1.1`, `mqtt` |
 | **`ssh-hostkey`** | odciski kluczy SSH |
 | **`ftp-anon`** | czy FTP wpuszcza każdego i co wtedy widać |
@@ -229,8 +230,8 @@ Jedno pytanie i jedna odpowiedź, na przykład przez UDP, mieszczą się w wiers
 | `net.ask(pytanie)` | wyślij i odbierz jedną odpowiedź |
 | `net.arg("nazwa", domyślnie)` | wartość z `--script-args`; `net.seconds(...)`, gdy to czas, np. `30s` |
 
-- Wynikiem może być tekst, słownik, lista albo para `(dane, tekst)`. `None` znaczy
-  „nic ciekawego" i nic nie wypisuje.
+- Wynikiem może być tekst, słownik, lista albo para `(dane, tekst)`, gdy w tabeli ma być
+  co innego niż w `-oX`. `None` znaczy „nic ciekawego" i nic nie wypisuje.
 - Ciszy, odmowy i zerwanego połączenia nie trzeba obsługiwać: skrypt po prostu
   się kończy.
 - TLS włącza się sam na znanych portach i tam, gdzie wykryło go `-sV`.
@@ -255,6 +256,8 @@ wybrać, nawet z `--script-help`, żeby jego kod się wykonał.
   naprawdę się loguje.
 - **Nic nie zmieniamy.** Wbudowane skrypty czytają, a przez HTTP wysyłają tylko
   GET, HEAD i OPTIONS. nmap w `http-methods` próbuje też POST.
+- **`ssl-enum-ciphers` to 20–40 połączeń**, jedno po drugim. Serwer sam nie powie, jakie
+  zna szyfry, więc trzeba je po kolei skreślać z listy, aż odmówi.
 - **OpenSSH się broni.** Od wersji 9.8 po kilkunastu połączeniach bez logowania
   blokuje adres na kilkanaście sekund. Po kilku skanach pod rząd `ssh-hostkey` może
   więc nic nie pokazać. Odczekaj minutę.
@@ -267,7 +270,7 @@ wybrać, nawet z `--script-help`, żeby jego kod się wykonał.
 
 ## Różnice względem nmapa
 
-23 skrypty mają w nmapie odpowiednik o tej samej nazwie i dają ten sam wynik, co do
+24 skrypty mają w nmapie odpowiednik o tej samej nazwie i dają ten sam wynik, co do
 znaku. Pilnuje tego `ci/nmap_diff.py`: porównuje tekst i dane z `-oX` z nmapem 7.98
 na serwerze, który mówi 15 protokołami. Starszy nmap układa inaczej wyniki czterech
 z nich (`ssl-cert`, `smb2-security-mode`, `dns-service-discovery`, `upnp-info`).
@@ -281,6 +284,9 @@ z nich (`ssl-cert`, `smb2-security-mode`, `dns-service-discovery`, `upnp-info`).
   `ssh-hostkey.format=sha256` daje zapis znany ze współczesnego klienta SSH.
 - `ssl-cert` umie zapytać pulpit zdalny (RDP), a z rozszerzeń certyfikatu pokazuje
   tylko nazwy, dla których go wydano.
+- `ssl-enum-ciphers` mówi, gdy serwer w połowie pytań zamilkł i lista może być niepełna.
+  Pokazuje też serwery z szyframi SRP albo GOST, przy których nmap 7.98 nie wypisuje nic.
+  Słaby klucz eksportowy to u nas `rsa 512`, a w nmapie `rsa 64`, bo liczy go w bajtach.
 - `http-title` zamienia `&oacute;` na „ó", a polskie litery zostają literami. nmap
   pisze zamiast nich `\xC4\x85`.
 - `http-cookie-flags` zna też `connect.sid`, ciasteczko aplikacji w Node.js.
