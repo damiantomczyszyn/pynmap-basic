@@ -650,7 +650,8 @@ VERSIONS = "-sV -T5 --min-parallelism 100"
 SCRIPTS = ("http-title,http-methods,http-robots.txt,http-auth,http-cookie-flags,http-generator,"
            "http-headers,ssl-cert,tls-alpn,ssh-hostkey,ftp-anon,smtp-commands,redis-info,vnc-info,"
            "mqtt-subscribe,smb2-security-mode,smb2-time,banner")
-UDP_SCRIPTS = "snmp-sysdescr,dns-recursion,nbstat,dns-service-discovery,upnp-info"
+UDP_SCRIPTS = ("snmp-sysdescr,snmp-info,snmp-interfaces,dns-recursion,nbstat,dns-service-discovery,"
+               "upnp-info")
 TLS_PORTS = "21,25,80,143,443,636,990,993,995"      # FTP i poczta dopiero na prośbę, a 80 wcale
 # Te cztery od nmapa 7.98 układają wynik inaczej, a my naśladujemy nowszą wersję
 NEWER_FORMAT = {"ssl-cert", "smb2-security-mode", "dns-service-discovery", "upnp-info"}

@@ -23,8 +23,12 @@ class Element(NamedTuple):
     content: bytes
     raw: bytes                 # razem ze znacznikiem i długością
 
-    def children(self) -> list[Element]:
-        return parse_all(self.content)
+    def children(self, at_least: int = 0) -> list[Element]:
+        """Elementy w środku. NoAnswer, gdy jest ich mniej, niż musi być."""
+        found = parse_all(self.content)
+        if len(found) < at_least:
+            raise NoAnswer("za mało elementów ASN.1")
+        return found
 
     @property
     def integer(self) -> int:

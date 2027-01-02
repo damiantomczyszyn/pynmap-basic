@@ -122,7 +122,10 @@ class MemoryLink(Link):
         self._heard.put_nowait(payload)
 
     async def receive(self, limit=None):
-        return await self._said.get()
+        data = await self._said.get()
+        if isinstance(data, Exception):                  # np. odmowa ICMP na datagram
+            raise data
+        return data
 
     def close(self):
         self._server.cancel()

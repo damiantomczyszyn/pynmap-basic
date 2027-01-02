@@ -114,6 +114,8 @@ Pogrubione należą do domyślnych (`-sC`).
 | **`rdp-ntlm-info`** | nazwa, domena, wersja i zegar Windowsa z pulpitu zdalnego |
 | **`nbstat`** | nazwa komputera, grupa robocza i MAC z NetBIOS-u |
 | **`snmp-sysdescr`** | opis i czas pracy, jeśli SNMP zna słowo `public` |
+| **`snmp-interfaces`** | karty sieciowe z adresami, prędkością i ruchem, też przez SNMP |
+| **`snmp-info`** | producent i czas od restartu z SNMP v3, bez hasła |
 | **`dns-recursion`** | czy DNS odpowiada na dowolne pytania |
 | `banner` | pierwsze słowa usługi, która przedstawia się sama |
 
@@ -271,7 +273,7 @@ wybrać, nawet z `--script-help`, żeby jego kod się wykonał.
 
 ## Różnice względem nmapa
 
-25 skryptów ma w nmapie odpowiednik o tej samej nazwie i daje ten sam wynik, co do
+27 skryptów ma w nmapie odpowiednik o tej samej nazwie i daje ten sam wynik, co do
 znaku. Pilnuje tego `ci/nmap_diff.py`: porównuje tekst i dane z `-oX` z nmapem 7.98
 na serwerze, który mówi 15 protokołami. Starszy nmap układa inaczej wyniki czterech
 z nich (`ssl-cert`, `smb2-security-mode`, `dns-service-discovery`, `upnp-info`).
@@ -288,6 +290,10 @@ z nich (`ssl-cert`, `smb2-security-mode`, `dns-service-discovery`, `upnp-info`).
 - `ssl-enum-ciphers` mówi, gdy serwer w połowie pytań zamilkł i lista może być niepełna.
   Pokazuje też serwery z szyframi SRP albo GOST, przy których nmap 7.98 nie wypisuje nic.
   Słaby klucz eksportowy to u nas `rsa 512`, a w nmapie `rsa 64`, bo liczy go w bajtach.
+- `snmp-interfaces` wypisuje wszystkie adresy karty, a nmap tylko ostatni. Zna też prędkości
+  powyżej 4,29 Gb/s: port 10 Gb/s ma w nmapie `Speed: 4 Gbps`, bo więcej nie mieści się
+  w polu, o które pyta. Na switchu z 1317 portami kończy w sekundę zamiast po minucie.
+  Inne słowo niż `public` podaje się jak w nmapie: `creds.snmp=:słowo`.
 - `http-title` zamienia `&oacute;` na „ó", a polskie litery zostają literami. nmap
   pisze zamiast nich `\xC4\x85`.
 - `http-cookie-flags` zna też `connect.sid`, ciasteczko aplikacji w Node.js.

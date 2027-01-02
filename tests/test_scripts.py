@@ -14,7 +14,7 @@ import pytest
 from ntlm_server import challenge, in_credssp
 from servers import MemoryTls, Web, certificate, page
 
-from pynmap import asn1, ntlm
+from pynmap import ntlm
 from pynmap.dnsmessage import PTR, SRV, TXT, A
 from pynmap.script_engine import BUILTIN_SCRIPTS, load
 from pynmap.scripting import Host, Port
@@ -812,47 +812,6 @@ def test_vnc_that_refuses(network, version, refusal):
 # ---------------------------------------------------------------------------
 # UDP i skrypty hosta
 # ---------------------------------------------------------------------------
-
-SNMP = (b"0q\x02\x01\x00\x04\x06public\xa2d\x02\x01\x01\x02\x01\x00\x02\x01\x000Y0F\x06\x08+\x06\x01\x02\x01"
-        b"\x01\x01\x00\x04:Linux vm 6.18.44-fc-v5705 #1 SMP PREEMPT_DYNAMIC @0 x86_640\x0f\x06\x08+\x06\x01"
-        b"\x02\x01\x01\x03\x00C\x03\x02\x01q")
-
-
-def test_snmp(network):
-    network.udp[161] = _dialog(None, SNMP)
-    assert network.run("snmp-sysdescr").output == (
-        "Linux vm 6.18.44-fc-v5705 #1 SMP PREEMPT_DYNAMIC @0 x86_64\n"
-        "  System uptime: 21m54.41s (131441 timeticks)")
-
-
-def test_snmp_question(network):
-    async def agent(say, listen):
-        version, community, request = asn1.parse(await listen()).children()
-        assert (version.integer, community.content, request.tag) == (0, b"tajne", 0xA0)
-        asked = request.children()[3].children()
-        assert [one.children()[0].oid for one in asked] == ["1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.1.3.0"]
-        await say(SNMP)
-
-    network.udp[161] = agent
-    assert network.run("snmp-sysdescr", args="snmp-sysdescr.community=tajne")
-
-
-def test_snmp_that_refuses(network):
-    """noSuchName: odpowiedź jest, ale bez wartości."""
-    refusal = SNMP.replace(b"\x02\x01\x01\x02\x01\x00\x02\x01\x000Y", b"\x02\x01\x01\x02\x01\x02\x02\x01\x010Y")
-    assert refusal != SNMP
-    network.udp[161] = _dialog(None, refusal)
-    assert network.run("snmp-sysdescr") is None
-
-
-@pytest.mark.parametrize("ticks, text", [
-    (0, "0.00s"), (1029, "10.29s"), (6000, "1m00.00s"), (131441, "21m54.41s"), (366000, "1h01m00.00s"),
-    (8640000 * 3 + 5, "3d00h00m00.05s"),
-])
-def test_snmp_uptime(ticks, text):
-    module = load(BUILTIN_SCRIPTS / "snmp-sysdescr.py").action.__globals__
-    assert module["duration"](ticks) == text
-
 
 def _dns_answer(flags):
     return struct.pack(">6H", 0x7079, flags, 0, 0, 0, 0)

@@ -39,7 +39,8 @@ from .timing import seconds
 from .webclient import MAX_REDIRECTS, Response, Website
 
 __all__ = [
-    "Connection", "Host", "Net", "NoAnswer", "Port", "Response", "http", "port_or_service", "tls",
+    "Connection", "Host", "Net", "NoAnswer", "Port", "Response", "ask_udp", "http",
+    "port_or_service", "tls",
 ]
 
 
@@ -132,11 +133,16 @@ def tls(_host: Host, port: Port) -> bool:
 _UDP_WAITS_S = (1.0, 2.0, 4.0)
 
 
-async def _ask_udp(connection: Connection, question: bytes | str) -> bytes:
+async def ask_udp(connection: Connection, question: bytes | str,
+                  fits: Callable[[bytes], bool] | None = None) -> bytes:
+    """Odpowiedź na datagram, w ciszy powtarzany. `fits` odrzuca spóźnione odpowiedzi na inne pytania."""
     for connection.timeout_s in _UDP_WAITS_S:
         await connection.send(question)
         try:
-            return await connection.receive()
+            answer = await connection.receive()
+            while fits and not fits(answer):
+                answer = await connection.receive()
+            return answer
         except Silence:
             continue
     raise Silence("cisza mimo powtórzeń")
@@ -200,7 +206,7 @@ class Net:
         """
         async with self.connect(port, protocol, encrypted) as connection:
             if (protocol or (self.port and self.port.protocol)) == "udp":
-                return await _ask_udp(connection, question)
+                return await ask_udp(connection, question)
             if question:
                 await connection.send(question)
             answer = await connection.receive()
