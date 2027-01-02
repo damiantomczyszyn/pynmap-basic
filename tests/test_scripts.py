@@ -429,9 +429,8 @@ def test_zigbee2mqtt_with_a_password(network):
     (b"", False), (b"\x88\x02\x03\xe9", False), (_messages(state="online", devices=Z2M_DEVICES, info=None), False),
     (b"\x81\x02[]" + _messages(info="tekst")[:-9], False),
 ], ids=["cisza", "rozłączenie", "nie JSON", "zagnieżdżenie", "ping", "nic", "od razu koniec", "bez opisu", "urwane"])
-def test_zigbee2mqtt_tells_only_what_it_heard(network, monkeypatch, sent, known):
+def test_zigbee2mqtt_tells_only_what_it_heard(network, sent, known):
     """Ostrzeżenie o braku hasła może paść dopiero, gdy panel naprawdę coś o sobie powiedział."""
-    monkeypatch.setattr("pynmap.script_engine.ANSWER_TIMEOUT_S", 0.2)
     network.tcp[8080] = Panel(sent)
     result = network.run("zigbee2mqtt-info")
     assert (result and result.data) == ({
@@ -851,13 +850,13 @@ def test_banner(network, words, output):
     assert (result and result.output) == output
 
 
-@pytest.mark.parametrize("args, message", [("banner.timeout=100ms", None), ("banner.timeout=x", "czas")])
-def test_banner_does_not_wait_long(network, args, message):
+@pytest.mark.parametrize("args, message, waited_s", [
+    ("", None, 5), ("banner.timeout=100ms", None, 0.1), ("banner.timeout=x", "czas", 0)])
+def test_banner_does_not_wait_long(network, args, message, waited_s):
     network.tcp[2222] = _dialog()
-    started = time.monotonic()
     result = network.run("banner", args=args)
     assert result is None if message is None else message in result.output
-    assert time.monotonic() - started < 2
+    assert network.waited_s == pytest.approx(waited_s)
 
 
 # ---------------------------------------------------------------------------
@@ -968,10 +967,23 @@ def test_mqtt(network):
 
 def test_mqtt_stops_listening_after_a_while(network):
     network.tcp[1883] = _dialog(None, b"\x20\x02\0\0", None, _publish(b"a", b"1"))
-    started = time.monotonic()
     result = network.run("mqtt-subscribe", args="mqtt-subscribe.listen-time=200ms,mqtt-subscribe.topic=a")
     assert result.output == "\n  Topics and their most recent payloads: \n    a: 1"
-    assert time.monotonic() - started < 2
+    assert network.waited_s == pytest.approx(0.2)
+
+
+def test_mqtt_broker_that_never_stops(network):
+    async def broker(say, listen):
+        await listen()
+        await say(b"\x20\x02\0\0")
+        await listen()
+        for number in range(1000):
+            await say(_publish(b"licznik", str(number).encode()))
+            await asyncio.sleep(0.9)
+
+    network.tcp[1883] = broker
+    assert network.run("mqtt-subscribe").output == "\n  Topics and their most recent payloads: \n    licznik: 5"
+    assert network.waited_s == pytest.approx(5)
 
 
 def test_mqtt_long_message(network):
@@ -1221,10 +1233,7 @@ def test_dns_service_discovery_without_services(network, answer):
 @pytest.mark.parametrize("answer", [
     b"", b"\0" * 300, b"\xff" * 300, b"HTTP/1.1 200 OK\r\n\r\n", b"220 \r\n" * 50, "żółw\n".encode() * 50,
     b"\x16\x03\x01\0\x05abcde"], ids=["nic", "zera", "jedynki", "http", "220", "tekst", "tls"])
-def test_nonsense_never_breaks_a_script(network, monkeypatch, answer):
-    monkeypatch.setattr("pynmap.scripting._UDP_WAITS_S", (0.02,))
-    monkeypatch.setattr("pynmap.script_engine.ANSWER_TIMEOUT_S", 0.05)
-
+def test_nonsense_never_breaks_a_script(network, answer):
     async def babbles(say, listen):
         await say(answer)
         await listen()
@@ -1237,3 +1246,15 @@ def test_nonsense_never_breaks_a_script(network, monkeypatch, answer):
     report = network.scan("+all")
     found = [one for owner in (report, *report.results) for one in owner.scripts]
     assert not [one for one in found if "BŁĄD" in one.output or "przerwany" in one.output]
+
+
+@pytest.mark.parametrize("name", sorted(path.stem for path in BUILTIN_SCRIPTS.glob("*.py")))
+def test_silent_port_does_not_hold_a_script(network, name):
+    """Przyjmuje połączenie i nic nie mówi. Najdłużej trwa szukanie urządzeń Modbus pod każdym numerem."""
+    async def silent(say, listen):
+        while True:
+            await listen()
+
+    network.tcp[80] = network.udp[80] = silent
+    network.scan(f"+{name}")
+    assert network.waited_s < (90 if name == "modbus-discover" else 30)

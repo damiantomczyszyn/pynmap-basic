@@ -1,7 +1,8 @@
 """Początek rozmowy TLS: nasz ClientHello i odpowiedzi serwera."""
 
+import asyncio
+import contextlib
 import ssl
-import time
 
 import pytest
 from servers import CERTS, certificate, converse, says
@@ -80,10 +81,10 @@ def _openssl(hello, version, **settings):
     return outgoing.read()
 
 
-def _read(answer, version=TLS12, timeout_s=0.1):
+def _read(answer, version=TLS12):
     """Odpowiedź (porcja bajtów albo ich lista) przeczytana tak, jak robi to skrypt."""
     parts = [answer] if isinstance(answer, bytes) else answer
-    return converse(says(*parts), lambda connection: read_server_hello(connection, version), timeout_s)
+    return converse(says(*parts), lambda connection: read_server_hello(connection, version))
 
 
 def test_real_server_understands_tls_1_2():
@@ -146,12 +147,12 @@ def test_every_way_of_cutting_the_answer(answer):
 ])
 def test_no_waiting_for_what_will_not_come(answer, version):
     """Serwer czeka teraz na naszą odpowiedź, a my wiemy już wszystko."""
-    started = time.monotonic()
-    try:
-        _read([answer, None], version, timeout_s=5)
-    except WrongVersion:
-        pass
-    assert time.monotonic() - started < 2
+    async def conversation(connection):
+        with contextlib.suppress(WrongVersion):
+            await read_server_hello(connection, version)
+        return asyncio.get_running_loop().time()
+
+    assert converse(says(answer, None), conversation) == 0
 
 
 @pytest.mark.parametrize("rest", [

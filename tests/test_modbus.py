@@ -4,14 +4,9 @@ Skrypt modbus-discover.
 Oczekiwany tekst wypisał nmap 7.98 na urządzeniach, które odpowiadały tak samo.
 """
 
-import asyncio
-import time
-
 import pytest
 from modbus_server import DESCRIBE, HANG_UP, METER, WHO, Line, description, introduction, refusal
-from servers import Network, says
-
-from pynmap import script_engine
+from servers import says
 
 WHO_ARE_YOU, DESCRIBE_YOURSELF = b"\x11", b"\x2b\x0e\x01\0"
 NO_PATH, NO_ANSWER = 10, 11                       # odmowy bramy: nie ma tu takiego urządzenia
@@ -19,22 +14,10 @@ METER_IN_TABLE = {"Slave ID data": "\\x0C\\xFFPM710",
                   "Device identification": "Schneider Electric PM710 v03.110"}
 
 
-@pytest.fixture
-def network(monkeypatch):
-    return Network(monkeypatch)
-
-
-def ask(network, line, units=(1, 255, 247, 2, 3, 4, 5, 0), everyone=False, patience_s=60, long_wait_s=0.1,
-        **options):
-    """Wynik skryptu albo None. Lista numerów jest krótsza, żeby nie czekać na tyle ciszy."""
+def ask(network, line, everyone=False, **options):
     network.tcp[502] = line
-    (script,) = script_engine.choose("modbus-discover")
-    settings = {"LONG_WAIT_S": long_wait_s, "SHORT_WAIT_S": 0.01, "PAUSE_S": 0, "PATIENCE_S": patience_s}
-    script.action.__globals__.update(settings | ({"UNITS": units} if units else {}))
     args = "modbus-discover.aggressive=true" if everyone else ""
-    (result,) = network.scan(script, args=args, **options).results
-    assert len(result.scripts) <= 1
-    return result.scripts[0] if result.scripts else None
+    return network.run("modbus-discover", args=args, **options)
 
 
 def test_usual_device(network):
@@ -105,7 +88,7 @@ def test_description_without_an_end(network, more, following):
 def test_order_of_questions(network):
     """Najpierw numery, które mają jedyne urządzenia, a 0 na końcu."""
     line = Line({0: METER}, others=NO_ANSWER)
-    assert list(ask(network, line, units=None).data) == ["sid 0x0"]
+    assert list(ask(network, line).data) == ["sid 0x0"]
     assert [unit for unit, _question in line.asked] == [1, 255, 247, *range(2, 247), 0, 0]
 
 
@@ -136,12 +119,12 @@ def test_gateway_without_devices(network, everyone):
 
 def test_silence(network):
     """Po pierwszej ciszy czekamy krócej, a drugie pytanie dostają tylko najczęstsze numery."""
-    line, started = Line({}), time.perf_counter()
-    assert ask(network, line, long_wait_s=0.3) is None and network.service is None
-    assert time.perf_counter() - started < 2
+    line = Line({})
+    assert ask(network, line) is None and network.service is None
     assert line.calls == 1
-    assert [unit for unit, question in line.asked if question == WHO_ARE_YOU] == [1, 255, 247, 2, 3, 4, 5, 0]
+    assert [unit for unit, question in line.asked if question == WHO_ARE_YOU] == [1, 255, 247, *range(2, 247), 0]
     assert [unit for unit, question in line.asked if question == DESCRIBE_YOURSELF] == [1, 255, 247]
+    assert network.waited_s == pytest.approx(3 + 251 * 0.3 + 3)        # mieści się w PATIENCE_S
 
 
 @pytest.mark.parametrize("others", [HANG_UP, None])
@@ -165,16 +148,16 @@ def test_device_that_knows_only_the_other_question(network, others):
 def test_late_answers_reach_their_numbers(network):
     """Urządzenie 1 milczy, a pozostałe odpowiadają, gdy pytamy już następne. Na ostatnie jeszcze czekamy."""
     line = Line({2: {WHO: introduction(b"dwa")}, 3: {WHO: introduction(b"trzy")}, 0: {WHO: introduction(b"zero")}},
-                delay_s=0.03)
-    assert ask(network, line, everyone=True, long_wait_s=0.5).data == {
+                delay_s=0.8)
+    assert ask(network, line, everyone=True).data == {
         "sid 0x0": {"Slave ID data": "zero"}, "sid 0x2": {"Slave ID data": "dwa"},
         "sid 0x3": {"Slave ID data": "trzy"}}
 
 
 def test_slow_gateway_is_not_flooded(network):
     """Numer 1 przemilczała, ale skoro na następne odpowiada, to czekamy na każdą odpowiedź."""
-    line = Line({1: {}, 39: METER}, NO_ANSWER, delay_s=0.05)
-    assert ask(network, line, units=range(1, 40), long_wait_s=0.5).data == {"sid 0x27": METER_IN_TABLE}
+    line = Line({1: {}, 39: METER}, NO_ANSWER, delay_s=1.5)
+    assert ask(network, line).data == {"sid 0x27": METER_IN_TABLE}
     assert max(line.waiting) > 1
     assert set(line.waiting[20:]) == {0}
 
@@ -199,6 +182,7 @@ def test_device_that_was_busy(network):
             await line(say, listen)
 
     assert ask(network, busy_at_first).data == {"sid 0x1": METER_IN_TABLE}
+    assert network.waited_s == 1
 
 
 @pytest.mark.parametrize("answer", [b"HTTP/1.1 400 Bad Request\r\n\r\n", b"\0\1\0\0\0\1\x01\x11\0\0"])
@@ -213,14 +197,11 @@ def test_answer_to_something_else(network):
 
 
 def test_not_enough_time(network):
-    line = Line({1: METER, 3: METER}, NO_ANSWER)
-
-    async def thinks_long(say, listen):
-        await asyncio.sleep(0.04)
-        await line(say, listen)
-
-    assert ask(network, thinks_long, everyone=True, patience_s=0.02).data == {
-        "sid 0x1": METER_IN_TABLE, "note": "not every sid was checked, this list may be incomplete"}
+    line = Line({1: METER, 3: METER}, NO_ANSWER, delay_s=2)
+    assert ask(network, line, everyone=True).data == {
+        "sid 0x1": METER_IN_TABLE, "sid 0x3": METER_IN_TABLE,
+        "note": "not every sid was checked, this list may be incomplete"}
+    assert 90 < network.waited_s < 100
 
 
 def test_device_that_stops_accepting_connections(network):

@@ -4,8 +4,10 @@ SNMP: rozmowa z urządzeniem i skrypty, które z niej korzystają.
 Oczekiwany tekst wypisał nmap 7.98 na urządzeniach o tych samych wartościach.
 """
 
+import asyncio
+
 import pytest
-from servers import Network, converse, says
+from servers import converse, says
 from snmp_server import GET, GET_NEXT, Device, addresses, integer, interfaces, ip_address, octets
 
 from pynmap import asn1, snmp
@@ -16,16 +18,6 @@ SYSTEM = {"1.3.6.1.2.1.1.1.0": octets("Router"), "1.3.6.1.2.1.1.3.0": integer(13
 TABLE = {"1.5.1.1": integer(11), "1.5.1.2": integer(12), "1.5.1.10": integer(110),
          "1.5.2.1": integer(21), "1.5.2.10": integer(210), "1.5.3.2": integer(32)}
 BEHIND = {"1.5.30.1": integer(301), "1.6.0": octets("dalsza część drzewa")}
-
-
-@pytest.fixture
-def network(monkeypatch):
-    return Network(monkeypatch)
-
-
-@pytest.fixture(autouse=True)
-def short_waits(monkeypatch):
-    monkeypatch.setattr("pynmap.scripting._UDP_WAITS_S", (0.05, 0.05))
 
 
 def talk(device, conversation, community="public"):
@@ -165,9 +157,8 @@ def test_table_of_a_silent_device():
         talk(Device(TABLE, limit=0), lambda agent: agent.table("1.5.1"))
 
 
-def test_tree_without_end(monkeypatch):
+def test_tree_without_end():
     """Takie drzewo łatwo udawać, a skaner nie może w nim utknąć."""
-    monkeypatch.setattr(snmp, "PATIENCE_S", 0.2)
     device = Device({"1.5.1.1": integer(1)})
 
     def find(_kind, name):
@@ -177,11 +168,17 @@ def test_tree_without_end(monkeypatch):
 
     device.find = find
 
+    async def slow(say, listen):
+        async def say_later(answer):
+            await asyncio.sleep(0.5)
+            await say(answer)
+
+        await device(say_later, listen)
+
     async def conversation(agent):
         return len(await agent.table("1.5.1")), agent.fell_silent
 
-    found, cut = talk(device, conversation)
-    assert found > 5 and cut
+    assert talk(slow, conversation) == (121, True)          # minuta, dwa pytania na sekundę
 
 
 # ---------------------------------------------------------------------------

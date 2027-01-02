@@ -471,6 +471,7 @@ def test_service_that_does_not_want_to_talk_is_not_an_error(network, exc):
 
 def test_ordinary_function_runs_in_its_own_thread(network):
     """Skrypt bez async może czekać na sieć po swojemu i nie zatrzymuje reszty."""
+    network.new_loop = asyncio.new_event_loop
     both = threading.Barrier(2, timeout=5)
 
     def action(host, port, net):
@@ -485,6 +486,7 @@ def test_exception_in_an_ordinary_function(network):
     def action(host, port, net):
         raise LookupError("nie ma")
 
+    network.new_loop = asyncio.new_event_loop
     network.tcp[80] = None
     assert "LookupError: nie ma" in network.run(_script("moj", action)).output
 
@@ -503,6 +505,7 @@ def _blocks(host, port, net):
 @pytest.mark.parametrize("action", [_sleeps, _blocks])
 def test_time_limit(network, action):
     """O przerwanym skrypcie mówimy, żeby nie wyglądało, że nie miał nic do powiedzenia."""
+    network.new_loop = asyncio.new_event_loop
     network.tcp[80] = None
     started = time.monotonic()
     result = network.run(_script("moj", action), timeout_s=0.1)
@@ -512,7 +515,7 @@ def test_time_limit(network, action):
 
 def test_no_time_limit(network):
     async def action(host, port, net):
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(3600)
         return "ok"
 
     network.tcp[80] = None
@@ -522,11 +525,10 @@ def test_no_time_limit(network):
 def test_host_timeout_covers_scripts(network):
     """Gdy kończy się czas hosta, a nie skryptu, wyniku po prostu nie ma."""
     network.tcp[80] = None
-    opts = ScanOptions(host_timeout_s=0.2)
-    started = time.monotonic()
+    opts = ScanOptions(host_timeout_s=2)
     assert network.run(_script("moj", _sleeps), opts=opts) is None
+    assert 2 <= network.waited_s < 5
     assert network.run(_script("moj", _returns("ok")), opts=opts).output == "ok"
-    assert time.monotonic() - started < 3
 
 
 @pytest.mark.parametrize("opts, most", [
@@ -548,11 +550,9 @@ def test_how_many_at_once(network, opts, most):
     assert highest == most
 
 
-def test_progress(network, monkeypatch):
-    monkeypatch.setattr("pynmap.script_engine.CHECK_EVERY_S", 0.05)
-
+def test_progress(network):
     async def action(host, port, net):
-        await asyncio.sleep(0.05 * port.number)
+        await asyncio.sleep(port.number)
 
     seen = []
     network.tcp.update(dict.fromkeys(range(1, 9)))
@@ -650,8 +650,7 @@ def test_hanging_up_is_not_an_answer(network):
                      "moj 10.0.0.5 80/tcp: koniec: rozłączenie bez odpowiedzi"]
 
 
-def test_lost_datagram_is_sent_again(network, monkeypatch):
-    monkeypatch.setattr("pynmap.scripting._UDP_WAITS_S", (0.05, 0.1, 0.2))
+def test_lost_datagram_is_sent_again(network):
     heard = []
 
     async def answers_the_third(say, listen):
@@ -663,10 +662,10 @@ def test_lost_datagram_is_sent_again(network, monkeypatch):
     network.udp[161] = answers_the_third
     assert network.run(_asks(lambda net: net.ask("halo"))).output == "jestem"
     assert heard == [b"halo"] * 3
+    assert network.waited_s == 1 + 2
 
 
-def test_udp_silence_ends_the_script(network, monkeypatch):
-    monkeypatch.setattr("pynmap.scripting._UDP_WAITS_S", (0.02, 0.02))
+def test_udp_silence_ends_the_script(network):
     heard = []
 
     async def silent(say, listen):
@@ -675,7 +674,8 @@ def test_udp_silence_ends_the_script(network, monkeypatch):
 
     network.udp[161] = silent
     assert network.run(_asks(lambda net: net.ask("halo"))) is None
-    assert heard == [b"halo"] * 2
+    assert heard == [b"halo"] * 3
+    assert network.waited_s == 1 + 2 + 4
 
 
 def test_encryption_follows_the_port(network):

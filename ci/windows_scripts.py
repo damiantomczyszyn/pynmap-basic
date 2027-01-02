@@ -35,7 +35,8 @@ def scan() -> dict[str, ET.Element]:
 def value(script: ET.Element | None, *path: str) -> str:
     """Tekst elementu o podanych kluczach, pusty gdy go nie ma."""
     for key in path:
-        script = next((child for child in script or () if child.get("key") == key), None)
+        children = () if script is None else script
+        script = next((child for child in children if child.get("key") == key), None)
     return "" if script is None else script.text or ""
 
 
@@ -54,7 +55,7 @@ def main() -> int:
     tls_1_2 = [cipher for version in found.get("ssl-enum-ciphers", ()) if version.get("key") == "TLSv1.2"
                for cipher in version.iter("elem") if cipher.get("key") == "strength"]
     checks = {
-        "nazwa z pulpitu zdalnego": value(desktop, "NetBIOS_Computer_Name") == name[:15],
+        "nazwa z pulpitu zdalnego": value(desktop, "NetBIOS_Computer_Name").upper() == name[:15],
         "wersja z pulpitu zdalnego": value(desktop, "Product_Version") == platform.version(),
         "zegar z pulpitu zdalnego": is_now(value(desktop, "System_Time")),
         "certyfikat pulpitu zdalnego": value(certificate, "subject", "commonName").upper() == name,

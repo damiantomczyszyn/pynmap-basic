@@ -1,7 +1,5 @@
 """Skrypt ssl-enum-ciphers: o co pyta serwer i co z tego wychodzi."""
 
-import time
-
 import pytest
 from tls_server import REFUSED, SSL3, TLS10, TLS11, TLS12, TLS13, WRONG_VERSION, TlsServer, dhe_key
 
@@ -14,19 +12,9 @@ AES128, AES256, CHACHA20, RSA128, TRIPLE_DES = 0xC02F, 0xC030, 0xCCA8, 0x2F, 0x0
 RARE = [code for code, cipher in KNOWN.items() if not cipher.tls13][64:]
 
 
-@pytest.fixture(autouse=True)
-def impatient(monkeypatch):
-    monkeypatch.setattr(script_engine, "ANSWER_TIMEOUT_S", 0.05)
-
-
 def ask(network, server, port=443, rule="ssl-enum-ciphers", **options):
     network.tcp[port] = server
-    (script,) = script_engine.choose(rule)
-    script.action.__globals__.update(PAUSES_S=(0, 0, 0), LESS_PATIENT_S=0.02)
-    report = network.scan(script, **options)
-    found = [one for result in report.results for one in result.scripts]
-    assert len(found) <= 1
-    return found[0] if found else None
+    return network.run(rule, **options)
 
 
 def names(result, version):
@@ -182,12 +170,10 @@ def test_silence_after_the_known_ciphers(network):
     assert found.data["note"] == NOTE
 
 
-def test_shorter_waiting_after_the_first_silence(network, monkeypatch):
+def test_shorter_waiting_after_the_first_silence(network):
     """Pięć wersji po 10 s to prawie minuta na porcie, który i tak nic nie powie."""
-    monkeypatch.setattr(script_engine, "ANSWER_TIMEOUT_S", 0.5)
-    started = time.monotonic()
     assert ask(network, TlsServer({}, no_version=None)) is None
-    assert 0.5 <= time.monotonic() - started < 1
+    assert network.waited_s == pytest.approx(10 + 4 * 3)
 
 
 # Pytania: 3 o starsze wersje, 8 o szyfry (2 zgody i 6 odmów), o kolejność i 2 o nią całą
@@ -241,6 +227,7 @@ def test_refused_connection_is_tried_again(network, monkeypatch, every, complete
     else:
         assert found is None
         assert server.tries == 3               # a nie po trzy na każdą wersję
+        assert network.waited_s == 1 + 3
 
 
 @pytest.mark.parametrize("server, questions", [

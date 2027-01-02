@@ -516,7 +516,7 @@ pynmap/
 c_reference/       silnik -sT w C11, do porównania
 ci/                porównanie z nmapem, sztuczne sieci, skan kontenerów, diagnostyka
 docs/              architektura nmapa, stany portów, usługi, systemy, skrypty, C a Python, plany
-tests/             testy (pytest); simnet.py to symulowana sieć z wirtualnym zegarem
+tests/             testy (pytest); simnet.py i servers.py to sieci w pamięci z wirtualnym zegarem
 ```
 
 Od czego zacząć czytanie: [`docs/nmap-architecture.md`](docs/nmap-architecture.md)
