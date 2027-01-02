@@ -49,6 +49,15 @@ jobs:
       - name: Testy jako root (włącza testy -sS na raw socketach)
         run: sudo "$(which python)" -m pytest tests/ -q
 
+      - name: Trasa przez udawane routery, z rootem i bez
+        run: sudo "$(which python)" ci/tunnel_lab.py
+
+      - name: Skany w udawanej sieci ethernetowej
+        run: sudo "$(which python)" ci/ethernet_lab.py
+
+      - name: Czy -O rozpozna ten system
+        run: sudo "$(which python)" ci/own_stack.py
+
       - name: Build wersji C (-Wall -Wextra -Wpedantic)
         run: |
           # pipefail jest konieczny: domyslna powloka to 'bash -e' BEZ pipefail,
@@ -67,6 +76,148 @@ jobs:
         run: |
           make -C c_reference asan
           ASAN_OPTIONS=detect_leaks=1 ./c_reference/connect_scan 127.0.0.1 1-256 --open
+
+  # ---------------------------------------------------------------------
+  # 1b. Windows i macOS: czy skaner mówi prawdę o tamtejszym stosie TCP
+  # ---------------------------------------------------------------------
+  platforms:
+    name: Testy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Skaner kontra ten system
+        run: python ci/platform_probe.py
+
+      - name: To samo jako root (-sS musi odmówić, a nie skłamać)
+        if: runner.os == 'macOS'
+        run: sudo "$(which python)" ci/platform_probe.py
+
+      - name: Trasa przez udawane routery (macOS)
+        if: runner.os == 'macOS'
+        run: sudo "$(which python)" ci/tunnel_lab.py
+
+      - name: Czy -O rozpozna ten system, bez zapory i w trybie niewidocznym (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          sudo "$(which python)" ci/own_stack.py
+          firewall=/usr/libexec/ApplicationFirewall/socketfilterfw
+          sudo $firewall --setglobalstate on
+          sudo $firewall --setstealthmode on
+          sudo "$(which python)" ci/own_stack.py
+          sudo $firewall --setstealthmode off
+          sudo $firewall --setglobalstate off
+
+      # Windows nie ma własnej wirtualnej karty. Wintun to sterownik twórców
+      # WireGuarda; suma kontrolna pilnuje, żeby nikt go po drodze nie podmienił.
+      - name: Trasa przez udawane routery (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 --retry-all-errors -O https://www.wintun.net/builds/wintun-0.14.1.zip
+          echo "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51 *wintun-0.14.1.zip" | sha256sum -c
+          python -m zipfile -e wintun-0.14.1.zip .
+          export WINTUN_DLL="$RUNNER_TEMP\\wintun\\bin\\amd64\\wintun.dll"
+          echo "WINTUN_DLL=$WINTUN_DLL" >> "$GITHUB_ENV"
+          python "$GITHUB_WORKSPACE/ci/tunnel_lab.py"
+
+      # Na zwykłym komputerze zapora przepuszcza wybrane programy, a resztę sond
+      # połyka. Bez niej widać cały odcisk.
+      - name: Czy -O rozpozna ten system, z zaporą i bez (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          $python = (Get-Command python).Source
+          New-NetFirewallRule -DisplayName pynmap -Direction Inbound -Action Allow -Program $python | Out-Null
+          python ci/own_stack.py
+          $behind_firewall = $LASTEXITCODE
+          Set-NetFirewallProfile -All -Enabled False
+          python ci/own_stack.py
+          $open = $LASTEXITCODE
+          Set-NetFirewallProfile -All -Enabled True
+          Remove-NetFirewallRule -DisplayName pynmap
+          exit ($behind_firewall + $open)
+
+      - name: Testy
+        run: |
+          python -m pip install "pytest>=8.0"
+          python -m pytest tests/ -q
+
+      # Npcap 0.96 widzi tylko karty, które były przy starcie sterownika, więc karty
+      # do udawanej sieci powstają przed nim.
+      - name: Karty do udawanej sieci ethernetowej
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        timeout-minutes: 5
+        run: python ci/ethernet_lab.py --cards
+
+      # Npcapa nie wolno rozpowszechniać, więc instalator pochodzi stamtąd, skąd
+      # bierze go CI Scapy. 0.96 to ostatnia darmowa wersja, która instaluje się
+      # bez klikania; suma kontrolna pilnuje, żeby nikt jej nie podmienił.
+      - name: Instalacja Npcapa
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        timeout-minutes: 5
+        run: |
+          $installer = "$env:RUNNER_TEMP\npcap-0.96.exe"
+          $url = 'https://github.com/secdev/secdev.github.io/raw/refs/heads/master/public/ci/npcap-0.96.exe'
+          Invoke-WebRequest $url -OutFile $installer -MaximumRetryCount 5 -RetryIntervalSec 5
+          if ((Get-FileHash $installer).Hash -ne '83667E1306FDCF7F9967C10277B36B87E50EE8812E1EE2BB9443BDD065DC04A1') {
+            throw 'Inna suma kontrolna instalatora'
+          }
+          $options = '/loopback_support=yes', '/winpcap_mode=no', '/S'
+          $done = Start-Process $installer -ArgumentList $options -Wait -PassThru
+          if ($done.ExitCode) { throw "Instalator zwrócił $($done.ExitCode)" }
+          Get-NetAdapter | Format-Table Name, InterfaceDescription, Status, MacAddress
+          reg query HKLM\SYSTEM\CurrentControlSet\Services\npcap /s
+          reg query HKLM\SOFTWARE\Npcap /s
+          exit 0
+
+      - name: Skaner kontra ten system, z Npcapem
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: python ci/platform_probe.py
+
+      - name: Skany w udawanej sieci ethernetowej
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        timeout-minutes: 5
+        run: python ci/ethernet_lab.py
+
+      - name: Trasa przez VPN, którego Npcap nie obsłuży
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: python ci/tunnel_lab.py
+
+      - name: Testy z Npcapem
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: python -m pytest tests/ -q
+
+  # ---------------------------------------------------------------------
+  # 1c. Te same polecenia w nmapie i w pynmap, ten sam cel, porównanie wyników
+  # ---------------------------------------------------------------------
+  nmap:
+    name: Porównanie z prawdziwym nmapem
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalacja nmapa
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq nmap nftables libxml2-utils
+
+      - name: Scenariusze w izolowanej sieci
+        run: sudo "$(which python)" ci/nmap_diff.py
 
   # ---------------------------------------------------------------------
   # 2. Realny test sieciowy: usługi w kontenerach, skanowane przez docker0
@@ -141,6 +292,20 @@ jobs:
 
           cat scan-summary.md >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Rozpoznanie usług (-sV) wbudowaną bazą
+        run: |
+          NGINX="${{ steps.targets.outputs.nginx }}"
+          REDIS="${{ steps.targets.outputs.redis }}"
+          python3 -m pynmap -sT -sV -T4 -n -p 80,6379 --versiondb pynmap/service-probes \
+            "$NGINX" "$REDIS" | tee /tmp/sv.txt
+          grep -E '^80/tcp +open +http +nginx [0-9]' /tmp/sv.txt
+          grep -E '^6379/tcp +open +redis +Redis .*[0-9]' /tmp/sv.txt
+
+          echo "### Usługi i ich wersje (\`-sV\`)" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^(PORT|[0-9]+/tcp +open)' /tmp/sv.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
       - name: Porównanie wersji C z wersją Python na tych samych celach
         run: |
           NGINX="${{ steps.targets.outputs.nginx }}"
@@ -173,7 +338,7 @@ jobs:
         run: |
           SUBNET="$(echo "${{ steps.targets.outputs.nginx }}" | cut -d. -f1-3)"
           sudo "$(which python)" -m pynmap -sT -p 80 -n --reason \
-            -T5 --max-retries 0 "$SUBNET.250" || true
+            -Pn -T5 --max-retries 0 "$SUBNET.250" || true
 
       - name: Logi kontenerów przy niepowodzeniu
         if: failure()
@@ -236,14 +401,16 @@ jobs:
   # ---------------------------------------------------------------------
   pages:
     name: Publikacja na GitHub Pages
-    needs: [test, network, page]
-    # needs.network.result jest sprawdzany CELOWO: job `network` weryfikuje,
-    # ze skaner zwraca prawidlowe stany portow na prawdziwym ruchu. Bez tego
-    # warunku strona publikowala sie, mimo ze realny skan wykryl rozbieznosc —
-    # a naglowek tego joba obiecuje, ze publiczny URL odpowiada PRZETESTOWANEMU
-    # commitowi. Samo BRAK artefaktu nadal nie blokuje publikacji (krok
-    # download ma continue-on-error) — to inna sytuacja niz oblany skan.
-    if: ${{ always() && needs.test.result == 'success' && needs.page.result == 'success' && needs.network.result == 'success' && github.ref == 'refs/heads/main' }}
+    needs: [test, platforms, nmap, network, page]
+    # Publiczny adres ma odpowiadać PRZETESTOWANEMU commitowi, więc oblany
+    # którykolwiek job wstrzymuje publikację. Nie wstrzymuje jej brak wolnej
+    # maszyny z macOS (GitHub kończy taki job jako "cancelled") ani brak
+    # artefaktu ze skanem (krok download ma continue-on-error).
+    if: >-
+      ${{ always() && github.ref == 'refs/heads/main'
+      && !contains(needs.*.result, 'failure')
+      && needs.test.result == 'success' && needs.nmap.result == 'success'
+      && needs.network.result == 'success' && needs.page.result == 'success' }}
     runs-on: ubuntu-latest
 
     permissions:

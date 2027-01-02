@@ -10,7 +10,7 @@ Składa katalog strony do publikacji.
   * strona działa też z file:// (fetch na file:// blokuje CORS).
 
 Do przeglądarki trafia wyłącznie warstwa algorytmiczna. Moduły
-scan_connect i scan_syn wymagają socketów, których tam nie ma, więc
+scan_connect i scan_raw wymagają socketów, których tam nie ma, więc
 celowo ich tu nie ma — razem z pakietowym __init__.py, który je importuje.
 
 Użycie: python3 web/build_site.py site/ [--scan wynik.json]
@@ -65,7 +65,7 @@ def build(out_dir: Path, scan_json: Path | None = None) -> int:
     sources["bridge.py"] = bridge.read_text(encoding="utf-8")
 
     # Pakietowy __init__ celowo pusty — prawdziwy importuje scan_connect
-    # i scan_syn, które w przeglądarce nie mają jak działać.
+    # i scan_raw, które w przeglądarce nie mają jak działać.
     sources["pynmap/__init__.py"] = ""
 
     banner = (

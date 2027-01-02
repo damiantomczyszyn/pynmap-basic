@@ -8,9 +8,24 @@ wyglądającą bzdurę, co jest groźniejsze niż czysty błąd.
 """
 
 import json
+import subprocess
+import sys
 
 import bridge
+import build_site
 import pytest
+
+
+def test_page_has_every_module_it_needs(tmp_path):
+    """Przeglądarka dostaje kilka modułów, więc żaden z nich nie może sięgać po resztę."""
+    assert build_site.build(tmp_path) == 0
+    script = (tmp_path / "modules.js").read_text(encoding="utf-8")
+    (tmp_path / "pynmap").mkdir()
+    for path, text in json.loads(script[script.index("{"):script.rindex(";")]).items():
+        (tmp_path / path).write_text(text, encoding="utf-8")
+    done = subprocess.run([sys.executable, "-c", "import bridge"], cwd=tmp_path,
+                          capture_output=True, text=True, check=False)
+    assert done.returncode == 0, done.stderr
 
 # ---------------------------------------------------------------------------
 # Rozpoznawanie, czy specyfikacja wymaga DNS
@@ -54,7 +69,7 @@ def test_wasm_guard_allows_literals(monkeypatch):
     result = bridge.parse_targets("10.0.0.0/30")
 
     assert result["ok"] is True
-    assert result["targets"] == ["10.0.0.1", "10.0.0.2"]
+    assert result["targets"] == ["10.0.0.0", "10.0.0.1", "10.0.0.2", "10.0.0.3"]
 
 
 # ---------------------------------------------------------------------------
@@ -152,6 +167,16 @@ def test_cwnd_group_drop_is_gentler():
     assert res["steps"][6]["cwnd"] == 7.5      # 15/2, nie do 1
 
 
+def test_cwnd_silence_does_not_shrink_but_speeds_up_growth():
+    """
+    Cisza to zwykle firewall. Okno ma stać, a odpowiedź po niej nadrabiać
+    za sondy, na które nikt nie odpowie.
+    """
+    steps = bridge.cwnd_trace("aattta", template=3)["steps"]
+    assert [s["cwnd"] for s in steps] == [10.0, 11.0, 12.0, 12.0, 12.0, 12.0, 14.0]
+    assert [s["event"] for s in steps[3:6]] == ["cisza"] * 3
+
+
 def test_cwnd_ignores_unknown_event_letters():
     res = bridge.cwnd_trace("a?!a", template=3)
     assert len(res["steps"]) == 3              # start + 2 x ack
@@ -169,9 +194,9 @@ def test_cwnd_reports_template_params():
 
 
 def test_parse_ports_resolves_service_names():
-    res = bridge.parse_ports("http,redis")
+    res = bridge.parse_ports("https,redis")
     assert res["ok"] is True
-    assert [p["port"] for p in res["ports"]] == [80, 6379]
+    assert [p["port"] for p in res["ports"]] == [443, 6379]
 
 
 def test_parse_ports_reports_error_text():

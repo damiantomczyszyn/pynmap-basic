@@ -168,12 +168,13 @@ sieci wewnętrznej.
   ty: "dorób ACK scan"
         │
         ▼
-  Claude Code (chmura)  ── pisze, buduje, uruchamia 164 testy
+  Claude Code (chmura)  ── pisze, buduje, uruchamia testy
         │
         │  git push
         ▼
-  GitHub ──┬─→ Actions: ruff, pytest na 3.10 i 3.13, build C z -Wall,
-           │            ASAN, potem realny skan nginxa i redisa
+  GitHub ──┬─→ Actions: ruff, pytest na Linuksie, Windowsie i macOS, build C
+           │            z -Wall i ASAN, porównanie z prawdziwym nmapem,
+           │            realny skan nginxa i redisa
            │            w kontenerach przez mostek docker0
            │                    │
            │                    │  wynik jako JSON
@@ -187,9 +188,9 @@ sieci wewnętrznej.
 Koszt: zero. Repo jest publiczne, więc minuty Actions są nielimitowane,
 a Pages nie ma limitu czasu.
 
-Co ważne: Pages deployuje się **tylko wtedy, gdy testy przeszły**
-(`needs: [test, network]` plus warunek na `needs.test.result`), więc
-publiczna strona zawsze odpowiada commitowi, który przeszedł CI.
+Co ważne: Pages deployuje się **tylko wtedy, gdy testy przeszły** (`needs`
+i warunek `if` w jobie `pages`), więc publiczna strona zawsze odpowiada
+commitowi, który przeszedł CI.
 
 ---
 

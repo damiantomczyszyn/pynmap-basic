@@ -1,0 +1,709 @@
+# Baza sond pynmap-basic dla -sV
+#
+# Napisana od zera na podstawie specyfikacji i odpowiedzi prawdziwych programów,
+# na licencji MIT jak reszta projektu. Używana, gdy w systemie nie ma nmapa,
+# a gdy jest, uzupełnia jego bazę o to, czego ona nie zna (głównie dom i IoT).
+#
+# Format jest ten sam co w nmap-service-probes. Skrócony opis jest w nagłówku
+# service_probes.py, a jak dopisać własne urządzenie: docs/wykrywanie-wersji.md.
+# Kolejność ma znaczenie: wygrywa pierwszy pasujący wzorzec, więc szczegółowe są
+# przed ogólnymi. Poza komentarzami plik ma same znaki ASCII.
+#
+# Każdy wzorzec ma próbkę odpowiedzi w tests/service_samples.py i test tego pilnuje.
+
+# Drukarki drukują wszystko, co przyjdzie na te porty
+Exclude T:9100-9107
+
+##############################################################################
+# TCP: usługi, które przedstawiają się same
+##############################################################################
+
+Probe TCP NULL q||
+totalwaitms 4000
+tcpwrappedms 2000
+
+# --- SSH
+match ssh m|^SSH-([\d.]+)-OpenSSH_([\w.]+) Ubuntu-([^\r\n]+)| p/OpenSSH/ v/$2 Ubuntu $3/ i/Ubuntu Linux; protocol $1/ o/Linux/ cpe:/a:openbsd:openssh:$2/ cpe:/o:linux:linux_kernel/
+match ssh m%^SSH-([\d.]+)-OpenSSH_([\w.]+) (Debian|Raspbian)-([^\r\n]+)% p/OpenSSH/ v/$2 $3 $4/ i/protocol $1/ o/Linux/ cpe:/a:openbsd:openssh:$2/ cpe:/o:linux:linux_kernel/
+match ssh m|^SSH-([\d.]+)-OpenSSH_([\w.]+) FreeBSD-([^\r\n]+)| p/OpenSSH/ v/$2 FreeBSD $3/ i/protocol $1/ o/FreeBSD/ cpe:/a:openbsd:openssh:$2/ cpe:/o:freebsd:freebsd/
+match ssh m|^SSH-([\d.]+)-OpenSSH_for_Windows_([\w.]+)| p/OpenSSH for Windows/ v/$2/ i/protocol $1/ o/Windows/ cpe:/a:openbsd:openssh:$2/ cpe:/o:microsoft:windows/
+match ssh m|^SSH-([\d.]+)-OpenSSH_([\w.]+)| p/OpenSSH/ v/$2/ i/protocol $1/ cpe:/a:openbsd:openssh:$2/
+match ssh m|^SSH-([\d.]+)-dropbear_([\w.]+)| p/Dropbear sshd/ v/$2/ i/protocol $1/ cpe:/a:dropbear_ssh_project:dropbear_ssh:$2/
+match ssh m|^SSH-([\d.]+)-dropbear| p/Dropbear sshd/ i/protocol $1/
+match ssh m|^SSH-([\d.]+)-ROSSSH| p/MikroTik RouterOS sshd/ i/protocol $1/ o/RouterOS/ d/router/ cpe:/o:mikrotik:routeros/
+match ssh m|^SSH-([\d.]+)-Cisco-([\d.]+)| p/Cisco SSH/ v/$2/ i/protocol $1/ o/IOS/ cpe:/o:cisco:ios/
+match ssh m|^SSH-([\d.]+)-([^\r\n]+)| p/$2/ i/protocol $1/
+
+# --- FTP
+match ftp m|^220 \(vsFTPd ([\d.]+)\)| p/vsftpd/ v/$1/ o/Unix/ cpe:/a:vsftpd:vsftpd:$1/
+match ftp m|^220 ProFTPD ([\d.]+\w*) Server| p/ProFTPD/ v/$1/ o/Unix/ cpe:/a:proftpd:proftpd:$1/
+match ftp m|^220 ProFTPD Server| p/ProFTPD/ o/Unix/ cpe:/a:proftpd:proftpd/
+match ftp m|^220-+ Welcome to Pure-FTPd| p/Pure-FTPd/ o/Unix/ cpe:/a:pureftpd:pure-ftpd/
+match ftp m|^220-FileZilla Server(?: version)? ([\d.]+)| p/FileZilla ftpd/ v/$1/ o/Windows/ cpe:/a:filezilla-project:filezilla_server:$1/
+match ftp m|^220[ -]Microsoft FTP Service| p/Microsoft ftpd/ o/Windows/ cpe:/a:microsoft:ftp_service/ cpe:/o:microsoft:windows/
+softmatch ftp m|^220[ -][^\r\n]*ftp|i
+
+# --- poczta
+match smtp m|^220 (\S+) ESMTP Postfix \(([^)]+)\)| p/Postfix smtpd/ i/$2/ h/$1/ cpe:/a:postfix:postfix/
+match smtp m|^220 (\S+) ESMTP Postfix| p/Postfix smtpd/ h/$1/ cpe:/a:postfix:postfix/
+match smtp m|^220 (\S+) ESMTP Exim ([\d._]+)| p/Exim smtpd/ v/$2/ h/$1/ cpe:/a:exim:exim:$2/
+match smtp m|^220 (\S+) ESMTP Sendmail ([\w.]+)| p/Sendmail/ v/$2/ h/$1/ cpe:/a:sendmail:sendmail:$2/
+match smtp m|^220 (\S+) ESMTP OpenSMTPD| p/OpenSMTPD/ h/$1/ cpe:/a:openbsd:opensmtpd/
+match smtp m|^220 (\S+) Microsoft ESMTP MAIL Service| p/Microsoft Exchange smtpd/ h/$1/ o/Windows/ cpe:/a:microsoft:exchange_server/ cpe:/o:microsoft:windows/
+softmatch smtp m|^220[ -][^\r\n]*SMTP|i
+match pop3 m|^\+OK [^\r\n]*Dovecot \((\w+)\) ready| p/Dovecot pop3d/ i/$1/ cpe:/a:dovecot:dovecot/
+match pop3 m|^\+OK [^\r\n]*Dovecot| p/Dovecot pop3d/ cpe:/a:dovecot:dovecot/
+softmatch pop3 m|^\+OK |
+match imap m|^\* OK [^\r\n]*Dovecot \((\w+)\) ready| p/Dovecot imapd/ i/$1/ cpe:/a:dovecot:dovecot/
+match imap m|^\* OK [^\r\n]*Dovecot| p/Dovecot imapd/ cpe:/a:dovecot:dovecot/
+match imap m|^\* OK [^\r\n]*Courier-IMAP| p/Courier imapd/ cpe:/a:courier-mta:courier-imap/
+match imap m|^\* OK [^\r\n]*Cyrus IMAP v?([\w.+-]+)| p/Cyrus imapd/ v/$1/ cpe:/a:cyrus:imap:$1/
+softmatch imap m|^\* OK [^\r\n]*IMAP|i
+
+# --- bazy danych. Pakiet MySQL: 3 bajty długości, numer, a dalej 0x0a (powitanie) albo 0xff (błąd)
+match mysql m|^.\0\0\0\x0a(?:5\.5\.5-)?([\d.]+)-MariaDB([^\0]*)\0|s p/MariaDB/ v/$1/ cpe:/a:mariadb:mariadb:$1/
+match mysql m|^.\0\0\0\x0a(\d+\.\d+\.\d+)([^\0]*)\0|s p/MySQL/ v/$1$2/ cpe:/a:mysql:mysql:$1/
+match mysql m%^..\0\0\xff..(?:#HY000)?Host '([^']+)' is not allowed to connect to this (MariaDB|MySQL) server%s p/$2/ i/access denied for $1/
+
+# --- zdalny pulpit i terminal
+match vnc m|^RFB 0{0,2}(\d{1,3})\.0{0,2}(\d{1,3})\n| p/VNC/ i/protocol $1.$2/
+match telnet m|^(?:\xff[\xfa-\xfe].)*\s*(?:[^\r\n]*\r?\n)*?([\w.-]+) login: |s p/Unix telnetd/ h/$1/
+match telnet m|User Access Verification\r\n| p/Cisco telnetd/ o/IOS/ cpe:/o:cisco:ios/
+softmatch telnet m|^\xff[\xfb-\xfe]|
+
+# --- pozostałe
+match rsync m|^@RSYNCD: ([\d.]+)| i/protocol version $1/
+match mpd m|^OK MPD ([\d.]+)\n| p/Music Player Daemon/ i/protocol $1/ cpe:/a:musicpd:music_player_daemon/
+match gpsd m|^\{"class":"VERSION","release":"([^"]+)"| p/gpsd/ v/$1/ cpe:/a:gpsd_project:gpsd:$1/
+match munin m|^# munin node at (\S+)| p/Munin node/ h/$1/
+match asterisk m|^Asterisk Call Manager/([\d.]+)| p/Asterisk Call Manager/ i/protocol $1/ cpe:/a:digium:asterisk/
+match openvpn-management m|^>INFO:OpenVPN Management Interface Version (\d+)| p/OpenVPN management/ i/protocol $1/ cpe:/a:openvpn:openvpn/
+match teamspeak3 m|^TS3\r?\n\r?Welcome to the TeamSpeak 3 ServerQuery| p/TeamSpeak 3 ServerQuery/ cpe:/a:teamspeak:teamspeak3/
+match nats m|^INFO \{.*"version":"([^"]+)"| p/NATS/ v/$1/ cpe:/a:nats:nats-server:$1/
+match nntp m|^200 (\S+) InterNetNews NNRP server INN ([\d.]+)| p/InterNetNews/ v/$2/ h/$1/ cpe:/a:isc:inn:$2/
+softmatch nntp m|^20[01] [^\r\n]*NNTP|i
+match irc m%^:(\S+) NOTICE (?:AUTH|\*) :% p/IRC server/ h/$1/
+match smux m|^A\x01\x02$| p/SNMP multiplexer/
+match coap m|^[\0-\xcf]\xe1|s i/over TCP/
+# Mumble (wewnątrz TLS): wiadomość Version z numerem i systemem
+match mumble m|^\0\0\0\0\0.\x08...\x12.([\d.]+)\x1a.(\w+)\x22.([ -~]+)\(\x80|s p/Mumble server/ v/$1/ i/$3/ o/$2/ cpe:/a:mumble:mumble:$1/
+
+##############################################################################
+# TCP: HTTP
+##############################################################################
+
+Probe TCP GetRequest q|GET / HTTP/1.0\r\n\r\n|
+rarity 1
+ports 80-90,591,631,1080,1400,1780,1880,1984,2375,3000-3005,3128,4000,4040,5000-5010,5050,5080,5357,5601,5984,5985,6052,6080,6081,7000,7001,7080,8000-8099,8123,8181,8200,8291,8384,8404,8500,8581,8880,8888,8899,9000-9003,9080,9090,9091,9117,9200,9999,10000,32400,49152-49157,51826
+sslports 443,444,2376,3001,4443,5001,5986,6443,7443,8006,8007,8123,8443-8448,8834,9443,10000,10443
+
+# --- inteligentny dom i IoT
+match http m|^HTTP/1\.[01] .*<title>Home Assistant</title>|s p/Home Assistant/ cpe:/a:home-assistant:home-assistant/
+match http m|^HTTP/1\.[01] 302 .*\r\nlocation: /onboarding\.html\r\n|s p/Home Assistant/ i/not set up yet/ cpe:/a:home-assistant:home-assistant/
+match http m|^HTTP/1\.[01] .*\r\nServer: (?:Sonoff-)?Tasmota/([\w.]+) \(([^)\r\n]+)\)|s p/Tasmota/ v/$1/ i/$2/ d/smart home device/
+match http m|^HTTP/1\.[01] .*https://oi\.esphome\.io/v(\d)/|s p/ESPHome web server/ i/interface v$1/ d/ESP32 or ESP8266 device/ cpe:/a:esphome:esphome/
+match http m%^HTTP/1\.[01] .*<title>ESPHome (?:Dashboard|Device Builder)%s p/ESPHome dashboard/ cpe:/a:esphome:esphome/
+match http m|^HTTP/1\.[01] .*<title>WLED[^<]*</title>|s p/WLED/ d/LED controller/
+match http m|^HTTP/1\.[01] .*\r\nServer: ShellyHTTP/([\w.]+)|s p/Shelly httpd/ v/$1/ d/smart home device/
+match http m|^HTTP/1\.[01] .*<title>(Shelly[^<]*)</title>|s p/$1/ d/smart home device/
+match http m|^HTTP/1\.[01] 404 .*\r\n\r\nNothing matches the given URI$|s p/ESP-IDF httpd/ d/ESP32 device/ cpe:/a:espressif:esp-idf/
+match http m|^HTTP/1\.[01] 404 .*\r\n\r\nNot found: /$|s p/Arduino WebServer/ d/ESP32 or ESP8266 device/
+match http m|^HTTP/1\.[01] .*\r\nServer: lwIP/([\w.]+)|s p/lwIP httpd/ v/$1/ d/embedded device/ cpe:/a:lwip_project:lwip:$1/
+match http m|^HTTP/1\.[01] .*<title>Zigbee2MQTT[^<]*</title>|s p/Zigbee2MQTT/
+match http m|^HTTP/1\.[01] .*<title>Node-RED[^<]*</title>|s p/Node-RED/ cpe:/a:nodered:node-red/
+match http m|^HTTP/1\.[01] .*\r\nSet-Cookie: csrf_token_P\d+=|s p/OctoPrint/ d/3D printer/ cpe:/a:octoprint:octoprint/
+match http m|^HTTP/1\.[01] .*<title>OctoPrint[^<]*</title>|s p/OctoPrint/ d/3D printer/ cpe:/a:octoprint:octoprint/
+match http m|^HTTP/1\.[01] .*\r\nContent-Type: application/hap\+json|s p/HomeKit Accessory Protocol/ d/smart home device/
+match http m|^HTTP/1\.[01] .*<title>hue personal wireless lighting</title>|s p/Philips Hue bridge/ d/smart home bridge/
+match http m|^HTTP/1\.[01] .*\r\nServer: Linux UPnP/1\.0 Sonos/([\w.-]+) \(([^)]+)\)|s p/Sonos/ v/$1/ i/$2/ o/Linux/ d/speaker/
+match http m|^HTTP/1\.[01] .*\r\nServer: Snapcast|s p/Snapcast/
+match http m|^HTTP/1\.[01] .*<title>go2rtc|s p/go2rtc/
+match http m|^HTTP/1\.[01] .*<title>Frigate</title>|s p/Frigate NVR/
+
+# --- kamery
+match http m%^HTTP/1\.[01] .*\r\nServer: (?:App-webs/|DNVRS-Webs|Hikvision-Webs)%s p/Hikvision httpd/ d/webcam/
+match http m|^HTTP/1\.[01] .*\r\nServer: uc-httpd ?/?([\d.]+)|s p/uc-httpd/ v/$1/ d/webcam/
+match http m%^HTTP/1\.[01] .*\r\nServer: GoAhead(?:-Webs|-http)?%s p/GoAhead httpd/ d/embedded device/ cpe:/a:embedthis:goahead/
+
+# --- routery, NAS, wirtualizacja, administracja
+match http m|^HTTP/1\.[01] .*\r\nServer: pve-api-daemon/([\d.]+)|s p/Proxmox VE/ i/API $1/ cpe:/a:proxmox:virtual_environment/
+match http m|^HTTP/1\.[01] .*URL=/?cgi-bin/luci|s p/OpenWrt LuCI/ o/Linux/ d/router/ cpe:/o:openwrt:openwrt/
+match http m|^HTTP/1\.[01] .*<h1>RouterOS v([\w.]+)</h1>|s p/MikroTik RouterOS/ v/$1/ o/RouterOS/ d/router/ cpe:/o:mikrotik:routeros:$1/
+match http m|^HTTP/1\.[01] .*<title>FRITZ!Box|s p/AVM FRITZ!Box/ d/router/
+match http m|^HTTP/1\.[01] .*<title>pfSense - Login</title>|s p/pfSense/ o/FreeBSD/ d/firewall/
+match http m|^HTTP/1\.[01] .*<title>[^<]*Synology[^<]*</title>|s p/Synology DiskStation/ o/Linux/ d/storage/
+match http m|^HTTP/1\.[01] .*\r\nServer: MiniServ/([\d.]+)|s p/Webmin/ v/$1/ cpe:/a:webmin:webmin:$1/
+match http m|^HTTP/1\.[01] .*\r\nServer: Docker/([\w.-]+) \((\w+)\)|s p/Docker API/ v/$1/ i/$2/ cpe:/a:docker:docker:$1/
+match http m|^HTTP/1\.[01] .*\r\nX-Jenkins: ([\w.]+)|s p/Jenkins/ v/$1/ cpe:/a:jenkins:jenkins:$1/
+match ipp m|^HTTP/1\.[01] .*\r\nServer: CUPS/([\w.]+)|s p/CUPS/ v/$1/ cpe:/a:apple:cups:$1/
+match http m|^HTTP/1\.[01] .*<title>Statistics Report for HAProxy</title>|s p/HAProxy/ i/statistics page/ cpe:/a:haproxy:haproxy/
+match http m|^HTTP/1\.[01] 503 Service Unavailable\r\n.*No server is available to handle this request|s p/HAProxy/ cpe:/a:haproxy:haproxy/
+match http m|^HTTP/1\.[01] .*cockpit-dark-theme|s p/Cockpit/ o/Linux/ cpe:/a:cockpit-project:cockpit/
+
+# --- media
+match http m|^HTTP/1\.[01] .*\r\nX-Plex-Protocol: |s p/Plex Media Server/ cpe:/a:plex:plex_media_server/
+match upnp m|^HTTP/1\.[01] .*\r\nServer: (\w+) DLNADOC/[\d.]+ UPnP/([\d.]+) MiniDLNA/([\w.]+)|s p/MiniDLNA/ v/$3/ i/$1; UPnP $2/ cpe:/a:minidlna_project:minidlna:$3/
+match upnp m|^HTTP/1\.[01] .*\r\nServer: ([^\r\n]*) UPnP/([\d.]+),? MiniUPnPd/([\w.]+)|s p/MiniUPnPd/ v/$3/ i/$1; UPnP $2/ d/router/ cpe:/a:miniupnp_project:miniupnpd:$3/
+match http m|^HTTP/1\.[01] .*\r\nServer: Icecast ([\w.]+)|s p/Icecast/ v/$1/ cpe:/a:xiph:icecast:$1/
+match http m|^HTTP/1\.[01] .*\r\nServer: Transmission|s p/Transmission/ cpe:/a:transmissionbt:transmission/
+
+# --- bazy danych
+match http m|^HTTP/1\.[01] .*"number" : "([\w.-]+)".*"tagline" : "You Know, for Search"|s p/Elasticsearch/ v/$1/ cpe:/a:elastic:elasticsearch:$1/
+match http m|^HTTP/1\.[01] .*"distribution" : "opensearch",\s+"number" : "([\w.-]+)"|s p/OpenSearch/ v/$1/ cpe:/a:amazon:opensearch:$1/
+match http m|^HTTP/1\.[01] .*\r\nServer: CouchDB/([\w.]+)|s p/CouchDB/ v/$1/ cpe:/a:apache:couchdb:$1/
+match http m|^HTTP/1\.[01] .*\r\nX-Influxdb-Version: v?([\w.-]+)|s p/InfluxDB/ v/$1/ cpe:/a:influxdata:influxdb:$1/
+match mongodb m|^HTTP/1\.[01] .*trying to access MongoDB over HTTP|s p/MongoDB/ cpe:/a:mongodb:mongodb/
+
+# --- serwery i biblioteki HTTP. Pośrednicy przed serwerami, bo przepuszczają ich nagłówek
+match http m|^HTTP/1\.[01] .*\r\nVia: [\d.]+ (\S+) \(Varnish/([\d.]+)\)|s p/Varnish/ v/$2/ h/$1/ cpe:/a:varnish-cache:varnish:$2/
+match http-proxy m|^HTTP/1\.[01] .*\r\nServer: squid/([\w.]+)|s p/Squid/ v/$1/ cpe:/a:squid-cache:squid:$1/
+match http m|^HTTP/1\.[01] .*\r\nServer: nginx/([\d.]+) \(([^)]+)\)|s p/nginx/ v/$1/ i/$2/ cpe:/a:nginx:nginx:$1/
+match http m|^HTTP/1\.[01] .*\r\nServer: nginx/([\d.]+)|s p/nginx/ v/$1/ cpe:/a:nginx:nginx:$1/
+match http m|^HTTP/1\.[01] .*\r\nServer: nginx\r\n|s p/nginx/ cpe:/a:nginx:nginx/
+match http m|^HTTP/1\.[01] .*\r\nServer: openresty/([\d.]+)|s p/OpenResty/ v/$1/ cpe:/a:openresty:openresty:$1/
+match http m%^HTTP/1\.[01] .*\r\nServer: Apache/([\d.]+) \((Unix|Win\d\d|[^)]+)\) ([^\r\n]+)%s p/Apache httpd/ v/$1/ i/$2; $3/ cpe:/a:apache:http_server:$1/
+match http m|^HTTP/1\.[01] .*\r\nServer: Apache/([\d.]+) \(([^)]+)\)|s p/Apache httpd/ v/$1/ i/$2/ cpe:/a:apache:http_server:$1/
+match http m|^HTTP/1\.[01] .*\r\nServer: Apache/([\d.]+)|s p/Apache httpd/ v/$1/ cpe:/a:apache:http_server:$1/
+match http m|^HTTP/1\.[01] .*\r\nServer: Apache\r\n|s p/Apache httpd/ cpe:/a:apache:http_server/
+match http m|^HTTP/1\.[01] .*\r\nServer: lighttpd/([\w.]+)|s p/lighttpd/ v/$1/ cpe:/a:lighttpd:lighttpd:$1/
+match http m|^HTTP/1\.[01] .*\r\nServer: Caddy|s p/Caddy httpd/ cpe:/a:caddyserver:caddy/
+match http m|^HTTP/1\.[01] .*\r\nServer: Microsoft-IIS/([\d.]+)|s p/Microsoft IIS httpd/ v/$1/ o/Windows/ cpe:/a:microsoft:internet_information_services:$1/ cpe:/o:microsoft:windows/
+match http m|^HTTP/1\.[01] .*\r\nServer: Microsoft-HTTPAPI/([\d.]+)|s p/Microsoft HTTPAPI httpd/ v/$1/ o/Windows/ cpe:/o:microsoft:windows/
+match http m|^HTTP/1\.[01] .*\r\nServer: Kestrel|s p/Microsoft Kestrel httpd/ i/ASP.NET Core/ cpe:/a:microsoft:asp.net_core/
+match http m|^HTTP/1\.[01] .*<title>Apache Tomcat/([\w.-]+)|s p/Apache Tomcat/ v/$1/ cpe:/a:apache:tomcat:$1/
+match http m|^HTTP/1\.[01] .*\r\nServer: Jetty\(([\w.-]+)\)|s p/Jetty/ v/$1/ cpe:/a:eclipse:jetty:$1/
+match http m|^HTTP/1\.[01] .*\r\nServer: Python/([\d.]+) aiohttp/([\w.]+)|s p/aiohttp/ v/$2/ i/Python $1/ cpe:/a:aiohttp:aiohttp:$2/ cpe:/a:python:python:$1/
+match http m|^HTTP/1\.[01] .*\r\nServer: Werkzeug/([\w.]+) Python/([\w.]+)|s p/Werkzeug httpd/ v/$1/ i/Python $2/ cpe:/a:palletsprojects:werkzeug:$1/ cpe:/a:python:python:$2/
+match http m%^HTTP/1\.[01] .*\r\nServer: (SimpleHTTP|BaseHTTP)/([\d.]+) Python/([\w.]+)%s p/Python $1/ v/$2/ i/Python $3/ cpe:/a:python:python:$3/
+match http m|^HTTP/1\.[01] .*\r\nServer: WSGIServer/([\d.]+) C?Python/([\w.]+)|s p/WSGIServer/ v/$1/ i/Python $2/ cpe:/a:python:python:$2/
+match http m|^HTTP/1\.[01] .*\r\nServer: TornadoServer/([\w.]+)|s p/Tornado httpd/ v/$1/ cpe:/a:tornadoweb:tornado:$1/
+match http m|^HTTP/1\.[01] .*\r\nX-Powered-By: Express\r\n|s p/Node.js Express/ cpe:/a:expressjs:express/
+match http m|^HTTP/1\.[01] 404 Not Found\r\n.*\r\n\r\n404 page not found\n$|s p%Go net/http server%
+match http m%^HTTP/1\.[01] .*\r\nServer: Mongoose(?:/|\s+)([\d.]+)%s p/Mongoose httpd/ v/$1/ d/embedded device/ cpe:/a:cesanta:mongoose:$1/
+
+# --- gdy nie znamy produktu: to, co serwer mówi o sobie, a w ostateczności tytuł strony.
+# Dopasowania ogólne, więc dokładniejsza odpowiedź na inne pytanie nadal wygra
+softmatch http m|^HTTP/1\.[01] \d\d\d.*\r\nServer: ([^\r\n]+)\r\n.*<title>\s*([^<]{1,60}?)\s*</title>|si p/$1/ i/title: $2/
+softmatch http m|^HTTP/1\.[01] \d\d\d.*\r\nServer: ([^\r\n]+)\r\n|si p/$1/
+softmatch http m|^HTTP/1\.[01] \d\d\d.*<title>\s*([^<]{1,60}?)\s*</title>|si i/title: $1/
+softmatch http m|^HTTP/1\.[01] \d\d\d|
+
+# Odpowiedzi innych usług na zapytanie HTTP
+match redis m|^-ERR wrong number of arguments for 'get' command\r\n| p/Redis/ cpe:/a:redis:redis/
+match redis m|^-DENIED Redis is running in protected mode| p/Redis/ i/protected mode/ cpe:/a:redis:redis/
+match redis m|^-NOAUTH Authentication required| p/Redis/ i/authentication required/ cpe:/a:redis:redis/
+match xmpp m|^<\?xml version='1\.0'\?><stream:stream .*xmlns:stream='http://etherx\.jabber\.org/streams'|s p/XMPP server/
+
+##############################################################################
+# TCP: szyfrowanie. Wynik "ssl" zaczyna rozpoznawanie od nowa wewnątrz TLS
+##############################################################################
+
+# RFC 5246: ClientHello TLS 1.2. Serwer samego TLS 1.3 odpowie alertem, a to wystarcza
+Probe TCP TlsHello q|\x16\x03\x01\0\x8f\x01\0\0\x8b\x03\x03pynmap-bpynmap-bpynmap-bpynmap-b\0\02\x13\x01\x13\x02\x13\x03\xc0+\xc0/\xc0,\xc00\xcc\xa9\xcc\xa8\xc0\t\xc0\x13\xc0\n\xc0\x14\0\x9c\0\x9d\0/\05\0<\0=\03\09\0\n\0\x05\0\x04\0\xff\x01\0\00\0\n\0\x0c\0\n\0\x1d\0\x17\0\x18\0\x19\x01\0\0\x0b\0\x02\x01\0\0\r\0\x16\0\x14\x04\x03\x05\x03\x06\x03\x08\x04\x08\x05\x08\x06\x04\x01\x05\x01\x06\x01\x02\x01|
+rarity 1
+ports 443,444,465,563,636,853,990,992-995,2376,4443,5001,5061,5671,5986,6443,6697,7443,8006,8007,8443-8448,8834,8883,9443,10443,27443,64738
+fallback GetRequest
+match ssl m|^[\x15\x16]\x03[\0-\x04]..|s
+
+##############################################################################
+# TCP: protokoły wierszowe
+##############################################################################
+
+Probe TCP GenericLines q|\r\n\r\n|
+rarity 1
+ports 21,23,25,110,143,587,2323
+fallback GetRequest
+
+Probe TCP Help q|HELP\r\n|
+rarity 3
+ports 21,25,587,2525,6660-6669,7000
+fallback GetRequest
+match smtp m|^220[ -][^\r\n]*SMTP.*\r\n214-Commands supported:\r\n214.*AUTH.*HELO|s p/Exim smtpd/ cpe:/a:exim:exim/
+match irc m|^:(\S+) 451 \S+ :Connection not registered\r\n| p/ngIRCd/ h/$1/ cpe:/a:barton:ngircd/
+match irc m|^:(\S+) 451 | p/IRC server/ h/$1/
+
+##############################################################################
+# TCP: konkretne protokoły, pytane na swoich portach (wszędzie: --version-all)
+##############################################################################
+
+# --- inteligentny dom i IoT
+
+# MQTT 3.1.1: CONNECT i od razu SUBSCRIBE na temat z wersją brokera. Mosquitto ją podaje.
+Probe TCP Mqtt q|\x10\x18\0\x04MQTT\x04\x02\0<\0\x0cpynmap-basic\x82\x18\0\x01\0\x13$SYS/broker/version\0|
+rarity 8
+ports 1883,1884
+sslports 8883
+match mqtt m|^\x20\x02\0\0.*mosquitto version ([\w.-]+)|s p/Mosquitto/ v/$1/ cpe:/a:eclipse:mosquitto:$1/
+match mqtt m|^\x20\x02\0[\x04\x05]| i/authentication required/
+softmatch mqtt m|^\x20\x02\0|
+
+# ESPHome, protokół dla Home Assistanta: HelloRequest otwartym tekstem...
+Probe TCP EspHome q|\0\x12\x01\n\x0cpynmap-basic\x10\x01\x18\n\0\0\t|
+rarity 8
+ports 6053
+match esphome m|^\0.\x02\x08.\x10.\x1a.(20\d\d\.[\w.-]+)\x22.([\w-]+)|s p/ESPHome native API/ v/$1/ h/$2/ d/ESP32 or ESP8266 device/ cpe:/a:esphome:esphome:$1/
+match esphome m|^\0.\x02\x08.\x10.\x1a.([\w-]+) \(esphome v([\w.-]+)\)|s p/ESPHome native API/ v/$2/ h/$1/ d/ESP32 or ESP8266 device/ cpe:/a:esphome:esphome:$2/
+softmatch esphome m|^\x01\0.\x01Bad indicator byte|s
+
+# ...a gdy urządzenie wymaga szyfrowania, zdradza nazwę i MAC jeszcze przed nim
+Probe TCP EspHomeNoise q|\x01\0\0|
+rarity 9
+ports 6053
+match esphome m|^\x01\0.\x01([\w-]+)\0([0-9a-f]{12})\0|s p/ESPHome native API/ i/encrypted; MAC $2/ h/$1/ d/ESP32 or ESP8266 device/ cpe:/a:esphome:esphome/
+
+# Wyoming: asystenci głosowi Home Assistanta (Whisper, Piper, openWakeWord)
+Probe TCP Wyoming q|{"type":"describe"}\n|
+rarity 9
+ports 10200,10300,10400,10700
+match wyoming m%^\{"type": ?"info".*"(asr|tts|wake|satellite)": ?\[?\{"name": ?"([^"]+)"%s p/Wyoming protocol/ i/$1: $2/
+match wyoming m|^\{"type": ?"info"| p/Wyoming protocol/
+
+Probe TCP Snapcast q|{"id":1,"jsonrpc":"2.0","method":"Server.GetRPCVersion"}\r\n|
+rarity 9
+ports 1705
+match snapcast m|^\{"id":1,"jsonrpc":"2\.0","result":\{"major":(\d+),"minor":(\d+),"patch":(\d+)\}\}| p/Snapcast control/ i/protocol $1.$2.$3/
+
+# --- sieci przemysłowe. Tylko odczyt tożsamości, nic, co zmienia stan sterownika
+
+# Modbus/TCP: Read Device Identification
+Probe TCP Modbus q|py\0\0\0\x05\x01+\x0e\x01\0|
+rarity 9
+ports 502
+match modbus m|^py\0\0...\x2b\x0e\x01...\x03\0.([^\x01]+)\x01.([^\x02]+)\x02.(.+)|s p/$1 $2/ v/$3/ d/PLC/
+match modbus m|^py\0\0\0\x03.\xab|s p/Modbus TCP/
+softmatch modbus m|^py\0\0|
+
+Probe TCP EtherNetIP q|c\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|
+rarity 9
+ports 44818
+match EtherNetIP-2 m|^\x63\0.{22}\x01\0\x0c\0..\x01\0.{16}..(..)(..)(.)(.)......[\x01-\x40]([ -~]+)|s p/$5/ v/$I(3,">").$I(4,">")/ d/PLC/
+
+# S7comm przez ISO-TSAP: samo nawiązanie połączenia
+Probe TCP S7 q|\x03\0\0\x16\x11\xe0\0\0\0\x01\0\xc0\x01\n\xc1\x02\x01\0\xc2\x02\x01\x02|
+rarity 9
+ports 102
+match iso-tsap m|^\x03\0\0\x16\x11\xd0\0\x01|s p/Siemens S7 PLC/ d/PLC/
+
+Probe TCP OpcUa q|HELF0\0\0\0\0\0\0\0\xff\xff\0\0\xff\xff\0\0\0\0\0\0\0\0\0\0\x10\0\0\0opc.tcp://pynmap|
+rarity 9
+ports 4840
+match opcua m|^ACKF| p/OPC UA server/
+match opcua m|^ERRF| p/OPC UA server/
+
+# --- bazy danych i kolejki
+Probe TCP Redis q|INFO server\r\n|
+rarity 6
+ports 6379,6380
+match redis m|^\$\d+\r\n.*redis_version:([\w.]+)\r\n.*os:(\w+)|s p/Redis key-value store/ v/$1/ o/$2/ cpe:/a:redis:redis:$1/
+match redis m|^\$\d+\r\n.*valkey_version:([\w.]+)|s p/Valkey key-value store/ v/$1/ cpe:/a:lfprojects:valkey:$1/
+match redis m|^-NOAUTH Authentication required| p/Redis key-value store/ i/authentication required/ cpe:/a:redis:redis/
+match redis m|^-DENIED Redis is running in protected mode| p/Redis key-value store/ i/protected mode/ cpe:/a:redis:redis/
+
+Probe TCP Memcached q|version\r\n|
+rarity 8
+ports 11211
+match memcached m|^VERSION ([\w.]+)\r\n| p/Memcached/ v/$1/ cpe:/a:memcached:memcached:$1/
+
+# PostgreSQL 3.0: StartupMessage. Wersji nie zdradza, ale widać, czy wpuszcza
+Probe TCP Postgres q|\0\0\0'\0\x03\0\0user\0pynmap\0database\0postgres\0\0|
+rarity 8
+ports 5432,5433
+match postgresql m|^R\0\0\0\x08\0\0\0\0.*server_version\0([\w.]+)|s p/PostgreSQL DB/ v/$1/ i/no password/ cpe:/a:postgresql:postgresql:$1/
+match postgresql m|^E.*C28000\0.*no pg_hba\.conf entry|s p/PostgreSQL DB/ i/access denied for this address/ cpe:/a:postgresql:postgresql/
+match postgresql m|^R\0\0\0.\0\0\0\x0a|s p/PostgreSQL DB/ i/SCRAM password/ cpe:/a:postgresql:postgresql/
+match postgresql m|^R\0\0\0\x0c\0\0\0\x05| p/PostgreSQL DB/ i/MD5 password/ cpe:/a:postgresql:postgresql/
+match postgresql m%^E\0\0..S(?:FATAL|ERROR)%s p/PostgreSQL DB/ cpe:/a:postgresql:postgresql/
+
+Probe TCP Mongo q|8\0\0\0yp\0\0\0\0\0\0\xdd\x07\0\0\0\0\0\0\0#\0\0\0\x10buildInfo\0\x01\0\0\0\x02$db\0\x06\0\0\0admin\0\0|
+rarity 8
+ports 27017-27019
+match mongodb m|^.{16}.*\x02version\0.\0\0\0([\d.]+[\w.-]*)\0|s p/MongoDB/ v/$1/ cpe:/a:mongodb:mongodb:$1/
+match mongodb m|^.{8}yp\0\0\xdd\x07\0\0|s p/MongoDB/ cpe:/a:mongodb:mongodb/
+
+Probe TCP MsSql q|\x12\x01\0/\0\0\0\0\0\0\x1a\0\x06\x01\0 \0\x01\x02\0!\0\x01\x03\0"\0\x04\x04\0&\0\x01\xff\x0f\0\0\0\0\0\x02\0\0\0\0\0\0|
+rarity 9
+ports 1433
+# Odpowiedź PRELOGIN: przesunięcie wersji zależy od tego, ile opcji serwer odsyła
+match ms-sql-s m%^\x04\x01.{6}\0(?:\0\x15\0\x06.{16}|\0\x1a\0\x06.{21}|\0\x1f\0\x06.{26}|\0\x24\0\x06.{31})(.)(.)(..)%s p/Microsoft SQL Server/ v/$I(1,">").$I(2,">").$I(3,">")/ o/Windows/ cpe:/a:microsoft:sql_server/
+
+Probe TCP Oracle q|\0B\0\0\x01\0\0\0\x018\x01,\0\0\x08\0\x7f\xffO\x98\0\0\0\x01\0 \0"\0\0\0\0\0\0(CONNECT_DATA=(COMMAND=version))|
+rarity 9
+ports 1521
+match oracle-tns m|TNSLSNR for ([^:]+): Version ([\d.]+)| p/Oracle TNS listener/ v/$2/ i/$1/ cpe:/a:oracle:database_server:$2/
+match oracle-tns m|^\0.\0\0[\x04\x0b]\0|s p/Oracle TNS listener/ cpe:/a:oracle:database_server/
+
+Probe TCP Amqp q|AMQP\0\0\t\x01|
+rarity 9
+ports 5672
+sslports 5671
+match amqp m|^\x01\0\0.*\x07productS\0\0\0\x08RabbitMQ\x07versionS\0\0\0.([\w.]+)|s p/RabbitMQ/ v/$1/ cpe:/a:vmware:rabbitmq:$1/
+match amqp m|^AMQP..(.)(.)|s p/AMQP server/ v/$I(1,">").$I(2,">")/
+softmatch amqp m|^\x01\0\0|
+
+Probe TCP Cassandra q|\x04\0\0\0\x05\0\0\0\0|
+rarity 9
+ports 9042
+match cassandra m|^[\x83-\x86]\0\0\0\x06.*CQL_VERSION\0\x01\0.([\d.]+)|s p/Apache Cassandra/ i/CQL $1/ cpe:/a:apache:cassandra/
+
+Probe TCP Kafka q|\0\0\0\x10\0\x12\0\0\0\0py\0\x06pynmap|
+rarity 9
+ports 9092
+match kafka m|^\0\0..\0\0py\0\0\0\0\0|s p/Apache Kafka/ cpe:/a:apache:kafka/
+
+Probe TCP ZooKeeper q|srvr\n|
+rarity 9
+ports 2181
+match zookeeper m|^Zookeeper version: ([\d.]+)| p/Apache ZooKeeper/ v/$1/ cpe:/a:apache:zookeeper:$1/
+match zookeeper m|^srvr is not executed because it is not in the whitelist| p/Apache ZooKeeper/ cpe:/a:apache:zookeeper/
+
+# --- nadzór i administracja
+Probe TCP Zabbix q|ZBXD\x01\r\0\0\0\0\0\0\0agent.version|
+rarity 9
+ports 10050,10051
+match zabbix m|^ZBXD\x01.{8}([\d.]+)|s p/Zabbix agent/ v/$1/ cpe:/a:zabbix:zabbix_agent:$1/
+
+Probe TCP Nut q|VER\n|
+rarity 9
+ports 3493
+match nut m|^Network UPS Tools upsd ([\w.]+)| p/Network UPS Tools upsd/ v/$1/ d/UPS/ cpe:/a:networkupstools:nut:$1/
+
+Probe TCP Ldap q|0s\x02\x01\x01cn\x04\0\n\x01\0\n\x01\0\x02\x01\0\x02\x01\0\x01\x01\0\x87\x0bobjectClass0N\x04\nvendorName\x04\rvendorVersion\x04\x0bdnsHostName\x04\x0enamingContexts\x04\x14supportedLDAPVersion|
+rarity 8
+ports 389,3268
+sslports 636,3269
+match ldap m|^0.{0,5}\x02\x01\x01d.*vendorName1.{1,3}\x04.([ -~]+?)0.*vendorVersion1.{1,3}\x04.([ -~]+)|s p/$1/ i/$2/
+match ldap m|^0.{0,5}\x02\x01\x01d.*dnsHostName1.{1,5}\x04.([\w.-]+?)0.{1,6}\x04.*namingContexts1.{1,5}\x04.([\w=,. -]+)|s p/Microsoft Active Directory LDAP/ i/$2/ h/$1/ o/Windows/ cpe:/o:microsoft:windows/
+match ldap m|^0.{0,5}\x02\x01\x01d.*namingContexts1.\x04.([\w=,. -]+)0|s p/LDAP server/ i/$1/
+match ldap m|^0.{0,5}\x02\x01\x01[de]|s p/LDAP server/
+
+Probe TCP DnsVersion q|\0\x1epy\x01\0\0\x01\0\0\0\0\0\0\x07version\x04bind\0\0\x10\0\x03|
+rarity 5
+ports 53
+sslports 853
+match domain m|^..py\x85.\0\x01\0\x01.*version\x04bind\0\0\x10\0\x03\xc0\x0c\0\x10\0\x03.......dnsmasq-([\w.]+)|s p/dnsmasq/ v/$1/ cpe:/a:thekelleys:dnsmasq:$1/
+match domain m|^..py\x85.\0\x01\0\x01.*version\x04bind\0\0\x10\0\x03\xc0\x0c\0\x10\0\x03.......(9\.[\w.]+[^\0]*)|s p/ISC BIND/ v/$1/ cpe:/a:isc:bind:$1/
+match domain m|^..py\x85.\0\x01\0\x01.*version\x04bind\0\0\x10\0\x03\xc0\x0c\0\x10\0\x03.......([ -~]+)|s p/$1/
+match domain m|^..py[\x80-\x85].|s
+
+Probe TCP Rpc q|\x80\0\0(pynm\0\0\0\0\0\0\0\x02\0\x01\x86\xa0\0\x01\x97\x7c\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|
+rarity 8
+ports 111,2049
+match rpcbind m|^\x80\0..pynm\0\0\0\x01\0{12}\0\0\0\x02(\0\0\0.)(\0\0\0.)|s i/versions $I(1,">")-$I(2,">"); RPC #100000/
+match rpcbind m|^\x80\0..pynm\0\0\0\x01|s i/RPC service/
+
+# --- Windows i zdalny dostęp. Samba wpisuje nazwę komputera w miejsce GUID
+Probe TCP Smb2 q|\0\0\0l\xfeSMB@\0\0\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0$\0\x04\0\x01\0\0\0\0\0\0\0pynmap-bpynmap-b\0\0\0\0\0\0\0\0\x02\x02\x10\x02\0\x03\x02\x03|
+rarity 8
+ports 139,445
+match netbios-ssn m|^\0...\xfeSMB@\0.{58}A\0...(.)..([a-z0-9_-]{1,15})\0|s p/Samba smbd/ i/SMB $I(1,">")/ h/$2/ cpe:/a:samba:samba/
+match microsoft-ds m|^\0...\xfeSMB@\0.{58}A\0...(.)|s p/SMB server/ i/SMB $I(1,">")/
+
+Probe TCP Rdp q|\x03\0\0\x13\x0e\xe0\0\0\0\0\0\x01\0\x08\0\x0b\0\0\0|
+rarity 8
+ports 3389
+# Windows wybiera uwierzytelnianie sieciowe (2 albo 8), którego xrdp nie zna
+match ms-wbt-server m|^\x03\0\0\x13\x0e\xd0\0\0\x124\0\x02\x01\x08\0[\0\x01]|s p/xrdp/ o/Linux/ cpe:/a:neutrinolabs:xrdp/
+match ms-wbt-server m|^\x03\0\0\x13\x0e\xd0|s p/Microsoft Terminal Services/ o/Windows/ cpe:/o:microsoft:windows/
+
+Probe TCP X11 q|l\0\x0b\0\0\0\0\0\0\0\0\0|
+rarity 9
+ports 6000-6009
+match X11 m|^\x01\0\x0b\0.{36}(?:The )?([\w. ,-]+)|s p/$1/ i/no access control/
+match X11 m|^\0.\x0b\0|s i/access denied/
+
+Probe TCP Adb q|CNXN\0\0\0\x01\0\x10\0\0\x07\0\0\02\x02\0\0\xbc\xb1\xa7\xb1host::\0|
+rarity 9
+ports 5555
+match adb m|^CNXN.{20}device::.*ro\.product\.model=([^;]+);|s p/Android Debug Bridge/ i/$1/ o/Android/ cpe:/o:google:android/
+match adb m|^AUTH| p/Android Debug Bridge/ i/authentication required/ o/Android/ cpe:/o:google:android/
+match adb m%^(?:CNXN|STLS)% p/Android Debug Bridge/ o/Android/ cpe:/o:google:android/
+
+# --- dźwięk, obraz, gry
+Probe TCP Rtsp q|OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n|
+rarity 6
+ports 554,5554,7000,8554,10554
+match rtsp m|^RTSP/1\.0 .*\r\nServer: ([^\r\n]+)|s p/$1/
+match rtsp m|^RTSP/1\.0 \d\d\d|
+
+Probe TCP Sip q|OPTIONS sip:pynmap SIP/2.0\r\nVia: SIP/2.0/TCP pynmap;branch=z9hG4bKpynmap;rport\r\nMax-Forwards: 70\r\nFrom: <sip:pynmap@pynmap>;tag=pynmap\r\nTo: <sip:pynmap>\r\nCall-ID: pynmap\r\nCSeq: 1 OPTIONS\r\nContact: <sip:pynmap@pynmap>\r\nAccept: application/sdp\r\nContent-Length: 0\r\n\r\n|
+rarity 8
+ports 5060
+sslports 5061
+match sip m%^SIP/2\.0 (\d\d\d[^\r\n]*)\r\n(?:.*\r\n)?(?:Server|User-Agent): ([^\r\n]+)%si p/$2/ i/Status: $1/
+match sip m|^SIP/2\.0 (\d\d\d[^\r\n]*)| i/Status: $1/
+
+Probe TCP Minecraft q|\x0c\0/\x06pynmapc\xdd\x01\x01\0|
+rarity 9
+ports 25565
+match minecraft m|"version":\s*\{"name":\s*"([^"]+)"|s p/Minecraft server/ v/$1/ cpe:/a:mojang:minecraft/
+
+# --- pozostałe
+Probe TCP Epmd q|\0\x01n|
+rarity 9
+ports 4369
+match epmd m|^\0\0\x11\x11name (\S+) at port (\d+)| p/Erlang Port Mapper Daemon/ i/$1 on port $2/
+match epmd m|^\0\0\x11\x11| p/Erlang Port Mapper Daemon/
+
+Probe TCP Socks5 q|\x05\x01\0|
+rarity 9
+ports 1080,9050,9150
+match socks5 m|^\x05\0$| i/no authentication/
+match socks5 m|^\x05[\x01-\xff]$| i/authentication required/
+
+##############################################################################
+# UDP. Te same pytania co w -sU (udp_payloads.py), plus TFTP
+##############################################################################
+
+Probe UDP DnsVersion q|py\x01\0\0\x01\0\0\0\0\0\0\x07version\x04bind\0\0\x10\0\x03|
+rarity 8
+totalwaitms 2500
+ports 53
+match domain m|^py\x85.\0\x01\0\x01.*version\x04bind\0\0\x10\0\x03\xc0\x0c\0\x10\0\x03.......dnsmasq-([\w.]+)|s p/dnsmasq/ v/$1/ cpe:/a:thekelleys:dnsmasq:$1/
+match domain m|^py\x85.\0\x01\0\x01.*version\x04bind\0\0\x10\0\x03\xc0\x0c\0\x10\0\x03.......(9\.[\w.]+[^\0]*)|s p/ISC BIND/ v/$1/ cpe:/a:isc:bind:$1/
+match domain m|^py\x85.\0\x01\0\x01.*version\x04bind\0\0\x10\0\x03\xc0\x0c\0\x10\0\x03.......([ -~]+)|s p/$1/
+softmatch domain m|^py[\x80-\x85]|
+
+Probe UDP DnsRoot q|py\x01\0\0\x01\0\0\0\0\0\0\0\0\x02\0\x01|
+rarity 8
+totalwaitms 2500
+ports 53
+match domain m|^py[\x80-\x85]|
+
+Probe UDP Ntp q|#\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|
+rarity 8
+totalwaitms 2500
+ports 123
+match ntp m|^[\x1c\x24\x5c\x64\x9c\xa4\xdc\xe4](.)|s i/stratum $I(1,">")/
+
+Probe UDP SnmpV1 q|0'\x02\x01\0\x04\x06public\xa0\x1a\x02\x02py\x02\x01\0\x02\x01\00\x0e0\x0c\x06\x08+\x06\x01\x02\x01\x01\x01\0\x05\0|
+rarity 8
+totalwaitms 2500
+ports 161
+match snmp m%^0.{1,3}\x02\x01\0\x04\x06public\xa2.*\x06\x08\x2b\x06\x01\x02\x01\x01\x01\0\x04(?:\x81.|\x82..)?[\0-\x7f]?(Linux (\S+) [ -~]+)%s p/SNMPv1 server/ i/public; $1/ h/$2/ o/Linux/
+match snmp m%^0.{1,3}\x02\x01\0\x04\x06public\xa2.*\x06\x08\x2b\x06\x01\x02\x01\x01\x01\0\x04(?:\x81.|\x82..)?[\0-\x7f]?([ -~]*Software: Windows[ -~]*)%s p/SNMPv1 server/ i/public; $1/ o/Windows/
+match snmp m%^0.{1,3}\x02\x01\0\x04\x06public\xa2.*\x06\x08\x2b\x06\x01\x02\x01\x01\x01\0\x04(?:\x81.|\x82..)?[\0-\x7f]?([ -~]{3,})%s p/SNMPv1 server/ i/public; $1/
+match snmp m|^0.{1,3}\x02\x01\0\x04\x06public\xa2|s p/SNMPv1 server/ i/public/
+
+Probe UDP SnmpV3 q|0:\x02\x01\x030\x0f\x02\x02py\x02\x03\0\xff\xe3\x04\x01\x04\x02\x01\x03\x04\x100\x0e\x04\0\x02\x01\0\x02\x01\0\x04\0\x04\0\x04\00\x12\x04\0\x04\0\xa0\x0c\x02\x02py\x02\x01\0\x02\x01\00\0|
+rarity 8
+totalwaitms 2500
+ports 161
+match snmp m|^0.*\x02\x01\x03.*\x04.\x80\0\x1f\x88|s p/net-snmp/ i/SNMPv3/ cpe:/a:net-snmp:net-snmp/
+match snmp m|^0.*\x02\x01\x03|s p/SNMPv3 server/
+
+Probe UDP NetBiosNames q|py\0\0\0\x01\0\0\0\0\0\0 CKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\0\0!\0\x01|
+rarity 8
+totalwaitms 2500
+ports 137
+match netbios-ns m|^py\x84\0.{52}.([^\0 ]+) *\0[\x04-\x64]\0.*?([^\0 ]+) *\0[\x84\xc4\xe4]\0.*[^\0]\0\0{46}|s p/Samba nmbd/ i/workgroup $2/ h/$1/ cpe:/a:samba:samba/
+match netbios-ns m|^py\x84\0.{52}.([^\0 ]+) *\0[\x04-\x64]\0.*?([^\0 ]+) *\0[\x84\xc4\xe4]\0|s p/NetBIOS name service/ i/workgroup $2/ h/$1/
+
+Probe UDP Mdns q|\0\0\0\0\0\x01\0\0\0\0\0\0\t_services\x07_dns-sd\x04_udp\x05local\0\0\x0c\x80\x01|
+rarity 8
+totalwaitms 2500
+ports 5353
+match mdns m|^\0\0\x84\0.*_esphomelib|s p/mDNS/ i/ESPHome/ d/ESP32 or ESP8266 device/
+match mdns m|^\0\0\x84\0.*_home-assistant|s p/mDNS/ i/Home Assistant/
+match mdns m|^\0\0\x84\0.*_googlecast|s p/mDNS/ i/Google Cast/ d/media device/
+match mdns m|^\0\0\x84\0.*_airplay|s p/mDNS/ i/AirPlay/ d/media device/
+match mdns m|^\0\0\x84\0|s p/mDNS/
+
+Probe UDP Ssdp q|M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 1\r\nST: upnp:rootdevice\r\n\r\n|
+rarity 8
+totalwaitms 2500
+ports 1900
+match upnp m|^HTTP/1\.1 200 OK\r\n.*SERVER: ([^\r\n]*?) ?UPnP/([\d.]+),? MiniUPnPd/([\w.]+)|si p/MiniUPnPd/ v/$3/ i/$1; UPnP $2/ d/router/ cpe:/a:miniupnp_project:miniupnpd:$3/
+match upnp m|^HTTP/1\.1 200 OK\r\n.*\r\nSERVER: ([^\r\n]+)|si p/$1/
+match upnp m|^HTTP/1\.1 200 OK\r\n|
+
+Probe UDP Sip q|OPTIONS sip:pynmap SIP/2.0\r\nVia: SIP/2.0/UDP pynmap;branch=z9hG4bKpynmap;rport\r\nMax-Forwards: 70\r\nFrom: <sip:pynmap@pynmap>;tag=pynmap\r\nTo: <sip:pynmap>\r\nCall-ID: pynmap\r\nCSeq: 1 OPTIONS\r\nContact: <sip:pynmap@pynmap>\r\nAccept: application/sdp\r\nContent-Length: 0\r\n\r\n|
+rarity 8
+totalwaitms 2500
+ports 5060
+match sip m%^SIP/2\.0 (\d\d\d[^\r\n]*)\r\n(?:.*\r\n)?(?:Server|User-Agent): ([^\r\n]+)%si p/$2/ i/Status: $1/
+match sip m|^SIP/2\.0 (\d\d\d[^\r\n]*)| i/Status: $1/
+
+Probe UDP Tftp q|\0\x01pynmap\0octet\0|
+rarity 8
+totalwaitms 2500
+ports 69
+match tftp m|^\0\x05\0.([ -~]*)|s p/TFTP server/ i/$1/
+match tftp m|^\0\x03\0\x01| p/TFTP server/
+
+Probe UDP Rpc q|pynm\0\0\0\0\0\0\0\x02\0\x01\x86\xa0\0\0\0\x02\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|
+rarity 8
+totalwaitms 2500
+ports 111
+match rpcbind m|^pynm\0\0\0\x01| i/RPC #100000/
+
+Probe UDP Kerberos q|jf0d\xa1\x03\x02\x01\x05\xa2\x03\x02\x01\n\xa4X0V\xa0\x07\x03\x05\0\0\0\0\0\xa2\x08\x1b\x06PYNMAP\xa3\x1b0\x19\xa0\x03\x02\x01\x02\xa1\x120\x10\x1b\x06krbtgt\x1b\x06PYNMAP\xa5\x11\x18\x0f19700101000000Z\xa7\x04\x02\x02py\xa8\x0b0\t\x02\x01\x12\x02\x01\x11\x02\x01\x17|
+rarity 8
+totalwaitms 2500
+ports 88
+match kerberos-sec m|^~.*\x18\x0f(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)Z|s i/server time: $1-$2-$3 $4:$5:$6Z/
+
+Probe UDP Ldap q|0%\x02\x01\x01c \x04\0\n\x01\0\n\x01\0\x02\x01\0\x02\x01\0\x01\x01\0\x87\x0bobjectClass0\0|
+rarity 8
+totalwaitms 2500
+ports 389
+match ldap m|^0.{0,5}\x02\x01\x01[de]|s i/connectionless/
+
+Probe UDP Ike q|pynmap-b\0\0\0\0\0\0\0\0\x01\x10\x02\0\0\0\0\0\0\0\0\x98\0\0\0\x7c\0\0\0\x01\0\0\0\x01\0\0\0p\x01\x01\0\x03\x03\0\0$\x01\x01\0\0\x80\x01\0\x07\x80\x0e\x01\0\x80\x02\0\x04\x80\x03\0\x01\x80\x04\0\x0e\x80\x0b\0\x01\x80\x0cp\x80\x03\0\0$\x02\x01\0\0\x80\x01\0\x07\x80\x0e\0\x80\x80\x02\0\x02\x80\x03\0\x01\x80\x04\0\x02\x80\x0b\0\x01\x80\x0cp\x80\0\0\0 \x03\x01\0\0\x80\x01\0\x05\x80\x02\0\x02\x80\x03\0\x01\x80\x04\0\x02\x80\x0b\0\x01\x80\x0cp\x80|
+rarity 8
+totalwaitms 2500
+ports 500
+match isakmp m|^pynmap-b.{8}[\x01\x0b\x21\x22]|s
+
+Probe UDP IkeNatT q|\0\0\0\0pynmap-b\0\0\0\0\0\0\0\0\x01\x10\x02\0\0\0\0\0\0\0\0\x98\0\0\0\x7c\0\0\0\x01\0\0\0\x01\0\0\0p\x01\x01\0\x03\x03\0\0$\x01\x01\0\0\x80\x01\0\x07\x80\x0e\x01\0\x80\x02\0\x04\x80\x03\0\x01\x80\x04\0\x0e\x80\x0b\0\x01\x80\x0cp\x80\x03\0\0$\x02\x01\0\0\x80\x01\0\x07\x80\x0e\0\x80\x80\x02\0\x02\x80\x03\0\x01\x80\x04\0\x02\x80\x0b\0\x01\x80\x0cp\x80\0\0\0 \x03\x01\0\0\x80\x01\0\x05\x80\x02\0\x02\x80\x03\0\x01\x80\x04\0\x02\x80\x0b\0\x01\x80\x0cp\x80|
+rarity 8
+totalwaitms 2500
+ports 4500
+match isakmp m|^\0\0\0\0pynmap-b|
+
+Probe UDP OpenVpn q|8pynmap-b\0\0\0\0\0|
+rarity 8
+totalwaitms 2500
+ports 1194
+match openvpn m|^\x40.{8}\x01\0\0\0\0pynmap-b|s p/OpenVPN/ cpe:/a:openvpn:openvpn/
+
+Probe UDP L2tp q|\xc8\x02\0:\0\0\0\0\0\0\0\0\x80\x08\0\0\0\0\0\x01\x80\x08\0\0\0\x02\x01\0\x80\n\0\0\0\x03\0\0\0\x03\x80\x0c\0\0\0\x07pynmap\x80\x08\0\0\0\tpy|
+rarity 8
+totalwaitms 2500
+ports 1701
+match l2tp m|^\xc8\x02.*\x80.\0\0\0\x08([ -~]+)|s p/$1/
+match l2tp m|^\xc8\x02|
+
+Probe UDP Stun q|\0\x01\0\0!\x12\xa4Bpynmap-bpynm|
+rarity 8
+totalwaitms 2500
+ports 3478
+match stun m|^\x01\x01..\x21\x12\xa4\x42pynmap-bpynm.*\x80\x22\0.([\w.-]+?)-([\d.]+)|s p/$1/ v/$2/
+match stun m|^\x01\x01..\x21\x12\xa4\x42pynmap-bpynm|s
+
+Probe UDP NatPmp q|\0\0|
+rarity 8
+totalwaitms 2500
+ports 5351
+match nat-pmp m|^\0\x80\0\0....(.)(.)(.)(.)$|s i/external IP $I(1,">").$I(2,">").$I(3,">").$I(4,">")/ d/router/
+match nat-pmp m|^\0\x80| d/router/
+
+Probe UDP Memcached q|py\0\0\0\x01\0\0version\r\n|
+rarity 8
+totalwaitms 2500
+ports 11211
+match memcached m|^py\0\0\0\x01\0\0VERSION ([\w.]+)\r\n| p/Memcached/ v/$1/ cpe:/a:memcached:memcached:$1/
+
+# --- inteligentny dom i automatyka
+Probe UDP Coap q|@\x01py\xbb.well-known\x04core|
+rarity 8
+totalwaitms 2500
+ports 5683
+match coap m|^[\x40-\x7f][\x40-\x5f]py|
+
+Probe UDP CoapDtls q|\x16\xfe\xff\0\0\0\0\0\0\0\0\0^\x01\0\0R\0\0\0\0\0\0\0R\xfe\xfdpynmap-bpynmap-bpynmap-bpynmap-b\0\0\0\x0c\xc0+\xc0/\xc0\xae\xc0\xa8\xc0\t\0\xae\x01\0\0\x1c\0\n\0\x06\0\x04\0\x17\0\x1d\0\x0b\0\x02\x01\0\0\r\0\x08\0\x06\x04\x03\x04\x01\x08\x04|
+rarity 8
+totalwaitms 2500
+ports 5684
+match dtls m|^[\x15\x16]\xfe[\xfd\xff]|
+
+Probe UDP Knx q|\x06\x10\x02\x03\0\x0e\x08\x01\0\0\0\0\0\0|
+rarity 8
+totalwaitms 2500
+ports 3671
+match knx m|^\x06\x10\x02\x04.{26}([^\0]{1,30})\0|s p/$1/ i%KNXnet/IP% d/building automation gateway/
+
+Probe UDP Bacnet q|\x81\n\0\x11\x01\x04\0\x05\x01\x0c\x0c\x02?\xff\xff\x19K|
+rarity 8
+totalwaitms 2500
+ports 47808
+match bacnet m|^\x81\x0a|s p%BACnet/IP device% d/building automation controller/
+
+Probe UDP EtherNetIP q|c\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|
+rarity 8
+totalwaitms 2500
+ports 44818
+match EtherNetIP-2 m|^\x63\0.{22}\x01\0\x0c\0..\x01\0.{16}......(.)(.)......[\x01-\x40]([ -~]+)|s p/$3/ v/$I(1,">").$I(2,">")/ d/PLC/
+
+# Kasa szyfruje XOR-em z poprzednim bajtem, więc ten sam początek JSON-a daje te same bajty
+Probe UDP Kasa q|\xd0\xf2\x81\xf8\x8b\xff\x9a\xf7\xd5\xef\x94\xb6\xd1\xb4\xc0\x9f\xec\x95\xe6\x8f\xe1\x87\xe8\xca\xf0\x8b\xf6\x8b\xf6|
+rarity 8
+totalwaitms 2500
+ports 9999
+match kasa m|^\xd0\xf2\x81\xf8\x8b\xff\x9a\xf7\xd5\xef\x94\xb6\xd1\xb4\xc0\x9f\xec\x95\xe6\x8f\xe1\x87\xe8\xca\xf0|s p/TP-Link Kasa/ d/smart plug or bulb/
+
+Probe UDP Tapo q|\x02\0\0\x01\0\0\0\0\0\0\0\0F<\xb5\xd3|
+rarity 8
+totalwaitms 2500
+ports 20002
+match tapo m|^\x02\0\0\x01.*"device_type":"[^"]*?(\w+)".*"device_model":"([^"]+)"|s p/TP-Link $2/ i/$1/ d/smart home device/
+match tapo m|^\x02\0\0\x01|s p/TP-Link Tapo/ d/smart home device/
+
+Probe UDP Yeelight q|M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1982\r\nMAN: "ssdp:discover"\r\nST: wifi_bulb\r\n\r\n|
+rarity 8
+totalwaitms 2500
+ports 1982
+match yeelight m|^HTTP/1\.1 200 OK\r\n.*\r\nmodel: (\w+)\r\nfw_ver: (\d+)|s p/Yeelight $1/ v/$2/ d/light bulb/
+
+# WS-Discovery: kamery ONVIF podaja nazwe i model w "scopes", drukarki i Windows tylko typ
+Probe UDP WsDiscovery q|<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery"><s:Header><a:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</a:Action><a:MessageID>urn:uuid:70796e6d-6170-4d62-a173-696370796e6d</a:MessageID><a:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</a:To></s:Header><s:Body><d:Probe/></s:Body></s:Envelope>|
+rarity 8
+totalwaitms 2500
+ports 3702
+match ws-discovery m|onvif://www\.onvif\.org/hardware/([^\s<]+)|s p/ONVIF camera/ i/$1/ d/webcam/
+match ws-discovery m|NetworkVideoTransmitter|s p/ONVIF camera/ d/webcam/
+match ws-discovery m|PrintDeviceType|s p/WS-Discovery/ d/printer/
+match ws-discovery m|ws/2005/04/discovery|s p/WS-Discovery/
+
+Probe UDP Wiz q|{"method":"getPilot","params":{}}|
+rarity 8
+totalwaitms 2500
+ports 38899
+match wiz m|^\{"method":"getPilot".*"mac":"([0-9a-f]{12})"| p/WiZ light/ i/MAC $1/ d/light bulb/
+match wiz m|^\{"method":"getPilot"| p/WiZ light/ d/light bulb/
+
+Probe UDP Lifx q|$\0\04pynm\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x02\0\0\0|
+rarity 8
+totalwaitms 2500
+ports 56700
+match lifx m|^..\0[\x14\x34\x54]pynm(......)\0\0|s p/LIFX light/ d/light bulb/
+
+Probe UDP Xiaomi q|!1\0 \xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff|
+rarity 8
+totalwaitms 2500
+ports 54321
+match miio m|^\x21\x31\0\x20\0\0\0\0(....)|s p/Xiaomi miIO device/ i/device ID $I(1,">")/ d/smart home device/
+
+Probe UDP Ubiquiti q|\x01\0\0\0|
+rarity 8
+totalwaitms 2500
+ports 10001
+match ubiquiti-discovery m|^\x01\0\0.*\x03\0.([\w./-]+).*\x0b\0.([^\0-\x1f]+)|s p/Ubiquiti device/ v/$1/ h/$2/ d/network device/
+match ubiquiti-discovery m|^\x01\0\0|s p/Ubiquiti device/ d/network device/
+
+# --- gry i komunikatory
+Probe UDP SourceEngine q|\xff\xff\xff\xffTSource Engine Query\0|
+rarity 8
+totalwaitms 2500
+ports 27015
+match steam m|^\xff\xff\xff\xffI.([^\0]+)\0([^\0]+)\0[^\0]+\0([^\0]+)\0|s p/$3/ i/$1; map $2/
+softmatch steam m|^\xff\xff\xff\xffA|
+
+Probe UDP MinecraftBedrock q|\x01\0\0\0\0\0\0\0\0\0\xff\xff\0\xfe\xfe\xfe\xfe\xfd\xfd\xfd\xfd\x124Vxpynmap-b|
+rarity 8
+totalwaitms 2500
+ports 19132
+match minecraft m|^\x1c.*MC\wE;([^;]*);\d+;([\d.]+);(\d+);(\d+);|s p/Minecraft Bedrock/ v/$2/ i/$1; players: $3 of $4/
+
+Probe UDP Mumble q|\0\0\0\0pynmap-b|
+rarity 8
+totalwaitms 2500
+ports 64738
+# Trzecia liczba wersji ma tu tylko bajt, a serwery od dawna mają większą
+match mumble m|^\0(.)(.)\xffpynmap-b(....)(....)|s p/Mumble server/ v/$I(1,">").$I(2,">").255 or later/ i/users: $I(3,">") of $I(4,">")/ cpe:/a:mumble:mumble/
+match mumble m|^\0(.)(.)(.)pynmap-b(....)(....)|s p/Mumble server/ v/$I(1,">").$I(2,">").$I(3,">")/ i/users: $I(4,">") of $I(5,">")/ cpe:/a:mumble:mumble/
+
+Probe UDP SqlBrowser q|\x03|
+rarity 8
+totalwaitms 2500
+ports 1434
+match ms-sql-m m|^\x05..ServerName;([^;]+);InstanceName;([^;]+);IsClustered;\w+;Version;([\d.]+)|s p/Microsoft SQL Server/ v/$3/ i/instance $2/ h/$1/ o/Windows/ cpe:/a:microsoft:sql_server/ cpe:/o:microsoft:windows/

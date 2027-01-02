@@ -8,7 +8,7 @@
  * (pyCall niżej), więc nie ma zarządzania proxy ani wyciekających uchwytów.
  *
  * Czego tu nie ma: skanowania. Przeglądarka nie daje socketów, więc moduły
- * scan_connect i scan_syn nie są ładowane.
+ * scan_connect i scan_raw nie są ładowane.
  */
 
 "use strict";
