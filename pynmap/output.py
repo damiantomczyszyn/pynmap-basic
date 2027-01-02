@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from .os_report import OsReport
     from .traceroute import Hop, Route
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 TOOL = "pynmap-basic"
 PROJECT_URL = "https://github.com/damiantomczyszyn/pynmap-basic"
 
@@ -874,7 +874,7 @@ class JsonFormat(_Format):
             "rtt_us": result.rtt_us,
             "tryno": result.tryno,
         }
-        if result.service:                   # tylko po -sV
+        if result.service:                   # z -sV albo od skryptu
             info = result.service
             port["version"] = {
                 "recognised": info.recognised, "tls": info.tls,
