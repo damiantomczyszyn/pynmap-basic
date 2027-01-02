@@ -13,7 +13,7 @@ from pathlib import Path
 from pynmap import links, script_engine
 from pynmap.constants import PortState, Protocol, Reason
 from pynmap.engine import HostReport, ScanOptions
-from pynmap.links import Link
+from pynmap.links import Connection, Link
 from pynmap.ports import PortList
 from pynmap.targets import Target
 
@@ -126,6 +126,30 @@ class MemoryLink(Link):
 
     def close(self):
         self._server.cancel()
+
+
+def converse(talk, conversation, timeout_s=0.1):
+    """Wynik conversation(połączenie), po którego drugiej stronie jest talk."""
+    async def run():
+        link = MemoryLink(talk)
+        try:
+            return await conversation(Connection(link, "", timeout_s))
+        finally:
+            link.close()
+
+    return asyncio.run(run())
+
+
+def says(*parts):
+    """Rozmowa z kimś, kto nie słucha: mówi to po kolei i się rozłącza. Przy None milczy."""
+    async def talk(say, listen):
+        for part in parts:
+            if part is None:
+                await listen()
+            else:
+                await say(part)
+
+    return talk
 
 
 class MemoryTls:

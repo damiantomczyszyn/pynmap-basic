@@ -11,9 +11,10 @@ import time
 from dataclasses import replace
 
 import pytest
+from ntlm_server import challenge, in_credssp
 from servers import MemoryTls, Web, certificate, page
 
-from pynmap import asn1
+from pynmap import asn1, ntlm
 from pynmap.dnsmessage import PTR, SRV, TXT, A
 from pynmap.script_engine import BUILTIN_SCRIPTS, load
 from pynmap.scripting import Host, Port
@@ -360,6 +361,11 @@ def test_ssl_cert_after_a_plain_beginning(network, port, dialog):
     assert "commonName=kamera.lan" in network.run("ssl-cert").output
 
 
+def test_ssl_cert_of_a_known_service_on_an_unusual_port(network):
+    network.tcp[9143] = _dialog(b"* OK gotowe\r\n", (b"a1 STARTTLS\r\n",), b"a1 OK zaczynaj\r\n")
+    assert "commonName=kamera.lan" in network.run("ssl-cert", services={9143: "imap"}).output
+
+
 @pytest.mark.parametrize("port, dialog", [
     (25, [b"220 smtp\r\n", None, b"250 poczta\r\n", None, b"502 nie umiem\r\n"]),
     (143, [b"* OK gotowe\r\n", None, b"a1 BAD co?\r\n"]), (110, [b"+OK\r\n", None, b"-ERR\r\n"]),
@@ -392,6 +398,46 @@ def test_tls_alpn_after_a_plain_beginning(network):
     network.tcp[21] = _dialog(b"220 ftp\r\n", (b"AUTH TLS\r\n",), b"234 zaczynaj\r\n")
     network.starttls[21] = MemoryTls(alpn=["ftp"])
     assert network.run("tls-alpn").output == "\n  ftp"
+
+
+# ---------------------------------------------------------------------------
+# Pulpit zdalny
+# ---------------------------------------------------------------------------
+
+ASKS_FOR_TLS = (bytes.fromhex("030000130ee000000000000100080003000000"),)
+AGREES = bytes.fromhex("030000130ed00000123400020f080002000000")
+
+
+@pytest.mark.parametrize("port, services", [(3389, None), (3390, {3390: "ms-wbt-server"})])
+def test_rdp_ntlm_info(network, port, services):
+    answer = in_credssp(challenge())
+    network.tcp[port] = _dialog(ASKS_FOR_TLS, AGREES, (in_credssp(ntlm.HELLO),), answer[:50], answer[50:])
+    assert network.run("rdp-ntlm-info", services=services).output == """
+  Target_Name: DOM
+  NetBIOS_Domain_Name: DOM
+  NetBIOS_Computer_Name: BIURO
+  DNS_Domain_Name: dom.lan
+  DNS_Computer_Name: biuro.dom.lan
+  DNS_Tree_Name: dom.lan
+  Product_Version: 10.0.20348
+  System_Time: 2023-12-30T08:53:20+00:00"""
+
+
+@pytest.mark.parametrize("dialog", [
+    [None, bytes.fromhex("030000130ed000001234000300080002000000")],       # bez szyfrowania
+    [None, AGREES],                                                        # bez NLA: xrdp się rozłącza
+    [None, AGREES, None, bytes.fromhex("300da003020106a4060204c000006d")],       # sam kod błędu
+    [None, AGREES, None, in_credssp(b"Kerberos")],
+])
+def test_rdp_that_does_not_introduce_itself(network, dialog):
+    network.tcp[3389] = _dialog(*dialog, then="koniec")
+    assert network.run("rdp-ntlm-info") is None
+
+
+def test_rdp_on_an_unusual_port(network):
+    """+skrypt: numer portu nic nie mówi, a rozmowa i tak musi się zacząć od prośby o TLS."""
+    network.tcp[4000] = _dialog(ASKS_FOR_TLS, AGREES, None, in_credssp(challenge()))
+    assert network.run("+rdp-ntlm-info").data["NetBIOS_Computer_Name"] == "BIURO"
 
 
 # ---------------------------------------------------------------------------

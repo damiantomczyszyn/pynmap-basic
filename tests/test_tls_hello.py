@@ -1,11 +1,10 @@
 """Początek rozmowy TLS: nasz ClientHello i odpowiedzi serwera."""
 
-import asyncio
 import ssl
 import time
 
 import pytest
-from servers import CERTS, MemoryLink, certificate
+from servers import CERTS, certificate, converse, says
 from tls_server import (
     DONE,
     REFUSED,
@@ -25,7 +24,7 @@ from tls_server import (
 )
 
 from pynmap.ciphers import known_ciphers
-from pynmap.links import Connection, NoAnswer, Silence
+from pynmap.links import NoAnswer, Silence
 from pynmap.tls_hello import VERSION_NAMES, WrongVersion, client_hello, read_server_hello
 
 POPULAR = list(known_ciphers())[:64]
@@ -82,25 +81,9 @@ def _openssl(hello, version, **settings):
 
 
 def _read(answer, version=TLS12, timeout_s=0.1):
-    """
-    Odpowiedź (porcja bajtów albo ich lista) przeczytana tak, jak robi to skrypt.
-
-    Po ostatniej porcji serwer się rozłącza, chyba że na końcu listy stoi None.
-    """
-    async def talk(say, listen):
-        for part in [answer] if isinstance(answer, bytes) else answer:
-            if part is None:
-                await listen()
-            await say(part)
-
-    async def run():
-        link = MemoryLink(talk)
-        try:
-            return await read_server_hello(Connection(link, "", timeout_s), version)
-        finally:
-            link.close()
-
-    return asyncio.run(run())
+    """Odpowiedź (porcja bajtów albo ich lista) przeczytana tak, jak robi to skrypt."""
+    parts = [answer] if isinstance(answer, bytes) else answer
+    return converse(says(*parts), lambda connection: read_server_hello(connection, version), timeout_s)
 
 
 def test_real_server_understands_tls_1_2():

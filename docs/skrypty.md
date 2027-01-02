@@ -111,6 +111,7 @@ Pogrubione należą do domyślnych (`-sC`).
 | `redis-info` | wersja i klienci Redisa, jeśli wpuszcza bez hasła |
 | **`smb2-security-mode`** | czy Windows albo Samba wymaga podpisywania |
 | **`smb2-time`** | zegar serwera plików |
+| **`rdp-ntlm-info`** | nazwa, domena, wersja i zegar Windowsa z pulpitu zdalnego |
 | **`nbstat`** | nazwa komputera, grupa robocza i MAC z NetBIOS-u |
 | **`snmp-sysdescr`** | opis i czas pracy, jeśli SNMP zna słowo `public` |
 | **`dns-recursion`** | czy DNS odpowiada na dowolne pytania |
@@ -270,7 +271,7 @@ wybrać, nawet z `--script-help`, żeby jego kod się wykonał.
 
 ## Różnice względem nmapa
 
-24 skrypty mają w nmapie odpowiednik o tej samej nazwie i dają ten sam wynik, co do
+25 skryptów ma w nmapie odpowiednik o tej samej nazwie i daje ten sam wynik, co do
 znaku. Pilnuje tego `ci/nmap_diff.py`: porównuje tekst i dane z `-oX` z nmapem 7.98
 na serwerze, który mówi 15 protokołami. Starszy nmap układa inaczej wyniki czterech
 z nich (`ssl-cert`, `smb2-security-mode`, `dns-service-discovery`, `upnp-info`).

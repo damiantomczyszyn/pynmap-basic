@@ -725,6 +725,7 @@ SCENARIOS = [
                         f"{SCRIPT_HOST}", "scripts"),
     Scenario("skrypty udp", f"-sU -sS -T4 -p U:53,137,161,1900,5353,T:445 --script {UDP_SCRIPTS} "
                             f"{SCRIPT_HOST}", "scripts"),
+    Scenario("pulpit zdalny", f"-sS -T4 -p 80,3389-3391 --script +rdp-ntlm-info {SCRIPT_HOST}", "scripts"),
     Scenario("szyfry", f"-sS -T4 -p {TLS_PORTS} --script ssl-enum-ciphers {SCRIPT_HOST}", "scripts"),
     Scenario("ślad pakietów", f"-sS -T4 -p 22,81,100,200-206 --packet-trace {TARGET}", "trace"),
     Scenario("ślad połączeń", f"-sT -T4 -Pn -p 22,81,201 --packet-trace {TARGET}", "trace"),

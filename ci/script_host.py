@@ -20,6 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
+from ntlm_server import COMPUTER, DNS_COMPUTER, DOMAIN, challenge, in_credssp  # noqa: E402
 from tls_server import SSL3, TLS10, TLS11, TLS12, TLS13, TlsServer, dhe_key, ecdhe_key  # noqa: E402
 
 from pynmap import asn1  # noqa: E402
@@ -209,6 +210,29 @@ async def mqtt(reader, writer):
     await reader.read()
 
 
+# Pulpit zdalny: typowy Windows w domenie, komputer bez domeny i bardzo stary serwer
+DESKTOPS = {
+    3389: challenge(),
+    3390: challenge("BIURO", {DOMAIN: "BIURO", COMPUTER: "BIURO", DNS_COMPUTER: "Biuro"}, (6, 1, 7601)),
+    3391: challenge("STARY", {}, None),
+}
+
+
+def desktop(port: int):
+    """Zgoda na TLS z logowaniem NLA, a w środku TLS przedstawienie się przez NTLM."""
+    async def talk(reader, writer):
+        _version, size = struct.unpack(">HH", await reader.readexactly(4))
+        await reader.readexactly(size - 4)
+        writer.write(bytes.fromhex("030000130ed00000123400020f080002000000"))
+        await writer.drain()
+        await writer.start_tls(TLS)
+        await reader.read(1000)
+        writer.write(in_credssp(DESKTOPS[port]))
+        await reader.read()
+
+    return talk
+
+
 # Serwery TLS z szyframi, których nowy OpenSSL już nie zna. Numery z rejestru IANA.
 RC4, DES3, AES, AES_GCM, CAMELLIA, IDEA = 0x0005, 0x000A, 0x002F, 0x009C, 0x0041, 0x0007
 DHE_AES, DHE_DES, DHE_EXPORT, ANON_AES, NULL_SHA = 0x0033, 0x0015, 0x0014, 0x0034, 0x0002
@@ -318,7 +342,7 @@ TLS.set_alpn_protocols(["h2", "http/1.1"])
 
 TCP = {21: FTP, FTP_DATA_PORT: ftp_listing, 22: ssh, 25: SMTP, 143: IMAP, 445: smb, 1883: mqtt,
        5900: vnc, 6379: redis, **{port: website(port) for port in SITES},
-       **{port: old_tls(port) for port in OLD_TLS}}
+       **{port: old_tls(port) for port in OLD_TLS}, **{port: desktop(port) for port in DESKTOPS}}
 UDP = {53: dns, 137: nbstat, 161: snmp, 1900: ssdp, 5353: mdns}
 
 

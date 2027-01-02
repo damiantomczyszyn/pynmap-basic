@@ -3,11 +3,11 @@
 from datetime import datetime, timezone
 
 import pytest
-from servers import CERTS, certificate
+from servers import CERTS, certificate, converse, says
 
 from pynmap import asn1
 from pynmap.certificates import parse_certificate
-from pynmap.links import NoAnswer
+from pynmap.links import NoAnswer, Silence
 
 
 def test_server_certificate():
@@ -112,3 +112,20 @@ def test_lengths(size):
     encoded = asn1.encode(asn1.OCTET_STRING, bytes(size))
     assert asn1.parse(encoded) == (4, bytes(size), encoded)
     assert len(asn1.parse_all(encoded * 3)) == 3
+    parts = [encoded[start:start + 999] for start in range(0, len(encoded), 999)]
+    assert converse(says(*parts, b"dalsze"), asn1.read) == (4, bytes(size), encoded)
+
+
+@pytest.mark.parametrize("data, reason", [
+    (b"", NoAnswer), (b"\x30", NoAnswer), (b"\x30\x05abc", NoAnswer), (b"\x30\x82\1", NoAnswer),
+    (b"\x30\x80", NoAnswer),                       # BER pozwala nie podać długości, a my nie
+])
+def test_reading_what_is_cut(data, reason):
+    with pytest.raises(reason):
+        converse(says(data), asn1.read)
+
+
+def test_absurdly_long_element_is_not_awaited():
+    with pytest.raises(NoAnswer) as refusal:
+        converse(says(b"\x30\x84\xff\xff\xff\xff", None), asn1.read)
+    assert not isinstance(refusal.value, Silence)
