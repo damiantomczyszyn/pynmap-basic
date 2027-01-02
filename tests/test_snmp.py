@@ -10,6 +10,7 @@ from snmp_server import GET, GET_NEXT, Device, addresses, integer, interfaces, i
 
 from pynmap import asn1, snmp
 from pynmap.links import NoAnswer, Silence
+from pynmap.services import ServiceInfo
 
 SYSTEM = {"1.3.6.1.2.1.1.1.0": octets("Router"), "1.3.6.1.2.1.1.3.0": integer(131441, 0x43)}
 TABLE = {"1.5.1.1": integer(11), "1.5.1.2": integer(12), "1.5.1.10": integer(110),
@@ -286,6 +287,18 @@ def test_snmp_info(network, identity, expected):
     network.udp[161] = Device({}, engine=(identity, 3, 1234567))
     data = network.run("snmp-info").data
     assert data == expected | {"snmpEngineBoots": 3, "snmpEngineTime": "14d06h56m07s"}
+
+
+@pytest.mark.parametrize("product, number, expected", [
+    (None, 9, "snmp ciscoSystems SNMPv3 server"), (None, 0, "snmp SNMPv3 server"),
+    ("SNMPv1 server", 9, "snmp SNMPv1 server; ciscoSystems SNMPv3 server (public)"),
+    ("SNMPv3 server", 9, "snmp ciscoSystems SNMPv3 server (public)"),
+])
+def test_snmp_info_after_version_scan(network, product, number, expected):
+    """Starszą wersję SNMP znajduje -sV, a skrypt dopisuje do niej nowszą."""
+    network.udp[161] = Device({}, engine=(engine(NEW | number, 4, b"x"), 0, 0))
+    network.run("snmp-info", known=product and ServiceInfo("snmp", product, extrainfo="public"))
+    assert network.service == expected
 
 
 def test_snmp_info_output(network):

@@ -50,6 +50,8 @@ async def action(host, port, net):
             answer = bus.answers.get((unit, WHO_ARE_YOU)) or bus.answers[unit, DESCRIBE_YOURSELF]
             result[f"sid 0x{unit:x}"] = {
                 **identity(answer), "Device identification": await description(bus, unit)}
+    if result:
+        net.identify("modbus")
     if result and not complete:
         result["note"] = "not every sid was checked, this list may be incomplete"
     return result

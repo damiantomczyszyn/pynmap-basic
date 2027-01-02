@@ -21,17 +21,20 @@ async def action(host, port, net):
     answer = await net.http_get("/cm?cmnd=Status%200")
     status = answer.json()
     if "Need user=" in str(pick(status, "WARNING")):
+        net.identify_app("Tasmota")
         return {"Firmware": answer.header("Server"), "Password": "required"}
-    if pick(status, "StatusFWR", "Version") is None:
+    version, hardware = pick(status, "StatusFWR", "Version"), pick(status, "StatusFWR", "Hardware")
+    if version is None:
         return None
+    net.identify_app("Tasmota", str(version).partition("(")[0], hardware)
     name = pick(status, "Status", "DeviceName") or pick(status, "Status", "FriendlyName")
     if isinstance(name, list):                   # po jednej na przekaźnik
         name = name[0] if name else None
     broker = pick(status, "StatusMQT", "MqttHost")
     return {
         "Name": name,
-        "Firmware": pick(status, "StatusFWR", "Version"),
-        "Hardware": pick(status, "StatusFWR", "Hardware"),
+        "Firmware": version,
+        "Hardware": hardware,
         "MAC address": pretty_mac(pick(status, "StatusNET", "Mac")),
         "MQTT server": f"{broker}:{pick(status, 'StatusMQT', 'MqttPort')}" if broker else None,
         "MQTT topic": pick(status, "Status", "Topic"),

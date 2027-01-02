@@ -238,6 +238,7 @@ def test_home_assistant(network, pages, data):
     network.tcp[8123] = Web({"/": HOME_ASSISTANT} | pages)
     result = network.run("home-assistant-info")
     assert result.data == data and (data or result.output == "Home Assistant")
+    assert network.service == "http Home Assistant"
 
 
 def test_home_assistant_before_the_first_start(network):
@@ -260,21 +261,22 @@ SHELLY_2 = ('{"name":"Salon","id":"shellyplus1-a8032abe54dc","mac":"A8032ABE54DC
 SHELLY_1 = '{"type":"SHSW-25","mac":"5ecf7f1632e8","auth":true,"fw":"20230913-112003/v1.14.0-gcb84623"}'
 
 
-@pytest.mark.parametrize("root, info, output", [
+@pytest.mark.parametrize("root, info, output, service", [
     ("<title>Shelly</title>", SHELLY_2,
      "\n  Name: Salon\n  Model: SNSW-001X16EU\n  Generation: 2\n  Firmware: 1.4.4\n  MAC address: "
-     "A8:03:2A:BE:54:DC\n  WARNING: No password: anyone on the network can control this device"),
+     "A8:03:2A:BE:54:DC\n  WARNING: No password: anyone on the network can control this device",
+     "http Shelly SNSW-001X16EU 1.4.4"),
     # pierwsza generacja z hasłem: strona główna to 401, ale /shelly odpowiada
     (page("", "401 Unauthorized", WWW_Authenticate='Basic realm="shelly1-B929CC"'), SHELLY_1,
      "\n  Model: SHSW-25\n  Generation: 1\n  Firmware: 20230913-112003/v1.14.0-gcb84623"
-     "\n  MAC address: 5E:CF:7F:16:32:E8"),
+     "\n  MAC address: 5E:CF:7F:16:32:E8", "http Shelly SHSW-25 1.14.0"),
     ("shelly", '{"mac":"A8032ABE54DC","gen":3,"auth_en":true}',
-     "\n  Generation: 3\n  MAC address: A8:03:2A:BE:54:DC"),
-    ("Shelly to fajne urządzenia", "<html>nie ma</html>", None), ("shelly", '["mac"]', None),
+     "\n  Generation: 3\n  MAC address: A8:03:2A:BE:54:DC", "http Shelly"),
+    ("Shelly to fajne urządzenia", "<html>nie ma</html>", None, None), ("shelly", '["mac"]', None, None),
 ], ids=["bez hasła", "pierwsza generacja", "z hasłem", "strona o Shelly", "nie ten JSON"])
-def test_shelly(network, root, info, output):
+def test_shelly(network, root, info, output, service):
     result = _web(network, "shelly-info", {"/": root, "/shelly": info})
-    assert (result and result.output) == output
+    assert (result and result.output) == output and network.service == service
 
 
 # Pola według bibliotek, które rozmawiają z Tasmotą na co dzień (hatasmota, ioBroker)
@@ -297,6 +299,7 @@ def test_tasmota(network):
         "MAC address": "5C:CF:7F:B9:49:27", "MQTT server": "10.0.0.2:1883", "MQTT topic": "tasmota_B94927",
         "WARNING": NO_PASSWORD}
     assert network.asked == ["GET /", "GET /cm?cmnd=Status%200"]
+    assert network.service == "http Tasmota 14.4.1 (ESP8266EX)"
 
 
 @pytest.mark.parametrize("names, name", [
@@ -318,7 +321,7 @@ def test_tasmota_older_or_without_mqtt(network, names, name):
 def test_tasmota_with_a_password(network, answer, data):
     """Strona główna to wtedy samo 401. Inne urządzenia z hasłem słyszą jedno pytanie więcej."""
     result = _tasmota(network, page("", "401 Unauthorized", WWW_Authenticate='Basic realm="Login Required"'), answer)
-    assert (result and result.data) == data
+    assert (result and result.data) == data and network.service == (data and "http Tasmota")
 
 
 @pytest.mark.parametrize("answer", ["<html>nie ma</html>", "[]", "5", '{"Command":"Unknown"}', '{"StatusFWR":[]}'])
@@ -331,12 +334,14 @@ WLED = {"ver": "0.15.0", "vid": 2412100, "leds": {"count": 90, "fps": 42, "lc": 
         "udpport": 21324, "arch": "esp32", "brand": "WLED", "product": "FOSS", "mac": "00005e005301"}
 
 
-@pytest.mark.parametrize("info, data", [
-    (WLED, {"Name": "Półka", "Version": "0.15.0", "Hardware": "esp32", "LEDs": 90, "MAC address": "00:00:5E:00:53:01"}),
-    ({"leds": {"count": 0}}, {"LEDs": 0}), ({"name": "Coś innego", "leds": 5}, None), ([], None)])
-def test_wled(network, info, data):
+@pytest.mark.parametrize("info, data, service", [
+    (WLED, {"Name": "Półka", "Version": "0.15.0", "Hardware": "esp32", "LEDs": 90,
+            "MAC address": "00:00:5E:00:53:01"}, "http WLED 0.15.0"),
+    ({"leds": {"count": 0}}, {"LEDs": 0}, "http WLED"), ({"name": "Coś innego", "leds": 5}, None, None),
+    ([], None, None)])
+def test_wled(network, info, data, service):
     result = _web(network, "wled-info", {"/": "<title>WLED</title>", "/json/info": json.dumps(info)})
-    assert (result and result.data) == data
+    assert (result and result.data) == data and network.service == service
     assert network.asked == ["GET /", "GET /json/info"]
 
 
@@ -394,6 +399,7 @@ class Panel(Web):
 def test_zigbee2mqtt(network, info, data):
     network.tcp[8080] = panel = Panel(_messages(state={"state": "online"}, info=info, devices=Z2M_DEVICES))
     assert network.run("zigbee2mqtt-info").data == data
+    assert network.service == f"http Zigbee2MQTT {data['Version']}"
     headers = dict(line.split(": ") for line in panel.requests[-1].decode().split("\r\n")[1:-2])
     assert len(base64.b64decode(headers.pop("Sec-WebSocket-Key"))) == 16
     assert headers == {"Host": "10.0.0.5:8080", "Connection": "Upgrade", "Upgrade": "websocket",
@@ -413,6 +419,7 @@ def test_zigbee2mqtt_follows_the_page_into_tls(network, port, encrypted):
 def test_zigbee2mqtt_with_a_password(network):
     network.tcp[8080] = Panel(b"\x88\x0e\x11\x31Unauthorized")
     assert network.run("zigbee2mqtt-info").data == {"Password": "required"}
+    assert network.service == "http Zigbee2MQTT"
 
 
 @pytest.mark.parametrize("sent, known", [
@@ -477,6 +484,8 @@ def test_esphome(network):
         "Board": "host", "Manufacturer": "Host", "Compiled": "2026-12-25 06:47:58 +0000",
         "MAC address": "98:35:69:AB:F6:79", "Encryption": "no",
         "WARNING": "Anyone on the network can control this device without a password"}
+    assert network.service == "esphome ESPHome native API 2026.12.2"
+    assert network.report.results[0].service.cpe == ("cpe:/a:esphome:esphome:2026.12.2",)
 
 
 def test_esphome_with_a_password(network):
@@ -495,6 +504,7 @@ def test_esphome_encrypted(network):
     network.tcp[6053] = talk
     assert network.run("esphome-info").data == {
         "Name": "brama", "MAC address": "A4:CF:12:FE:8B:90", "Encryption": "yes"}
+    assert network.service == "esphome ESPHome native API"
 
 
 # ---------------------------------------------------------------------------
@@ -886,6 +896,20 @@ def test_redis(network):
         "Active channels": ["wiadomosci"], "Client connections": ["10.0.0.1", "fe80::1"]}
 
 
+@pytest.mark.parametrize("old, new, service, cpe", [
+    (b"", b"", "redis 8.0.5 (64 bits)", "cpe:/a:redis:redis:8.0.5"),
+    (b"arch_bits:64", b"arch_bit:64", "redis 8.0.5", "cpe:/a:redis:redis:8.0.5"),
+    # Valkey podaje też wersję Redisa, z którą jest zgodny
+    (b"redis_version:8.0.5", b"redis_version:7.2.4\r\nvalkey_version:8.1.0",
+     "redis Valkey key-value store 8.1.0 (64 bits)", "cpe:/a:lfprojects:valkey:8.1.0"),
+])
+def test_what_redis_says_about_itself(network, old, new, service, cpe):
+    text = REDIS[b"INFO"].split(b"\r\n", 1)[1][:-2].replace(old, new, 1)
+    network.tcp[6379] = _redis(REDIS | {b"INFO": _bulk(text)})
+    network.run("redis-info")
+    assert network.service == service and network.report.results[0].service.cpe == (cpe,)
+
+
 def test_redis_cluster(network):
     nodes = _bulk(b"07c 10.0.0.5:7000@17000 myself,master - 0 0 1 connected\n1a 10.0.0.6:7000@17000 slave 07c")
     network.tcp[6379] = _redis(REDIS | {b"CLUSTER": nodes})
@@ -902,7 +926,7 @@ def test_redis_cluster(network):
 ])
 def test_redis_that_refuses(network, args, answers, output):
     network.tcp[6379] = _redis(answers)
-    assert network.run("redis-info", args=args).output == output
+    assert network.run("redis-info", args=args).output == output and network.service is None
 
 
 def test_redis_with_a_password(network):

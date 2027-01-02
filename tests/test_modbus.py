@@ -47,6 +47,7 @@ def test_usual_device(network):
     assert found.data == {"sid 0x1": METER_IN_TABLE}
     assert line.asked == [(1, WHO_ARE_YOU), (1, DESCRIBE_YOURSELF)]
     assert line.calls == 1
+    assert network.service == "modbus"
 
 
 @pytest.mark.parametrize("identity, expected", [
@@ -130,12 +131,13 @@ def test_gateway_without_devices(network, everyone):
     assert ask(network, Line({}, others=NO_PATH), everyone=everyone).output == """
   sid 0x1:\x20
     error: GATEWAY PATH UNAVAILABLE"""
+    assert network.service == "modbus"
 
 
 def test_silence(network):
     """Po pierwszej ciszy czekamy krócej, a drugie pytanie dostają tylko najczęstsze numery."""
     line, started = Line({}), time.perf_counter()
-    assert ask(network, line, long_wait_s=0.3) is None
+    assert ask(network, line, long_wait_s=0.3) is None and network.service is None
     assert time.perf_counter() - started < 2
     assert line.calls == 1
     assert [unit for unit, question in line.asked if question == WHO_ARE_YOU] == [1, 255, 247, 2, 3, 4, 5, 0]

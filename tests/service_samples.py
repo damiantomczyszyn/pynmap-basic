@@ -1459,9 +1459,11 @@ BUILT = [
     sample(
         "tcp",
         "Redis",
-        b"$90\r\n# Server\r\nserver_name:valkey\r\nvalkey_version:8.0.1\r\n",
+        b"$726\r\n# Server\r\nredis_version:7.2.4\r\nserver_name:valkey\r\nvalkey_version:7.2.14\r\n"
+        b"redis_git_sha1:00000000\r\nredis_mode:standalone\r\nos:Linux 6.18.44 x86_64\r\narch_bits:64\r\n",
         "redis",
-        "Valkey key-value store 8.0.1",
+        "Valkey key-value store 7.2.14",
+        ostype="Linux",
     ),
     sample(
         "tcp",

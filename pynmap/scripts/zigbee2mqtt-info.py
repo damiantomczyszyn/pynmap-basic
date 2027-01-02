@@ -25,6 +25,7 @@ async def action(host, port, net):
     page = (await net.http_get("/")).text
     if "<title>Zigbee2MQTT" not in page:
         return None                              # innych serwerów WWW o nic nie pytamy
+    net.identify_app("Zigbee2MQTT")
     if "<title>Zigbee2MQTT Onboarding" in page:
         setup = (await net.http_get("/data")).json()
         if pick(setup, "page") == "failure":
@@ -49,7 +50,9 @@ async def action(host, port, net):
                 if kind == TEXT:                         # a nie ping
                     message = json.loads(body)
                     told[str(pick(message, "topic"))] = pick(message, "payload")
-    return describe(told["bridge/info"], told.get("bridge/devices")) if told.get("bridge/info") else None
+    info = told.get("bridge/info")
+    net.identify_app("Zigbee2MQTT", pick(info, "version"))
+    return describe(info, told.get("bridge/devices")) if info else None
 
 
 async def frame(connection):

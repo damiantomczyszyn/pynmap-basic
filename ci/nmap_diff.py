@@ -390,7 +390,7 @@ def read_report(path: Path, what: str) -> dict:
           "targets" {adres: "cel"}
           "scanned" {port/protokół: "skanowany"} — z samej listy zamówionych portów
           "services" {port/protokół: wszystko, co wiadomo o usłudze}
-          "scripts"  {port/protokół albo "host": {skrypt: {"tekst": ..., "dane": ...}}}
+          "scripts"  {port/protokół albo "host": {skrypt albo "usługa": {"tekst": ..., "dane": ...}}}
           "trace"    {wiersz z --packet-trace: "tak"}
           "route"    {adres: {"pytanie": ..., numer skoku: adres}}
     """
@@ -409,8 +409,12 @@ def read_report(path: Path, what: str) -> dict:
         owners = [(f"{port.get('portid')}/{port.get('protocol')}", port) for port in root.iter("port")]
         owners += [("host", found) for found in root.iter("hostscript")]
         skipped = NEWER_FORMAT if nmap_version() < (7, 98) else set()
-        return {name: {script.get("id"): _script(script) for script in owner.findall("script")
-                       if script.get("id") not in skipped} for name, owner in owners}
+        found = {name: {script.get("id"): _script(script) for script in owner.findall("script")
+                        if script.get("id") not in skipped} for name, owner in owners}
+        for name, owner in owners:
+            if owner.tag == "port":                        # modbus-discover zmienia też nazwę usługi
+                found[name]["usługa"] = {"tekst": _service(owner), "dane": []}
+        return found
     result = {}
     for host in root.findall("host"):
         address = next(a.get("addr") for a in host.findall("address") if "ip" in a.get("addrtype"))

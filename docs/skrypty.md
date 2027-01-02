@@ -7,7 +7,7 @@ czujniki przez MQTT. Prawdziwy Home Assistant i ESPHome w sieci testowej:
 ```
 $ sudo python3 -m pynmap -sS -sU -n -p T:6053,8123,U:5353 -sC 10.98.0.2
 PORT     STATE SERVICE
-6053/tcp open  x11
+6053/tcp open  esphome
 | esphome-info: 
 |   Name: kuchnia
 |   Friendly name: Czujnik w kuchni
@@ -18,7 +18,7 @@ PORT     STATE SERVICE
 |   MAC address: 98:35:69:AB:F6:79
 |   Encryption: no
 |_  WARNING: Anyone on the network can control this device without a password
-8123/tcp open  polipo
+8123/tcp open  http
 | home-assistant-info: 
 |   Login methods: 
 |_    Home Assistant Local
@@ -43,7 +43,7 @@ Działa na każdym systemie i bez uprawnień większych, niż wymaga sam skan.
 ## Jak wybrać skrypty
 
 ```bash
-# urządzenia w domu: strony WWW, Home Assistant, ESPHome, MQTT, dyski sieciowe
+# urządzenia w domu: strony WWW, Home Assistant, Zigbee2MQTT, ESPHome, MQTT, dyski sieciowe
 python3 -m pynmap -sT -sC --open -T4 -p 22,80,443,445,1883,6053,8080,8123 192.168.1.0/24
 ```
 
@@ -122,6 +122,10 @@ Pogrubione należą do domyślnych (`-sC`).
 | **`snmp-info`** | producent i czas od restartu z SNMP v3, bez hasła |
 | **`dns-recursion`** | czy DNS odpowiada na dowolne pytania |
 | `banner` | pierwsze słowa usługi, która przedstawia się sama |
+
+Skrypt, który rozpozna usługę, poprawia też kolumnę SERVICE, a razem z `-sV` także
+VERSION. Stąd na początku tej strony `esphome` i `http`. Same numery portów mówią
+`x11` i `polipo`.
 
 Sześć pierwszych nie ma odpowiednika w nmapie. `home-assistant-info`,
 `esphome-info` i `zigbee2mqtt-info` są sprawdzone na prawdziwych programach,
@@ -238,7 +242,10 @@ Jedno pytanie i jedna odpowiedź, na przykład przez UDP, mieszczą się w wiers
 | `net.http_request(metoda, ścieżka, nagłówki, treść)` | dowolne zapytanie HTTP |
 | `net.connect()` | połączenie: `send`, `receive`, `read_line`, `read_until`, `read_exactly` |
 | `net.ask(pytanie)` | wyślij i odbierz jedną odpowiedź |
+| `net.identify_app("Stacja", "2.1")` | jaki program stoi za stroną WWW: do kolumn SERVICE i VERSION, do `-oX`, `-oG` i `-oJ` |
+| `net.identify("mqtt", version="5.0")` | to samo, gdy usługa nie jest stroną WWW |
 | `net.arg("nazwa", domyślnie)` | wartość z `--script-args`; `net.seconds(...)`, gdy to czas, np. `30s` |
+| `pick(dane, "wifi", "ssid")` | wartość z zagnieżdżonego JSON-a albo `None`, gdy czegoś brakuje; z `pynmap.scripting`, jak reguły |
 
 - Wynikiem może być tekst, słownik, lista albo para `(dane, tekst)`, gdy w tabeli ma być
   co innego niż w `-oX`. `None` znaczy „nic ciekawego" i nic nie wypisuje.
@@ -282,7 +289,7 @@ wybrać, nawet z `--script-help`, żeby jego kod się wykonał.
 
 28 skryptów ma w nmapie odpowiednik o tej samej nazwie i daje ten sam wynik, co do
 znaku. Pilnuje tego `ci/nmap_diff.py`: porównuje tekst i dane z `-oX` z nmapem 7.98
-na serwerze, który mówi 15 protokołami. Starszy nmap układa inaczej wyniki czterech
+na serwerze, który mówi 17 protokołami. Starszy nmap układa inaczej wyniki czterech
 z nich (`ssl-cert`, `smb2-security-mode`, `dns-service-discovery`, `upnp-info`).
 
 Świadome różnice:
@@ -301,6 +308,8 @@ z nich (`ssl-cert`, `smb2-security-mode`, `dns-service-discovery`, `upnp-info`).
   powyżej 4,29 Gb/s: port 10 Gb/s ma w nmapie `Speed: 4 Gbps`, bo więcej nie mieści się
   w polu, o które pyta. Na switchu z 1317 portami kończy w sekundę zamiast po minucie.
   Inne słowo niż `public` podaje się jak w nmapie: `creds.snmp=:słowo`.
+- `redis-info` rozpoznaje Valkeya, następcę Redisa. nmap bierze go za Redisa 7.2.4, bo taką
+  wersję Valkey podaje dla zgodności.
 - `modbus-discover` znajduje urządzenie za bramą, także gdy nie ma numeru 1. nmap kończy
   na odpowiedzi „pod tym numerem nikogo nie ma”. Gdy urządzenie milczy, wszystkie numery
   sprawdza w półtorej minuty zamiast w dwanaście minut. Zna też numery 0, 247 i 255.

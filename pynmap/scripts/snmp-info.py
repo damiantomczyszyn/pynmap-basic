@@ -28,8 +28,12 @@ async def action(host, port, net):
     if version.integer != VERSION_3:
         raise NoAnswer("to nie SNMP v3")
     engine, boots, time = asn1.parse(security.content).children(3)[:3]
+    found = describe(engine.content)
+    # O starszym SNMP dowiedziało się -sV, a teraz wiadomo, że jest i nowsze
+    older = [port.product] if "SNMPv1" in (port.product or "") else []
+    net.identify("snmp", "; ".join([*older, f"{found['enterprise'] or ''} SNMPv3 server".strip()]))
     return {
-        **describe(engine.content),
+        **found,
         "snmpEngineBoots": boots.integer,
         "snmpEngineTime": snmp.duration(time.integer),
     }

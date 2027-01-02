@@ -32,9 +32,10 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .links import Connection, NoAnswer, Silence
+from .services import ServiceInfo, cpe_escape, field_text, printable
 from .timing import seconds
 from .webclient import MAX_REDIRECTS, Response, Website
 
@@ -158,6 +159,15 @@ def pick(data: object, *path: str) -> object:
     return data
 
 
+def _described(cpe: str | None, **fields: object) -> ServiceInfo:
+    """Opis usługi. Podał go obcy serwer, więc bez znaków sterujących i nie dłuższy niż w -sV."""
+    known = {name: text for name, value in fields.items()
+             if value and (text := field_text(name, printable(str(value))))}
+    if cpe and "version" in known:
+        cpe = field_text("cpe", f"{cpe}:{cpe_escape(known['version'])}")
+    return ServiceInfo(**known, cpe=(cpe,) if cpe else ())
+
+
 class Net:
     """Sieć i ustawienia widziane przez skrypt."""
 
@@ -168,11 +178,13 @@ class Net:
         port: Port | None,
         open_connection: Callable[..., AbstractAsyncContextManager[Connection]],
         website: Callable[[int], Website],
+        describe: Callable[[Callable[[ServiceInfo], ServiceInfo]], None],
         arguments: dict,
         verbose: int = 0,
     ):
         self.script, self.host, self.port, self.verbose = script, host, port, verbose
         self._open, self._website, self._arguments = open_connection, website, arguments
+        self._describe = describe
 
     def arg(self, name: str, default=None):
         """
@@ -236,6 +248,31 @@ class Net:
                            body: bytes = b"", port: int | None = None) -> Response:
         """Dowolne zapytanie HTTP, za każdym razem naprawdę wysłane."""
         return await self._website(port or self.port.number).request(method, path, headers, body)
+
+    def identify(self, name: str | None = None, product: str | None = None, version: str | None = None,
+                 extrainfo: str | None = None, cpe: str | None = None) -> None:
+        """
+        Mówi, co to za usługa, jeśli skrypt wie o niej więcej niż -sV. Trafia to do kolumn
+        SERVICE i VERSION oraz do -oX, -oG i -oJ:
+
+            net.identify("redis", version="8.0.5", cpe="cpe:/a:redis:redis")
+
+        Puste pola niczego nie zmieniają, a `cpe` podaje się bez wersji.
+        """
+        told = _described(cpe, name=name, product=product, version=version, extrainfo=extrainfo)
+        if told.name or told.details:
+            self._describe(lambda known: known.updated(told))
+
+    def identify_app(self, product: str | None, version: str | None = None, extrainfo: str | None = None,
+                     cpe: str | None = None) -> None:
+        """
+        Mówi, jaki program stoi za stroną WWW: net.identify_app("Zigbee2MQTT", "2.15.0").
+
+        Jeśli -sV rozpoznało tam inny program, zostają oba: `nginx 1.24.0 (Zigbee2MQTT 2.15.0)`.
+        """
+        app = _described(cpe, name="http", product=product, version=version, extrainfo=extrainfo)
+        if app.product:
+            self._describe(lambda known: known.with_app(replace(app, tls=self.https())))
 
     def https(self, port: int | None = None) -> bool:
         """Czy strona na tym porcie jest szyfrowana. Wiadomo to po pierwszym zapytaniu."""

@@ -19,6 +19,7 @@ async def action(host, port, net):
     info = (await net.http_get("/json/info")).json()
     if pick(info, "leds", "count") is None:
         return None
+    net.identify_app("WLED", pick(info, "ver"))
     return {
         "Name": pick(info, "name"),
         "Version": pick(info, "ver"),

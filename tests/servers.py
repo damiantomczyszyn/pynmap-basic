@@ -253,19 +253,29 @@ class Network:
         return MemoryLink(self.udp[port])
 
     def scan(self, *scripts, args="", verbose=0, services=None, host="10.0.0.5", name=None,
-             state=PortState.OPEN, opts=None, **options):
+             state=PortState.OPEN, opts=None, known=None, **options):
         """
         Uruchamia skrypty (nazwy wbudowanych albo gotowe obiekty) na wszystkich portach.
-        Zwraca raport hosta.
+        Zwraca raport hosta. `known` to ServiceInfo, które wcześniej ustaliło -sV.
         """
         chosen = [script for wanted in scripts for script in (
             script_engine.choose(wanted) if isinstance(wanted, str) else [wanted])]
-        report = report_of(host, {Protocol.TCP: self.tcp, Protocol.UDP: self.udp}, state, name)
+        self.report = report = report_of(
+            host, {Protocol.TCP: self.tcp, Protocol.UDP: self.udp}, state, name)
+        for result in report.results:
+            result.service = known
         names = services or {}
         script_engine.script_scan([report], opts or ScanOptions(), script_engine.ScriptOptions(
             chosen, lambda port, _protocol: names.get(port),
             script_engine.parse_arguments(args), verbose=verbose, **options))
         return report
+
+    @property
+    def service(self):
+        """Jedyna usługa po ostatnim skanie, zapisana jak w tabeli: "ssl/http Kamera 1.0 (HD)"."""
+        (result,) = self.report.results
+        info = result.service
+        return info and f"{'ssl/' * info.tls}{info.name} {info.full_version()}".rstrip()
 
     def run(self, name, **options):
         """Jeden wbudowany skrypt i jego jedyny wynik: ScriptResult albo None."""
