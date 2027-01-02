@@ -109,6 +109,7 @@ Pogrubione należą do domyślnych (`-sC`).
 | **`smtp-commands`** | rozszerzenia serwera poczty |
 | **`vnc-info`** | czy pulpit VNC wymaga hasła |
 | `redis-info` | wersja i klienci Redisa, jeśli wpuszcza bez hasła |
+| `modbus-discover` | sterowniki, falowniki i liczniki energii na porcie 502: numer, model, wersja |
 | **`smb2-security-mode`** | czy Windows albo Samba wymaga podpisywania |
 | **`smb2-time`** | zegar serwera plików |
 | **`rdp-ntlm-info`** | nazwa, domena, wersja i zegar Windowsa z pulpitu zdalnego |
@@ -273,7 +274,7 @@ wybrać, nawet z `--script-help`, żeby jego kod się wykonał.
 
 ## Różnice względem nmapa
 
-27 skryptów ma w nmapie odpowiednik o tej samej nazwie i daje ten sam wynik, co do
+28 skryptów ma w nmapie odpowiednik o tej samej nazwie i daje ten sam wynik, co do
 znaku. Pilnuje tego `ci/nmap_diff.py`: porównuje tekst i dane z `-oX` z nmapem 7.98
 na serwerze, który mówi 15 protokołami. Starszy nmap układa inaczej wyniki czterech
 z nich (`ssl-cert`, `smb2-security-mode`, `dns-service-discovery`, `upnp-info`).
@@ -294,6 +295,9 @@ z nich (`ssl-cert`, `smb2-security-mode`, `dns-service-discovery`, `upnp-info`).
   powyżej 4,29 Gb/s: port 10 Gb/s ma w nmapie `Speed: 4 Gbps`, bo więcej nie mieści się
   w polu, o które pyta. Na switchu z 1317 portami kończy w sekundę zamiast po minucie.
   Inne słowo niż `public` podaje się jak w nmapie: `creds.snmp=:słowo`.
+- `modbus-discover` znajduje urządzenie za bramą, także gdy nie ma numeru 1. nmap kończy
+  na odpowiedzi „pod tym numerem nikogo nie ma”. Gdy urządzenie milczy, wszystkie numery
+  sprawdza w półtorej minuty zamiast w dwanaście minut. Zna też numery 0, 247 i 255.
 - `http-title` zamienia `&oacute;` na „ó", a polskie litery zostają literami. nmap
   pisze zamiast nich `\xC4\x85`.
 - `http-cookie-flags` zna też `connect.sid`, ciasteczko aplikacji w Node.js.

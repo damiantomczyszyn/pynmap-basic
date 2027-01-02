@@ -649,13 +649,13 @@ VERSIONS = "-sV -T5 --min-parallelism 100"
 # Wszystkie skrypty, które mają i nmap, i my
 SCRIPTS = ("http-title,http-methods,http-robots.txt,http-auth,http-cookie-flags,http-generator,"
            "http-headers,ssl-cert,tls-alpn,ssh-hostkey,ftp-anon,smtp-commands,redis-info,vnc-info,"
-           "mqtt-subscribe,smb2-security-mode,smb2-time,banner")
+           "mqtt-subscribe,smb2-security-mode,smb2-time,modbus-discover,banner")
 UDP_SCRIPTS = ("snmp-sysdescr,snmp-info,snmp-interfaces,dns-recursion,nbstat,dns-service-discovery,"
                "upnp-info")
 TLS_PORTS = "21,25,80,143,443,636,990,993,995"      # FTP i poczta dopiero na prośbę, a 80 wcale
 # Te cztery od nmapa 7.98 układają wynik inaczej, a my naśladujemy nowszą wersję
 NEWER_FORMAT = {"ssl-cert", "smb2-security-mode", "dns-service-discovery", "upnp-info"}
-SCRIPT_PORTS = "21,22,25,80,143,443,445,1883,5900,6379,8000,8008,8080"
+SCRIPT_PORTS = "21,22,25,80,143,443,445,502,1883,5900,6379,8000,8008,8080"
 SCRIPT_ARGS = "mqtt-subscribe.listen-msgs=1,banner.timeout=2s"
 
 # Stada z impostor_host.py. Każdy scenariusz ma własne i na osobnym kablu, bo nmap, który

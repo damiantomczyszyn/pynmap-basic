@@ -123,6 +123,8 @@ class MemoryLink(Link):
 
     async def receive(self, limit=None):
         data = await self._said.get()
+        if data is None:
+            self._said.put_nowait(None)                  # rozłączony zostaje rozłączony
         if isinstance(data, Exception):                  # np. odmowa ICMP na datagram
             raise data
         return data

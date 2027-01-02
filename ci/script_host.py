@@ -20,6 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
+from modbus_server import DESCRIBE, METER, WHO, Line, refusal  # noqa: E402
 from ntlm_server import COMPUTER, DNS_COMPUTER, DOMAIN, challenge, in_credssp  # noqa: E402
 from snmp_server import Device, addresses, integer, interfaces, octets  # noqa: E402
 from tls_server import SSL3, TLS10, TLS11, TLS12, TLS13, TlsServer, dhe_key, ecdhe_key  # noqa: E402
@@ -252,15 +253,24 @@ OLD_TLS = {
 def old_tls(port: int):
     """Początek rozmowy i nic więcej: ssl-enum-ciphers niczego nie szyfruje."""
     der = ssl.PEM_cert_to_DER_cert(Path(CERTIFICATE).read_text().partition("-----BEGIN PRIVATE")[0])
+    return in_sockets(lambda: TlsServer(**OLD_TLS[port], certificate=der))
 
+
+def in_sockets(server):
+    """Rozmówca z testów, tym razem na prawdziwym połączeniu: server() daje talk(powiedz, posłuchaj)."""
     async def talk(reader, writer):
         async def say(data):
             writer.write(data)
             await writer.drain()
 
-        await TlsServer(**OLD_TLS[port], certificate=der)(say, lambda: reader.read(10_000))
+        await server()(say, lambda: reader.read(10_000))
 
     return talk
+
+
+def modbus():
+    """Licznik energii, a pod drugim numerem urządzenie, które nie chce się przedstawić."""
+    return Line({1: METER, 2: {WHO: refusal(WHO, 1), DESCRIBE: refusal(DESCRIBE, 1)}})
 
 
 # ---------------------------------------------------------------------------
@@ -338,7 +348,8 @@ TLS.set_ciphers("ALL:@SECLEVEL=0")                           # tls-alpn z nmapa 
 TLS.set_ecdh_curve("prime256v1")                             # a nmap 7.94 nie zna postkwantowych krzywych
 TLS.set_alpn_protocols(["h2", "http/1.1"])
 
-TCP = {21: FTP, FTP_DATA_PORT: ftp_listing, 22: ssh, 25: SMTP, 143: IMAP, 445: smb, 1883: mqtt,
+TCP = {21: FTP, FTP_DATA_PORT: ftp_listing, 22: ssh, 25: SMTP, 143: IMAP, 445: smb,
+       502: in_sockets(modbus), 1883: mqtt,
        5900: vnc, 6379: redis, **{port: website(port) for port in SITES},
        **{port: old_tls(port) for port in OLD_TLS}, **{port: desktop(port) for port in DESKTOPS}}
 UDP = {53: dns, 137: nbstat, 161: SNMP.answer, 1900: ssdp, 5353: mdns}

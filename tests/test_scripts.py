@@ -1014,7 +1014,7 @@ def test_nonsense_never_breaks_a_script(network, monkeypatch, answer):
         await listen()
         await say(answer)
 
-    ports = [21, 22, 25, 80, 110, 139, 143, 443, 445, 1883, 3389, 5432, 5900, 6053, 6379, 8123]
+    ports = [21, 22, 25, 80, 110, 139, 143, 443, 445, 502, 1883, 3389, 5432, 5900, 6053, 6379, 8123]
     network.tcp.update(dict.fromkeys(ports, babbles))
     network.udp.update(dict.fromkeys([53, 137, 161, 1900, 5353], babbles))
     network.encrypted[443] = MemoryTls()
