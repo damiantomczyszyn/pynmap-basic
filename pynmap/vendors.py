@@ -96,6 +96,7 @@ def enterprise(number: int) -> str | None:
     return _enterprises().get(str(number), str(number)) if number else None
 
 
-def pretty_mac(digits: str) -> str:
-    """"a4cf12fe8b90" -> "A4:CF:12:FE:8B:90". Tak bez dwukropków zapisują go urządzenia."""
-    return ":".join(digits[n:n + 2] for n in range(0, len(digits), 2)).upper()
+def pretty_mac(mac: object) -> str | None:
+    """"a4cf12fe8b90" -> "A4:CF:12:FE:8B:90". Jedne urządzenia podają go tak, inne z dwukropkami."""
+    digits = str(mac or "").replace(":", "")
+    return ":".join(digits[n:n + 2] for n in range(0, len(digits), 2)).upper() or None

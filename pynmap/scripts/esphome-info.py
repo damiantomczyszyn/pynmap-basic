@@ -33,7 +33,7 @@ async def action(host, port, net):
         size = int.from_bytes(await connection.read_exactly(2), "big")
         introduction = (await connection.read_exactly(size))[1:]        # pierwszy bajt: algorytm
     name, mac, *_rest = [*introduction.decode("utf-8", "replace").split("\0"), ""]
-    return {"Name": name, "MAC address": pretty_mac(mac) or None, "Encryption": "yes"}
+    return {"Name": name, "MAC address": pretty_mac(mac), "Encryption": "yes"}
 
 
 def describe(fields):

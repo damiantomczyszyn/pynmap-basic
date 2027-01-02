@@ -147,8 +147,10 @@ def test_device_that_knows_only_the_other_question(network, others):
     """Tak robi serwer z biblioteki pyModbusTCP: na pierwsze pytanie zrywa połączenie."""
     line = Line(dict.fromkeys([1, 255], METER | {WHO: others}), others)
     texts = {"Device identification": "Schneider Electric PM710 v03.110"}
-    assert ask(network, line, everyone=True).data == {"sid 0x1": texts, "sid 0xff": texts}
-    assert line.asked.count((1, DESCRIBE_YOURSELF)) == 1
+    sent = []
+    assert ask(network, line, everyone=True, trace=sent.append).data == {"sid 0x1": texts, "sid 0xff": texts}
+    # Zna już odpowiedź, więc drugi raz nie pyta. Serwer mógłby tego nie zauważyć przed rozłączeniem
+    assert sum(": > " in text and r"\x01+\x0e" in text for text in sent) == 1
     assert ask(network, Line({1: {WHO: others, DESCRIBE: refusal(DESCRIBE, 1)}}, others)).data == {
         "sid 0x1": {"error": "ILLEGAL FUNCTION"}}
 

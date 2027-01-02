@@ -6,6 +6,7 @@ albo ułożone według dokumentacji protokołu.
 import asyncio
 import base64
 import hashlib
+import json
 import struct
 import time
 from dataclasses import replace
@@ -190,18 +191,22 @@ def test_http_headers_after_a_redirect(network):
     assert "Server: b" in result.output and network.asked == ["GET /", "GET /a", "HEAD /a"]
 
 
+HOME_SCRIPTS = ["home-assistant-info", "shelly-info", "tasmota-info", "wled-info", "zigbee2mqtt-info"]
+
+
 @pytest.mark.parametrize("script", [
-    script.stem for script in sorted(BUILTIN_SCRIPTS.glob("http-*.py"))] + ["home-assistant-info", "shelly-info"])
+    script.stem for script in sorted(BUILTIN_SCRIPTS.glob("http-*.py"))] + HOME_SCRIPTS)
 @pytest.mark.parametrize("filler", [
     "<title", "<title>", "<meta ", '<meta name="generator" ', "\n", " ", "disallow:", "\ndisallow:/a", 'a="',
-    "generator content=", "shelly", "a=", '"\\',
+    "generator content=", "shelly tasmota WLED <title>Zigbee2MQTT", "a=", '"\\',
 ])
 def test_huge_page_does_not_block_the_scan(network, script, filler):
     """Wyrażenie regularne na spreparowanej stronie potrafi liczyć godzinami, a z nim stoi cały skan."""
     big = filler * (1024 * 1024 // len(filler))
     answers = {"/": page(big, "401 Unauthorized", WWW_Authenticate=(filler.strip() or "x") * 5000,
                          Set_Cookie=(filler.strip() or "x") * 5000, Allow=(filler.strip() or "x") * 5000),
-               "/robots.txt": big, "/shelly": big, "/api/onboarding": big, "/auth/providers": big}
+               **dict.fromkeys(["/robots.txt", "/shelly", "/api/onboarding", "/auth/providers", "/api",
+                                "/cm?cmnd=Status%200", "/json/info"], big)}
     started = time.process_time()
     result = _web(network, script, answers)
     assert time.process_time() - started < 5
@@ -243,7 +248,7 @@ def test_home_assistant_before_the_first_start(network):
     assert "becomes the owner" in network.run("home-assistant-info").output
 
 
-@pytest.mark.parametrize("script", ["home-assistant-info", "shelly-info"])
+@pytest.mark.parametrize("script", HOME_SCRIPTS)
 def test_other_web_servers_are_not_bothered(network, script):
     assert _web(network, script, {"/": "<title>Router</title>"}) is None
     assert network.asked == ["GET /"]
@@ -270,6 +275,193 @@ SHELLY_1 = '{"type":"SHSW-25","mac":"5ecf7f1632e8","auth":true,"fw":"20230913-11
 def test_shelly(network, root, info, output):
     result = _web(network, "shelly-info", {"/": root, "/shelly": info})
     assert (result and result.output) == output
+
+
+# Pola według bibliotek, które rozmawiają z Tasmotą na co dzień (hatasmota, ioBroker)
+TASMOTA = {
+    "Status": {"Module": 0, "DeviceName": "Pralka", "FriendlyName": ["Gniazdko"], "Topic": "tasmota_B94927"},
+    "StatusPRM": {"Baudrate": 115200, "Uptime": "0T01:02:03"},
+    "StatusFWR": {"Version": "14.4.1(release-tasmota)", "Hardware": "ESP8266EX"},
+    "StatusNET": {"Hostname": "tasmota-B94927-2343", "Mac": "5C:CF:7F:B9:49:27"},
+    "StatusMQT": {"MqttHost": "10.0.0.2", "MqttPort": 1883, "MqttUser": "dom"}}
+NO_PASSWORD = "No password: anyone on the network can control this device"
+
+
+def _tasmota(network, root, status):
+    return _web(network, "tasmota-info", {"/": root, "/cm?cmnd=Status%200": status})
+
+
+def test_tasmota(network):
+    assert _tasmota(network, "<title>Pralka - Main Menu</title> Tasmota 14.4.1", json.dumps(TASMOTA)).data == {
+        "Name": "Pralka", "Firmware": "14.4.1(release-tasmota)", "Hardware": "ESP8266EX",
+        "MAC address": "5C:CF:7F:B9:49:27", "MQTT server": "10.0.0.2:1883", "MQTT topic": "tasmota_B94927",
+        "WARNING": NO_PASSWORD}
+    assert network.asked == ["GET /", "GET /cm?cmnd=Status%200"]
+
+
+@pytest.mark.parametrize("names, name", [
+    ({"FriendlyName": ["Lampa", "Wentylator"]}, "Lampa"), ({"FriendlyName": "Sonoff"}, "Sonoff"),
+    ({"FriendlyName": []}, None), ({}, None)])
+def test_tasmota_older_or_without_mqtt(network, names, name):
+    """Nazwa urządzenia i układ doszły z czasem, a z wyłączonym MQTT nie ma o nim ani słowa."""
+    status = {"Status": names, "StatusFWR": {"Version": "6.7.1(sonoff)"}}
+    data = _tasmota(network, page("x", Server="Tasmota/6.7.1 (ESP8266EX)"), json.dumps(status)).data
+    assert data == {"Firmware": "6.7.1(sonoff)", "WARNING": NO_PASSWORD} | ({"Name": name} if name else {})
+
+
+@pytest.mark.parametrize("answer, data", [
+    (page('{"WARNING":"Need user=<username>&password=<password>"}', "401 Unauthorized",
+          Server="Tasmota/14.4.1 (ESP8266EX)"), {"Firmware": "Tasmota/14.4.1 (ESP8266EX)", "Password": "required"}),
+    ('{"WARNING":"Need user=<username>&password=<password>"}', {"Password": "required"}),
+    (page("nie", "401 Unauthorized", Server="router"), None),
+], ids=["nowa", "stara", "inne urządzenie z hasłem"])
+def test_tasmota_with_a_password(network, answer, data):
+    """Strona główna to wtedy samo 401. Inne urządzenia z hasłem słyszą jedno pytanie więcej."""
+    result = _tasmota(network, page("", "401 Unauthorized", WWW_Authenticate='Basic realm="Login Required"'), answer)
+    assert (result and result.data) == data
+
+
+@pytest.mark.parametrize("answer", ["<html>nie ma</html>", "[]", "5", '{"Command":"Unknown"}', '{"StatusFWR":[]}'])
+def test_page_about_tasmota_is_not_tasmota(network, answer):
+    assert _tasmota(network, "Jak wgrać Tasmotę: tasmota.bin", answer) is None
+
+
+# Pola według opisu /json/info i biblioteki wled, której używa Home Assistant
+WLED = {"ver": "0.15.0", "vid": 2412100, "leds": {"count": 90, "fps": 42, "lc": 1}, "name": "Półka",
+        "udpport": 21324, "arch": "esp32", "brand": "WLED", "product": "FOSS", "mac": "00005e005301"}
+
+
+@pytest.mark.parametrize("info, data", [
+    (WLED, {"Name": "Półka", "Version": "0.15.0", "Hardware": "esp32", "LEDs": 90, "MAC address": "00:00:5E:00:53:01"}),
+    ({"leds": {"count": 0}}, {"LEDs": 0}), ({"name": "Coś innego", "leds": 5}, None), ([], None)])
+def test_wled(network, info, data):
+    result = _web(network, "wled-info", {"/": "<title>WLED</title>", "/json/info": json.dumps(info)})
+    assert (result and result.data) == data
+    assert network.asked == ["GET /", "GET /json/info"]
+
+
+# Prawdziwe Zigbee2MQTT 2.15.0 i 1.25.0 z udawanym radiem, skrócone do tego, co ważne
+Z2M_2 = {"commit": "1a55ed73", "version": "2.15.0", "permit_join": False,
+         "config": {"advanced": {"channel": 15, "enable_external_js": True},
+                    "mqtt": {"base_topic": "zigbee2mqtt", "server": "mqtt://10.0.0.2:1883", "user": "dom"}},
+         "coordinator": {"ieee_address": "0x287681fffe123456", "type": "EmberZNet",
+                         "meta": {"build": 397, "ezsp": 13, "major": 7, "minor": 4, "revision": "7.4.4 [GA]"}},
+         "network": {"channel": 15, "extended_pan_id": "0xdddddddddddddddd", "pan_id": 6754}}
+Z2M_1 = {"commit": "6f1460e4", "version": "1.25.0", "permit_join": True,
+         "config": {"advanced": {"channel": 15}, "mqtt": {"server": "mqtts://dom:tajne@broker.lan", "user": "dom"}},
+         "coordinator": {"type": "zStack3x0", "meta": {"maintrel": 1, "majorrel": 2, "revision": 20210708}},
+         "network": {"channel": 15, "nwk_update_id": 0, "pan_id": 6754}}
+Z2M_DEVICES = [{"type": kind, "definition": {"description": "x" * 30000}}
+               for kind in ("Coordinator", "Router", "EndDevice", "EndDevice")]
+OPEN_PANEL = "No password (auth_token): anyone on the network can control these devices"
+
+
+def _messages(**topics):
+    """Wiadomości websocketu w takiej postaci, w jakiej wysyła je panel."""
+    sent = b""
+    for topic, payload in topics.items():
+        body = json.dumps({"payload": payload, "topic": f"bridge/{topic}"}).encode()
+        size, form = (len(body), ">B") if len(body) < 126 else (126, ">BH") if len(body) < 65536 else (127, ">BQ")
+        sent += b"\x81" + struct.pack(form, *dict.fromkeys((size, len(body)))) + body
+    return sent
+
+
+DEEP = b"\x81\x7f" + (100_000).to_bytes(8, "big") + b"[" * 100_000
+
+
+class Panel(Web):
+    """Panel Zigbee2MQTT. Gdy powie swoje, nie rozłącza się, tylko czeka na polecenia."""
+
+    def __init__(self, sent, status="101 Switching Protocols"):
+        super().__init__({"/": "<title>Zigbee2MQTT</title>",
+                          "/api": f"HTTP/1.1 {status}\r\nUpgrade: websocket\r\n\r\n".encode() + sent})
+
+    async def __call__(self, say, listen):
+        await super().__call__(say, listen)
+        if self.asked[-1] == "GET /api":
+            await listen()
+
+
+@pytest.mark.parametrize("info, data", [
+    (Z2M_2, {"Version": "2.15.0", "Coordinator": "EmberZNet 7.4.4 [GA]", "Channel": 15, "Devices": 3,
+             "MQTT server": "10.0.0.2:1883", "WARNING": OPEN_PANEL + " and run code on this server"}),
+    (Z2M_1, {"Version": "1.25.0", "Coordinator": "zStack3x0 20210708", "Channel": 15, "Devices": 3,
+             "MQTT server": "broker.lan", "Permit join": "yes",
+             "WARNING": OPEN_PANEL + " and run code on this server"}),
+    ({"version": "2.15.0", "config": {"advanced": {"enable_external_js": False}}},
+     {"Version": "2.15.0", "Devices": 3, "WARNING": OPEN_PANEL}),
+], ids=["2.15", "1.25", "bez rozszerzeń"])
+def test_zigbee2mqtt(network, info, data):
+    network.tcp[8080] = panel = Panel(_messages(state={"state": "online"}, info=info, devices=Z2M_DEVICES))
+    assert network.run("zigbee2mqtt-info").data == data
+    headers = dict(line.split(": ") for line in panel.requests[-1].decode().split("\r\n")[1:-2])
+    assert len(base64.b64decode(headers.pop("Sec-WebSocket-Key"))) == 16
+    assert headers == {"Host": "10.0.0.5:8080", "Connection": "Upgrade", "Upgrade": "websocket",
+                       "Sec-WebSocket-Version": "13"}
+
+
+@pytest.mark.parametrize("port, encrypted", [(8080, True), (8443, False)])
+def test_zigbee2mqtt_follows_the_page_into_tls(network, port, encrypted):
+    """O szyfrowaniu decyduje to, jak odpowiedziała strona, a nie numer portu."""
+    network.tcp[port] = Panel(_messages(info=Z2M_2, devices=[]))
+    if encrypted:
+        network.encrypted[port] = MemoryTls()
+    assert network.run("zigbee2mqtt-info").data["Version"] == "2.15.0"
+    assert network.opened[-1] == (port, encrypted)
+
+
+def test_zigbee2mqtt_with_a_password(network):
+    network.tcp[8080] = Panel(b"\x88\x0e\x11\x31Unauthorized")
+    assert network.run("zigbee2mqtt-info").data == {"Password": "required"}
+
+
+@pytest.mark.parametrize("sent, known", [
+    (_messages(info=Z2M_2), True), (_messages(info=Z2M_2) + b"\x88\x02\x03\xe9", True),
+    (_messages(info=Z2M_2) + b"\x81\x05zonk!", True), (_messages(info=Z2M_2) + DEEP, True),
+    (b"\x89\0" + _messages(info=Z2M_2, devices="nie lista"), True),
+    (b"", False), (b"\x88\x02\x03\xe9", False), (_messages(state="online", devices=Z2M_DEVICES, info=None), False),
+    (b"\x81\x02[]" + _messages(info="tekst")[:-9], False),
+], ids=["cisza", "rozłączenie", "nie JSON", "zagnieżdżenie", "ping", "nic", "od razu koniec", "bez opisu", "urwane"])
+def test_zigbee2mqtt_tells_only_what_it_heard(network, monkeypatch, sent, known):
+    """Ostrzeżenie o braku hasła może paść dopiero, gdy panel naprawdę coś o sobie powiedział."""
+    monkeypatch.setattr("pynmap.script_engine.ANSWER_TIMEOUT_S", 0.2)
+    network.tcp[8080] = Panel(sent)
+    result = network.run("zigbee2mqtt-info")
+    assert (result and result.data) == ({
+        "Version": "2.15.0", "Coordinator": "EmberZNet 7.4.4 [GA]", "Channel": 15, "MQTT server": "10.0.0.2:1883",
+        "WARNING": OPEN_PANEL + " and run code on this server"} if known else None)
+
+
+def test_zigbee2mqtt_message_without_an_end(network):
+    """Długość wiadomości podaje druga strona, więc nie czytamy jej w nieskończoność."""
+    async def endless(say, listen):
+        if b"GET /api" not in await listen():
+            return await say(page("<title>Zigbee2MQTT</title>"))
+        await say(b"HTTP/1.1 101 OK\r\nA: b\r\n\r\n" + _messages(info=Z2M_2) + b"\x81\x7f\0\0\1" + bytes(5))
+        while True:
+            await say(bytes(65536))
+            await asyncio.sleep(0)
+
+    network.tcp[8080] = endless
+    assert network.run("zigbee2mqtt-info").data["Version"] == "2.15.0"
+
+
+def test_zigbee2mqtt_page_without_a_panel(network):
+    """Na przykład kopia strony na innym serwerze."""
+    network.tcp[8080] = Panel(_messages(info=Z2M_2, devices=[]), status="200 OK")
+    assert network.run("zigbee2mqtt-info") is None
+
+
+@pytest.mark.parametrize("setup, data", [
+    ({"page": "form", "settings": {}, "devices": []},
+     {"WARNING": "Not set up yet: whoever opens it first chooses the settings"}),
+    ({"page": "failure", "errors": ["advanced/channel must be <= 26"]},
+     {"Configuration errors": ["advanced/channel must be <= 26"]}),
+])
+def test_zigbee2mqtt_before_the_first_start(network, setup, data):
+    result = _web(network, "zigbee2mqtt-info", {
+        "/": "<title>Zigbee2MQTT Onboarding</title>", "/data": json.dumps(setup)})
+    assert result.data == data and network.asked == ["GET /", "GET /data"]
 
 
 # Prawdziwe ESPHome 2026.12.2 skompilowane na platformę `host`

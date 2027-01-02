@@ -25,6 +25,6 @@ async def action(host, port, net):
         "Model": info.get("model") or info.get("type"),
         "Generation": info.get("gen", 1),
         "Firmware": info.get("ver") or info.get("fw"),
-        "MAC address": pretty_mac(str(info["mac"])),
+        "MAC address": pretty_mac(info["mac"]),
         "WARNING": None if protected else "No password: anyone on the network can control this device",
     }

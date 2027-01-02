@@ -89,8 +89,11 @@ Pogrubione należą do domyślnych (`-sC`).
 | Skrypt | Co mówi |
 |---|---|
 | **`home-assistant-info`** | sposoby logowania, brak konta właściciela, logowanie bez hasła |
+| **`zigbee2mqtt-info`** | wersja, koordynator, liczba urządzeń i czy panel ma hasło; bez niego każdy uruchomi na serwerze własny kod |
 | **`esphome-info`** | nazwa, płytka i wersja ESPHome; czy rozmowa jest szyfrowana |
+| **`tasmota-info`** | nazwa, wersja, broker MQTT i czy ustawiono hasło |
 | **`shelly-info`** | model, wersja i czy ustawiono hasło |
+| **`wled-info`** | nazwa, wersja i liczba diod sterownika taśm LED, który hasła nie zna |
 | **`dns-service-discovery`** | co urządzenie ogłasza przez mDNS; stąd wersja Home Assistanta |
 | **`upnp-info`** | nazwa, producent i model routera, telewizora, głośnika |
 | `mqtt-subscribe` | tematy brokera MQTT i ostatnie wartości |
@@ -120,9 +123,12 @@ Pogrubione należą do domyślnych (`-sC`).
 | **`dns-recursion`** | czy DNS odpowiada na dowolne pytania |
 | `banner` | pierwsze słowa usługi, która przedstawia się sama |
 
-Trzy pierwsze nie mają odpowiednika w nmapie. `home-assistant-info`
-i `esphome-info` są sprawdzone na prawdziwych programach. `shelly-info` powstał
-według dokumentacji i integracji z Home Assistanta, bez urządzenia pod ręką.
+Sześć pierwszych nie ma odpowiednika w nmapie. `home-assistant-info`,
+`esphome-info` i `zigbee2mqtt-info` są sprawdzone na prawdziwych programach,
+ten ostatni w czterech wydaniach od 1.18 do 2.15, z udawanym radiem.
+`shelly-info`, `tasmota-info` i `wled-info` powstały według opisów protokołu
+i bibliotek, które z tymi urządzeniami rozmawiają, bez urządzenia pod ręką.
+Gdyby coś się nie zgadzało, całą rozmowę pokaże `--script-trace`.
 
 ---
 

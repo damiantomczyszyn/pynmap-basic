@@ -27,6 +27,12 @@ def system(monkeypatch, tmp_path):
         cache.cache_clear()
 
 
+@pytest.mark.parametrize("mac, pretty", [
+    ("a4cf12fe8b90", "A4:CF:12:FE:8B:90"), ("5c:CF:7F:B9:49:27", "5C:CF:7F:B9:49:27"), ("", None), (None, None)])
+def test_both_ways_of_writing_an_address(mac, pretty):
+    assert vendors.pretty_mac(mac) == pretty
+
+
 def test_longest_prefix_wins(system):
     system["nmap-mac-prefixes"] = "# komentarz\n000C29 VMware\n70B3D5 IEEE Registration\n70B3D5123 Mała firma\n"
     assert vendors.mac_vendor("00:0c:29:01:02:03") == "VMware"

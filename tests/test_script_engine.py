@@ -28,7 +28,7 @@ from pynmap.script_engine import (
     parse_arguments,
     script_scan,
 )
-from pynmap.scripting import Port, http, port_or_service, tls
+from pynmap.scripting import Port, http, pick, port_or_service, tls
 from pynmap.services import ServiceInfo
 from pynmap.timing import TIMING_TEMPLATES
 
@@ -331,6 +331,14 @@ def test_only_ports_that_may_be_open(network, state, runs):
     network.udp[53] = None
     report = network.scan(_script("moj", _returns("ok")), state=state)
     assert bool(_outputs(report)) is runs
+
+
+@pytest.mark.parametrize("path, value", [
+    ((), {"wifi": {"ssid": "Dom"}, "leds": 0}), (("leds",), 0), (("wifi", "ssid"), "Dom"),
+    (("wifi", "nie ma"), None), (("leds", "count"), None), (("wifi", "ssid", "x"), None), (("nie ma", "x"), None)])
+def test_pick(path, value):
+    """Odpowiedź układa obcy serwer, więc po drodze może być cokolwiek."""
+    assert pick({"wifi": {"ssid": "Dom"}, "leds": 0}, *path) == value
 
 
 def test_forced_script_ignores_its_rule(network):

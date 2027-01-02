@@ -39,7 +39,7 @@ from .timing import seconds
 from .webclient import MAX_REDIRECTS, Response, Website
 
 __all__ = [
-    "Connection", "Host", "Net", "NoAnswer", "Port", "Response", "ask_udp", "http",
+    "Connection", "Host", "Net", "NoAnswer", "Port", "Response", "ask_udp", "http", "pick",
     "port_or_service", "tls",
 ]
 
@@ -146,6 +146,16 @@ async def ask_udp(connection: Connection, question: bytes | str,
         except Silence:
             continue
     raise Silence("cisza mimo powtórzeń")
+
+
+def pick(data: object, *path: str) -> object:
+    """
+    Wartość z zagnieżdżonych słowników: pick(answer, "wifi", "ssid"). None, gdy po drodze
+    czegoś brakuje albo jest inne, niż powinno, bo odpowiedź układa obcy serwer.
+    """
+    for name in path:
+        data = data.get(name) if isinstance(data, dict) else None
+    return data
 
 
 class Net:
