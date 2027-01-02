@@ -41,7 +41,7 @@ from typing import NamedTuple
 
 from .constants import Protocol
 from .ports import PortSpecError, parse_port_spec
-from .services import ServiceInfo, find_nmap_file
+from .services import TRAILING, ServiceInfo, cpe_escape, field_text, find_nmap_file, printable
 
 BUILTIN_PROBES = Path(__file__).with_name("service-probes")
 
@@ -79,8 +79,7 @@ class Finding(NamedTuple):
             missing |= {name: getattr(info, name) or getattr(more, name)
                         for name in ("version", "extrainfo")}
         else:
-            program = f"{more.product} {more.version or ''}".strip()
-            missing["extrainfo"] = "; ".join(filter(None, (info.extrainfo, program)))
+            info = info.hosting(more)
         return self._replace(info=replace(info, **missing))
 
 
@@ -153,10 +152,6 @@ _FIELD_NAMES = {
     "h": "hostname", "o": "ostype", "d": "devicetype",
 }
 _CPE_PARTS = "aho"          # aplikacja, sprzęt, system: w tej kolejności w -oX
-
-# Tyle znaków mieści nmap; dłuższe napisy porzuca, my je skracamy
-_LIMITS = {"product": 78, "version": 78, "extrainfo": 254, "hostname": 78,
-           "ostype": 30, "devicetype": 30, "cpe": 78}
 
 
 class Match:
@@ -312,7 +307,6 @@ def _search(regex: re.Pattern[bytes], data: bytes) -> re.Match[bytes] | None:
 # ---------------------------------------------------------------------------
 
 _VARIABLE = re.compile(r'\$(?:(\d)|([A-Z]+)\((\d)((?:\s*,\s*"(?:\\.|[^"\\])*")*)\s*\))')
-_TRAILING = " \t\r\n\v\f,"          # tego na końcu pola nie chcemy
 _QUOTED = re.compile(r'"((?:\\.|[^"\\])*)"')
 
 
@@ -325,13 +319,11 @@ def _fill(template: str, found: re.Match, field: str) -> str | None:
         if value is None:
             return None
         if variable.end() == len(template):      # zanim koniec wiersza zmieni się w kropki
-            value = value.rstrip(_TRAILING.encode())
-        text = _printable(value)
-        parts += [template[position:start], _cpe_escape(text) if field == "cpe" else text]
+            value = value.rstrip(TRAILING.encode())
+        text = _readable(value)
+        parts += [template[position:start], cpe_escape(text) if field == "cpe" else text]
         position = variable.end()
-    text = "".join([*parts, template[position:]]).rstrip(_TRAILING)
-    limit = _LIMITS[field]
-    return (text if len(text) <= limit else text[:limit - 3] + "...") or None
+    return field_text(field, "".join([*parts, template[position:]]))
 
 
 def _variable(variable: re.Match, found: re.Match) -> bytes | None:
@@ -359,21 +351,11 @@ def _as_text(value: str) -> str:
         return value
 
 
-def _printable(value: bytes) -> str:
-    """Tekst z obcego serwera trafia na terminal, więc bez znaków sterujących."""
+def _readable(value: bytes) -> str:
     try:
-        text = value.decode("utf-8")
+        return printable(value.decode("utf-8"))
     except UnicodeDecodeError:
-        text = value.decode("ascii", errors="replace")
-    return "".join(ch if ch.isprintable() and ch != "\ufffd" else "." for ch in text)
-
-
-def _cpe_escape(text: str) -> str:
-    """Znaki specjalne CPE (specyfikacja 2.2, sekcja 5.4) i podkreślenia zamiast spacji."""
-    return "".join(
-        f"%{ord(ch):02X}" if ch in ":/?#[]@!$&'()*+,;=%<>\"" else "_" if ch.isspace() else ch
-        for ch in text.lower()
-    )
+        return printable(value.decode("ascii", errors="replace"))
 
 
 # ---------------------------------------------------------------------------

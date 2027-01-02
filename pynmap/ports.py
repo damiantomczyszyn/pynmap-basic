@@ -184,10 +184,10 @@ class ScriptResult:
     def of(cls, script_id: str, value: object) -> ScriptResult | None:
         """Z tego, co zwrócił skrypt: tekstu, danych, pary (dane, tekst) albo niczego."""
         data, text = value if isinstance(value, tuple) and len(value) == 2 else (value, None)
-        data = _plain(data)
+        data, text = _plain(data), _plain(text)
         if isinstance(data, str) and text is None:
             data, text = None, data
-        output = "" if data is text is None else as_text(data) if text is None else _plain(str(text))
+        output = "" if data is text is None else as_text(data if text is None else text)
         return cls(script_id, output, data) if output.strip() else None
 
 

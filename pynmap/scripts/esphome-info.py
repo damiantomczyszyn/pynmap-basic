@@ -16,6 +16,7 @@ HELLO, HELLO_ANSWER, INFO, INFO_ANSWER = 1, 2, 9, 10
 FIELDS = {2: "Name", 13: "Friendly name", 4: "ESPHome version", 6: "Board", 12: "Manufacturer",
           8: "Project", 9: "Project version", 5: "Compiled", 3: "MAC address"}
 USES_PASSWORD = 1
+CPE = "cpe:/a:esphome:esphome"
 
 # W wersji szyfrowanej urządzenie przedstawia się, zanim sprawdzi klucz
 NOISE_HELLO = b"\x01\x00\x00"
@@ -25,7 +26,9 @@ async def action(host, port, net):
     async with net.connect() as connection:
         await connection.send(message(HELLO, b"\x0a\x06pynmap\x10\x01\x18\x0a") + message(INFO))
         if (await connection.read_exactly(1))[0] == 0:
-            return describe(await answer(connection, INFO_ANSWER))
+            found = describe(await answer(connection, INFO_ANSWER))
+            net.identify("esphome", "ESPHome native API", found.get("ESPHome version"), cpe=CPE)
+            return found
     async with net.connect() as connection:
         await connection.send(NOISE_HELLO)
         if (await connection.read_exactly(1))[0] != 1:
@@ -33,7 +36,8 @@ async def action(host, port, net):
         size = int.from_bytes(await connection.read_exactly(2), "big")
         introduction = (await connection.read_exactly(size))[1:]        # pierwszy bajt: algorytm
     name, mac, *_rest = [*introduction.decode("utf-8", "replace").split("\0"), ""]
-    return {"Name": name, "MAC address": pretty_mac(mac) or None, "Encryption": "yes"}
+    net.identify("esphome", "ESPHome native API", cpe=CPE)
+    return {"Name": name, "MAC address": pretty_mac(mac), "Encryption": "yes"}
 
 
 def describe(fields):

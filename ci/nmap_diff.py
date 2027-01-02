@@ -390,7 +390,7 @@ def read_report(path: Path, what: str) -> dict:
           "targets" {adres: "cel"}
           "scanned" {port/protokół: "skanowany"} — z samej listy zamówionych portów
           "services" {port/protokół: wszystko, co wiadomo o usłudze}
-          "scripts"  {port/protokół albo "host": {skrypt: {"tekst": ..., "dane": ...}}}
+          "scripts"  {port/protokół albo "host": {skrypt albo "usługa": {"tekst": ..., "dane": ...}}}
           "trace"    {wiersz z --packet-trace: "tak"}
           "route"    {adres: {"pytanie": ..., numer skoku: adres}}
     """
@@ -409,8 +409,12 @@ def read_report(path: Path, what: str) -> dict:
         owners = [(f"{port.get('portid')}/{port.get('protocol')}", port) for port in root.iter("port")]
         owners += [("host", found) for found in root.iter("hostscript")]
         skipped = NEWER_FORMAT if nmap_version() < (7, 98) else set()
-        return {name: {script.get("id"): _script(script) for script in owner.findall("script")
-                       if script.get("id") not in skipped} for name, owner in owners}
+        found = {name: {script.get("id"): _script(script) for script in owner.findall("script")
+                        if script.get("id") not in skipped} for name, owner in owners}
+        for name, owner in owners:
+            if owner.tag == "port":                        # modbus-discover zmienia też nazwę usługi
+                found[name]["usługa"] = {"tekst": _service(owner), "dane": []}
+        return found
     result = {}
     for host in root.findall("host"):
         address = next(a.get("addr") for a in host.findall("address") if "ip" in a.get("addrtype"))
@@ -649,11 +653,13 @@ VERSIONS = "-sV -T5 --min-parallelism 100"
 # Wszystkie skrypty, które mają i nmap, i my
 SCRIPTS = ("http-title,http-methods,http-robots.txt,http-auth,http-cookie-flags,http-generator,"
            "http-headers,ssl-cert,tls-alpn,ssh-hostkey,ftp-anon,smtp-commands,redis-info,vnc-info,"
-           "mqtt-subscribe,smb2-security-mode,smb2-time,banner")
-UDP_SCRIPTS = "snmp-sysdescr,dns-recursion,nbstat,dns-service-discovery,upnp-info"
+           "mqtt-subscribe,smb2-security-mode,smb2-time,modbus-discover,banner")
+UDP_SCRIPTS = ("snmp-sysdescr,snmp-info,snmp-interfaces,dns-recursion,nbstat,dns-service-discovery,"
+               "upnp-info")
+TLS_PORTS = "21,25,80,143,443,636,990,993,995"      # FTP i poczta dopiero na prośbę, a 80 wcale
 # Te cztery od nmapa 7.98 układają wynik inaczej, a my naśladujemy nowszą wersję
 NEWER_FORMAT = {"ssl-cert", "smb2-security-mode", "dns-service-discovery", "upnp-info"}
-SCRIPT_PORTS = "21,22,25,80,143,443,445,1883,5900,6379,8000,8008,8080"
+SCRIPT_PORTS = "21,22,25,80,143,443,445,502,1883,5900,6379,8000,8008,8080"
 SCRIPT_ARGS = "mqtt-subscribe.listen-msgs=1,banner.timeout=2s"
 
 # Stada z impostor_host.py. Każdy scenariusz ma własne i na osobnym kablu, bo nmap, który
@@ -724,6 +730,8 @@ SCENARIOS = [
                         f"{SCRIPT_HOST}", "scripts"),
     Scenario("skrypty udp", f"-sU -sS -T4 -p U:53,137,161,1900,5353,T:445 --script {UDP_SCRIPTS} "
                             f"{SCRIPT_HOST}", "scripts"),
+    Scenario("pulpit zdalny", f"-sS -T4 -p 80,3389-3391 --script +rdp-ntlm-info {SCRIPT_HOST}", "scripts"),
+    Scenario("szyfry", f"-sS -T4 -p {TLS_PORTS} --script ssl-enum-ciphers {SCRIPT_HOST}", "scripts"),
     Scenario("ślad pakietów", f"-sS -T4 -p 22,81,100,200-206 --packet-trace {TARGET}", "trace"),
     Scenario("ślad połączeń", f"-sT -T4 -Pn -p 22,81,201 --packet-trace {TARGET}", "trace"),
     # Najlepszy jest zamknięty port, potem otwarty, a gdy żaden nie odpowiedział, to ping

@@ -5,15 +5,17 @@ udawane w pamięci, na dowolnym porcie.
 
 import asyncio
 import contextlib
+import selectors
 import socket
 import ssl
 import threading
 from pathlib import Path
+from unittest import mock
 
 from pynmap import links, script_engine
 from pynmap.constants import PortState, Protocol, Reason
 from pynmap.engine import HostReport, ScanOptions
-from pynmap.links import Link
+from pynmap.links import Connection, Link
 from pynmap.ports import PortList
 from pynmap.targets import Target
 
@@ -98,6 +100,29 @@ class Servers:
 # ---------------------------------------------------------------------------
 
 
+class _SkipsSilence(selectors.DefaultSelector):
+    now = 0.0
+
+    def select(self, timeout=None):
+        assert timeout is not None, "każdy czeka na kogoś innego i nikt tego nie przerwie"
+        self.now += timeout
+        return super().select(0)
+
+
+class MemoryLoop(asyncio.SelectorEventLoop):
+    """
+    Pętla dla rozmów w pamięci, ze swoim zegarem. Gdy nikt nie ma już nic do zrobienia, od razu
+    jest pora na najbliższy termin: minuta ciszy nie trwa nic, a zajęty komputer nikogo nie spóźni.
+    """
+
+    def __init__(self):
+        self._clock = _SkipsSilence()
+        super().__init__(self._clock)
+
+    def time(self):
+        return self._clock.now
+
+
 class MemoryLink(Link):
     """Połączenie z talk(powiedz, posłuchaj) bez żadnych gniazd."""
 
@@ -122,10 +147,40 @@ class MemoryLink(Link):
         self._heard.put_nowait(payload)
 
     async def receive(self, limit=None):
-        return await self._said.get()
+        data = await self._said.get()
+        if data is None:
+            self._said.put_nowait(None)                  # rozłączony zostaje rozłączony
+        if isinstance(data, Exception):                  # np. odmowa ICMP na datagram
+            raise data
+        return data
 
     def close(self):
         self._server.cancel()
+
+
+def converse(talk, conversation):
+    """Wynik conversation(połączenie), po którego drugiej stronie jest talk."""
+    async def run():
+        link = MemoryLink(talk)
+        try:
+            return await conversation(Connection(link, "", timeout_s=10))
+        finally:
+            link.close()
+
+    with mock.patch("asyncio.events.new_event_loop", MemoryLoop):
+        return asyncio.run(run())
+
+
+def says(*parts):
+    """Rozmowa z kimś, kto nie słucha: mówi to po kolei i się rozłącza. Przy None milczy."""
+    async def talk(say, listen):
+        for part in parts:
+            if part is None:
+                await listen()
+            else:
+                await say(part)
+
+    return talk
 
 
 class MemoryTls:
@@ -185,11 +240,19 @@ class Web:
                   page(known) if isinstance(known, str) else known)
 
 
+async def _expects_tls(_say, listen):
+    """Serwer szyfrowanej usługi, do którego ktoś mówi otwartym tekstem: rozłącza się."""
+    await listen()
+
+
 class Network:
     """
     Host w pamięci. `tcp` i `udp` to rozmowy na poszczególnych portach, a reszta
     portów jest zamknięta. Porty z `encrypted` mówią tylko przez TLS, a `starttls`
     mówi, jakiego TLS używają te, które szyfrują dopiero na prośbę.
+
+    Zegar jest z MemoryLoop. Skrypt, który liczy w osobnym wątku, potrzebuje prawdziwego:
+    network.new_loop = asyncio.new_event_loop.
     """
 
     def __init__(self, monkeypatch):
@@ -197,18 +260,26 @@ class Network:
         self.encrypted: dict[int, MemoryTls] = {}
         self.starttls: dict[int, MemoryTls] = {}
         self.opened: list[tuple[int, bool]] = []       # (port, czy z TLS)
+        self.new_loop = MemoryLoop
+        monkeypatch.setattr(asyncio.events, "new_event_loop", self._start)
         for module in (script_engine, links):
             monkeypatch.setattr(module, "tls_context", lambda alpn=(): list(alpn) or True)
         monkeypatch.setattr(script_engine.TcpLink, "open", self._open_tcp)
         monkeypatch.setattr(script_engine.UdpLink, "open", self._open_udp)
+
+    def _start(self):
+        self._loop = self.new_loop()
+        return self._loop
 
     async def _open_tcp(self, _target, port, _opts, tls=None):
         self.opened.append((port, tls is not None))
         if port not in self.tcp:
             raise ConnectionRefusedError("port zamknięty")
         ready = self.encrypted.get(port)
-        if (tls is None) != (ready is None):
-            raise ConnectionResetError("jedna strona szyfruje, a druga nie")
+        if ready and tls is None:
+            return MemoryLink(_expects_tls)
+        if tls and ready is None:
+            raise ConnectionResetError("serwer nie rozumie TLS")
         return MemoryLink(self.tcp[port], ready and ready.agree(tls), self.starttls.get(port))
 
     async def _open_udp(self, _target, port, _opts):
@@ -217,23 +288,38 @@ class Network:
         return MemoryLink(self.udp[port])
 
     def scan(self, *scripts, args="", verbose=0, services=None, host="10.0.0.5", name=None,
-             state=PortState.OPEN, opts=None, **options):
+             state=PortState.OPEN, opts=None, known=None, **options):
         """
         Uruchamia skrypty (nazwy wbudowanych albo gotowe obiekty) na wszystkich portach.
-        Zwraca raport hosta.
+        Zwraca raport hosta. `known` to ServiceInfo, które wcześniej ustaliło -sV.
         """
         chosen = [script for wanted in scripts for script in (
             script_engine.choose(wanted) if isinstance(wanted, str) else [wanted])]
-        report = report_of(host, {Protocol.TCP: self.tcp, Protocol.UDP: self.udp}, state, name)
+        self.report = report = report_of(
+            host, {Protocol.TCP: self.tcp, Protocol.UDP: self.udp}, state, name)
+        for result in report.results:
+            result.service = known
         names = services or {}
         script_engine.script_scan([report], opts or ScanOptions(), script_engine.ScriptOptions(
             chosen, lambda port, _protocol: names.get(port),
             script_engine.parse_arguments(args), verbose=verbose, **options))
         return report
 
-    def run(self, name, **options):
-        """Jeden wbudowany skrypt i jego jedyny wynik: ScriptResult albo None."""
-        report = self.scan(name, **options)
+    @property
+    def waited_s(self):
+        """Ile trwał ostatni skan na zegarze tej sieci."""
+        return self._loop.time()
+
+    @property
+    def service(self):
+        """Jedyna usługa po ostatnim skanie, zapisana jak w tabeli: "ssl/http Kamera 1.0 (HD)"."""
+        (result,) = self.report.results
+        info = result.service
+        return info and f"{'ssl/' * info.tls}{info.name} {info.full_version()}".rstrip()
+
+    def run(self, script, **options):
+        """Jeden skrypt i jego jedyny wynik: ScriptResult albo None."""
+        report = self.scan(script, **options)
         found = [*report.scripts, *(one for port in report.results for one in port.scripts)]
         assert len(found) <= 1, found
         return found[0] if found else None

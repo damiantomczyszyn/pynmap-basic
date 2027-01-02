@@ -17,9 +17,14 @@ import struct
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
-from pynmap import asn1  # noqa: E402
+from modbus_server import DESCRIBE, METER, WHO, Line, refusal  # noqa: E402
+from ntlm_server import COMPUTER, DNS_COMPUTER, DOMAIN, challenge, in_credssp  # noqa: E402
+from snmp_server import Device, addresses, integer, interfaces, octets  # noqa: E402
+from tls_server import SSL3, TLS10, TLS11, TLS12, TLS13, TlsServer, dhe_key, ecdhe_key  # noqa: E402
+
 from pynmap.dnsmessage import PTR, SRV, TXT, A  # noqa: E402
 
 CERTIFICATE, ADDRESS = sys.argv[1:3]
@@ -206,24 +211,84 @@ async def mqtt(reader, writer):
     await reader.read()
 
 
+# Pulpit zdalny: typowy Windows w domenie, komputer bez domeny i bardzo stary serwer
+DESKTOPS = {
+    3389: challenge(),
+    3390: challenge("BIURO", {DOMAIN: "BIURO", COMPUTER: "BIURO", DNS_COMPUTER: "Biuro"}, (6, 1, 7601)),
+    3391: challenge("STARY", {}, None),
+}
+
+
+def desktop(port: int):
+    """Zgoda na TLS z logowaniem NLA, a w środku TLS przedstawienie się przez NTLM."""
+    async def talk(reader, writer):
+        _version, size = struct.unpack(">HH", await reader.readexactly(4))
+        await reader.readexactly(size - 4)
+        writer.write(bytes.fromhex("030000130ed00000123400020f080002000000"))
+        await writer.drain()
+        await writer.start_tls(TLS)
+        await reader.read(1000)
+        writer.write(in_credssp(DESKTOPS[port]))
+        await reader.read()
+
+    return talk
+
+
+# Serwery TLS z szyframi, których nowy OpenSSL już nie zna. Numery z rejestru IANA.
+RC4, DES3, AES, AES_GCM, CAMELLIA, IDEA = 0x0005, 0x000A, 0x002F, 0x009C, 0x0041, 0x0007
+DHE_AES, DHE_DES, DHE_EXPORT, ANON_AES, NULL_SHA = 0x0033, 0x0015, 0x0014, 0x0034, 0x0002
+ECDHE_RC4, ECDHE_AES, ECDHE_GCM, ECDHE_CHACHA = 0xC011, 0xC013, 0xC02F, 0xCCA8
+PSK_AES, ECDHE_CCM, ECDHE_ARIA = 0x008C, 0xC0AC, 0xC060
+OLD_TLS = {
+    636: {"versions": {SSL3: [RC4, DES3, AES], TLS10: [AES, CAMELLIA, IDEA, NULL_SHA], TLS12: [AES]}},
+    990: {"versions": {TLS10: [DHE_AES, DHE_DES, DHE_EXPORT, ANON_AES], TLS11: [AES, DHE_AES]},
+           "key": dhe_key(1024), "compressors": (1, 0)},
+    993: {"versions": {TLS12: [PSK_AES, ECDHE_ARIA, ECDHE_GCM, ECDHE_RC4, ECDHE_AES, ECDHE_CCM],
+                        TLS13: [0x1303, 0x1301, 0x1302, 0x1304]}},
+    995: {"versions": {TLS12: [ECDHE_GCM, ECDHE_CHACHA, AES_GCM], TLS13: [0x1301, 0x1302]},
+           "own_order": False, "key": ecdhe_key(0x1D), "no_version": b""},
+}
+
+
+def old_tls(port: int):
+    """Początek rozmowy i nic więcej: ssl-enum-ciphers niczego nie szyfruje."""
+    der = ssl.PEM_cert_to_DER_cert(Path(CERTIFICATE).read_text().partition("-----BEGIN PRIVATE")[0])
+    return in_sockets(lambda: TlsServer(**OLD_TLS[port], certificate=der))
+
+
+def in_sockets(server):
+    """Rozmówca z testów, tym razem na prawdziwym połączeniu: server() daje talk(powiedz, posłuchaj)."""
+    async def talk(reader, writer):
+        async def say(data):
+            writer.write(data)
+            await writer.drain()
+
+        await server()(say, lambda: reader.read(10_000))
+
+    return talk
+
+
+def modbus():
+    """Licznik energii, a pod drugim numerem urządzenie, które nie chce się przedstawić."""
+    return Line({1: METER, 2: {WHO: refusal(WHO, 1), DESCRIBE: refusal(DESCRIBE, 1)}})
+
+
 # ---------------------------------------------------------------------------
 # UDP: funkcja z pytania w odpowiedź
 # ---------------------------------------------------------------------------
 
-OIDS = {
-    "1.3.6.1.2.1.1.1.0": asn1.encode(asn1.OCTET_STRING, b"Router domowy R1, wersja 1.2"),
-    "1.3.6.1.2.1.1.3.0": asn1.encode(0x43, struct.pack(">I", 98_765_432)),
-}
-
-
-def snmp(data: bytes) -> bytes:
-    version, community, request = asn1.parse(data).children()
-    number, _error, _index, asked = request.children()
-    found = [asn1.encode(asn1.SEQUENCE, one.children()[0].raw, OIDS[one.children()[0].oid])
-             for one in asked.children()]
-    zero = asn1.encode_integer(0)
-    return asn1.encode(asn1.SEQUENCE, version.raw, community.raw, asn1.encode(
-        0xA2, number.raw, zero, zero, asn1.encode(asn1.SEQUENCE, *found)))
+SNMP = Device(
+    {"1.3.6.1.2.1.1.1.0": octets("Router domowy R1, wersja 1.2"), "1.3.6.1.2.1.1.3.0": integer(98_765_432, 0x43),
+     **interfaces({
+         1: {"name": "lo", "type": 24, "speed": 10_000_000, "mac": b"", "status": 1,
+             "received": 4_110_000, "sent": 4_110_000},
+         2: {"name": "eth0", "type": 6, "speed": 1_000_000_000, "mac": bytes.fromhex("000c2901e274"), "status": 1,
+             "received": 3_999_999_999, "sent": 258_080},
+         11: {"name": "wlan0", "type": 71, "speed": 54_000_000, "mac": bytes.fromhex("02ab00000001"), "status": 2,
+              "received": 0, "sent": 0}}),
+     **addresses({"127.0.0.1": (1, "255.0.0.0"), ADDRESS: (2, "255.255.255.0")}),
+     "1.3.6.1.6.3.10.2.1.1.0": octets("dalsza część drzewa")},
+    engine=(bytes.fromhex("800000090300d48c001122"), 6, 1_234_567))
 
 
 def dns(data: bytes) -> bytes:
@@ -280,11 +345,14 @@ def mdns(data: bytes) -> bytes:
 TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 TLS.load_cert_chain(CERTIFICATE)
 TLS.set_ciphers("ALL:@SECLEVEL=0")                           # tls-alpn z nmapa zna tylko stare szyfry
+TLS.set_ecdh_curve("prime256v1")                             # a nmap 7.94 nie zna postkwantowych krzywych
 TLS.set_alpn_protocols(["h2", "http/1.1"])
 
-TCP = {21: FTP, FTP_DATA_PORT: ftp_listing, 22: ssh, 25: SMTP, 143: IMAP, 445: smb, 1883: mqtt,
-       5900: vnc, 6379: redis, **{port: website(port) for port in SITES}}
-UDP = {53: dns, 137: nbstat, 161: snmp, 1900: ssdp, 5353: mdns}
+TCP = {21: FTP, FTP_DATA_PORT: ftp_listing, 22: ssh, 25: SMTP, 143: IMAP, 445: smb,
+       502: in_sockets(modbus), 1883: mqtt,
+       5900: vnc, 6379: redis, **{port: website(port) for port in SITES},
+       **{port: old_tls(port) for port in OLD_TLS}, **{port: desktop(port) for port in DESKTOPS}}
+UDP = {53: dns, 137: nbstat, 161: SNMP.answer, 1900: ssdp, 5353: mdns}
 
 
 def quietly(talk):

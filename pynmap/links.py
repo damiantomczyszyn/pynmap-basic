@@ -264,8 +264,8 @@ class Connection:
         self, link: Link, name: str, timeout_s: float,
         trace: Callable[[str, bytes], None] | None = None,
     ):
-        self.timeout_s = timeout_s
-        self._link, self._name, self._trace = link, name, trace
+        self.name, self.timeout_s = name, timeout_s         # nazwa serwera albo jego adres
+        self._link, self._trace = link, trace
         self._ahead = b""                       # odebrane, a jeszcze nieprzeczytane
 
     @property
@@ -280,7 +280,7 @@ class Connection:
 
     async def start_tls(self, alpn: Sequence[str] = ()) -> None:
         """Od tej chwili rozmowa jest szyfrowana (STARTTLS)."""
-        await self._in_time(self._link.start_tls(tls_context(alpn), self._name))
+        await self._in_time(self._link.start_tls(tls_context(alpn), self.name))
 
     async def send(self, data: bytes | str) -> None:
         data = data.encode() if isinstance(data, str) else data

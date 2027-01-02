@@ -286,8 +286,8 @@ Jak to działa, jak często trafia i jak napisać taki plik:
 
 `-sC` zadaje otwartym portom pytania, których nie zada samo `-sV`: do kiedy ważny
 jest certyfikat, czy ktoś założył hasło, co urządzenie ogłasza przez mDNS.
-W zestawie jest 26 skryptów, z tego 23 o tych samych nazwach i wynikach co w nmapie,
-a trzy dla domu: `home-assistant-info`, `esphome-info` i `shelly-info`.
+W zestawie są 34 skrypty: 28 o tych samych nazwach i wynikach co w nmapie i sześć dla domu,
+które pytają Home Assistanta, Zigbee2MQTT, ESPHome, Tasmotę, Shelly i WLED.
 
 Własny skrypt to plik Pythona z jedną funkcją:
 
@@ -409,7 +409,7 @@ do znaku. Kolejne leżą za czterema routerami, z których jeden milczy, i tam
 porównywane są trasy. Na pytania `-O` odpowiada stado 144 udawanych systemów. Test
 sprawdza też ślad pakietów i nasz XML ze schematem nmapa (`nmap.dtd`).
 
-**76 z 76 scenariuszy zgodnych** z nmapem 7.98, a poza trasą IPv6 sprawdzone też
+**78 z 78 scenariuszy zgodnych** z nmapem 7.98, a poza trasą IPv6 sprawdzone też
 z 7.94. Test chodzi w CI, a skan wyraźnie wolniejszy niż w nmapie też go oblewa.
 
 | Skan (czas w sekundach) | nmap | pynmap |
@@ -421,7 +421,7 @@ z 7.94. Test chodzi w CI, a skan wyraźnie wolniejszy niż w nmapie też go oble
 | `-sU -T4`, 140 portów, cel bez limitu ICMP | 1,4 | 1,8 |
 | `-sV -T5`, 218 usług | 16,2 | 17,6 |
 | `-O --max-os-tries 1`, 60 hostów | 2,0 | 2,1 |
-| `--script`, 18 skryptów na 13 portach | 17,4 | 2,3 |
+| `--script`, 19 skryptów na 14 portach | 15,2 | 2,3 |
 | `--traceroute` do hosta, który milczy | 9,1 | 3,3 |
 
 Świadome różnice:
@@ -506,7 +506,8 @@ pynmap/
   scripts/         -sC: wbudowane skrypty                      <- scripts/
   links.py webclient.py starttls.py                            <- nsock, nselib/http.lua
                    rozmowy TCP, TLS, UDP i HTTP dla -sV i skryptów
-  asn1.py certificates.py dnsmessage.py smb.py                 <- nselib/
+  asn1.py certificates.py ciphers.py dnsmessage.py             <- nselib/
+  ntlm.py smb.py snmp.py tls_hello.py
                    protokoły dla skryptów
   tcpip.py bpf.py  budowanie i czytanie pakietów, filtr jądra  <- tcpip.cc, libnetutil/
   output.py        ekran, -oN, -oG, -oX, -oJ                   <- output.cc
@@ -515,7 +516,7 @@ pynmap/
 c_reference/       silnik -sT w C11, do porównania
 ci/                porównanie z nmapem, sztuczne sieci, skan kontenerów, diagnostyka
 docs/              architektura nmapa, stany portów, usługi, systemy, skrypty, C a Python, plany
-tests/             testy (pytest); simnet.py to symulowana sieć z wirtualnym zegarem
+tests/             testy (pytest); simnet.py i servers.py to sieci w pamięci z wirtualnym zegarem
 ```
 
 Od czego zacząć czytanie: [`docs/nmap-architecture.md`](docs/nmap-architecture.md)

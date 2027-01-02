@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import os
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from functools import lru_cache
 
@@ -219,6 +219,31 @@ def _load_nmap_services(path: str) -> dict[Protocol, _Table]:
     return tables
 
 
+# Tyle znaków mieści w tych polach nmap; dłuższe napisy porzuca, my je skracamy
+_LIMITS = {"name": 78, "product": 78, "version": 78, "extrainfo": 254, "hostname": 78,
+           "ostype": 30, "devicetype": 30, "cpe": 78}
+TRAILING = " \t\r\n\v\f,"           # tego na końcu pola nie chcemy
+
+
+def field_text(field: str, text: str) -> str | None:
+    """Treść pola ServiceInfo albo None, gdy nic z niej nie zostało."""
+    text, limit = text.rstrip(TRAILING), _LIMITS[field]
+    return (text if len(text) <= limit else text[:limit - 3] + "...") or None
+
+
+def printable(text: str) -> str:
+    """Tekst z obcego serwera trafia na terminal, więc bez znaków sterujących."""
+    return "".join(ch if ch.isprintable() and ch != "\ufffd" else "." for ch in text)
+
+
+def cpe_escape(text: str) -> str:
+    """Znaki specjalne CPE (specyfikacja 2.2, sekcja 5.4) i podkreślenia zamiast spacji."""
+    return "".join(
+        f"%{ord(ch):02X}" if ch in ":/?#[]@!$&'()*+,;=%<>\"" else "_" if ch.isspace() else ch
+        for ch in text.lower()
+    )
+
+
 @dataclass(frozen=True)
 class ServiceInfo:
     """Co wiadomo o usłudze na porcie — odpowiednik serviceDeductions."""
@@ -235,6 +260,30 @@ class ServiceInfo:
     confidence: int = 10                 # 10 = rozpoznana, 8 = tcpwrapped, 3 = tylko numer portu
     # odpowiedź, której żaden wzorzec nie rozpoznał: (nazwa sondy, treść)
     unknown_reply: tuple[str, bytes] | None = None
+
+    def updated(self, told: ServiceInfo) -> ServiceInfo:
+        """To samo po uzupełnieniu przez skrypt. Jego słowo ma pierwszeństwo, a CPE się dopisuje."""
+        fields = {name: value for name in ("name", "product", "version", "extrainfo")
+                  if (value := getattr(told, name))}
+        cpe = self.cpe + tuple(one for one in told.cpe if one not in self.cpe)
+        return replace(self, **fields, cpe=cpe, tls=self.tls or told.tls, confidence=10, unknown_reply=None)
+
+    def with_app(self, app: ServiceInfo) -> ServiceInfo:
+        """To samo, gdy skrypt ustalił, jaki program stoi za stroną WWW."""
+        if self.product and self.product.split()[0] != app.product.split()[0]:
+            self, app = self.hosting(app), replace(app, product=None, version=None, extrainfo=None)
+        elif self.product and not app.version:          # -sV wie co najmniej tyle samo
+            app = replace(app, product=None, extrainfo=None)
+        return self.updated(app)
+
+    def hosting(self, app: ServiceInfo) -> ServiceInfo:
+        """Serwer WWW i program, który za nim stoi: `nginx 1.24.0 (Frigate NVR)`."""
+        about, program = self.extrainfo or "", f"{app.product} {app.version or ''}".strip()
+        if app.product in about:                        # już wymieniony, najwyżej bez wersji
+            about = about if program in about else about.replace(app.product, program)
+        else:
+            about = f"{about}; {program}" if about else program
+        return replace(self, extrainfo=about)
 
     @property
     def details(self) -> int:

@@ -32,6 +32,11 @@ async def action(host, port, net):
         except RedisError as exc:
             return "Authentication required" if "NOAUTH" in str(exc) else str(exc)
         values = dict(line.split(":", 1) for line in info.splitlines() if ":" in line)
+        valkey = values.get("valkey_version")       # obok podaje wersję Redisa, z którą jest zgodny
+        net.identify("redis", "Valkey key-value store" if valkey else None,
+                     valkey or values.get("redis_version"),
+                     extrainfo=f"{values['arch_bits']} bits" if "arch_bits" in values else None,
+                     cpe="cpe:/a:lfprojects:valkey" if valkey else "cpe:/a:redis:redis")
         result = {name: values.get(key) for key, name in FIELDS.items()}
         result["Architecture"] = f"{values.get('arch_bits', '?')} bits"
         for name, read, kind, *command in EXTRAS:

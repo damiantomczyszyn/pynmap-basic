@@ -294,8 +294,9 @@ match opcua m|^ERRF| p/OPC UA server/
 Probe TCP Redis q|INFO server\r\n|
 rarity 6
 ports 6379,6380
+# Valkey pierwszy, bo podaje też redis_version: wersję, z którą jest zgodny
+match redis m|^\$\d+\r\n.*valkey_version:([\w.]+)\r\n.*os:(\w+)|s p/Valkey key-value store/ v/$1/ o/$2/ cpe:/a:lfprojects:valkey:$1/
 match redis m|^\$\d+\r\n.*redis_version:([\w.]+)\r\n.*os:(\w+)|s p/Redis key-value store/ v/$1/ o/$2/ cpe:/a:redis:redis:$1/
-match redis m|^\$\d+\r\n.*valkey_version:([\w.]+)|s p/Valkey key-value store/ v/$1/ cpe:/a:lfprojects:valkey:$1/
 match redis m|^-NOAUTH Authentication required| p/Redis key-value store/ i/authentication required/ cpe:/a:redis:redis/
 match redis m|^-DENIED Redis is running in protected mode| p/Redis key-value store/ i/protected mode/ cpe:/a:redis:redis/
 

@@ -147,6 +147,22 @@ jobs:
           Remove-NetFirewallRule -DisplayName pynmap
           exit ($behind_firewall + $open)
 
+      # Pulpit zdalny działa tylko na czas tego kroku, a zapora nadal nie wpuszcza
+      # nikogo z sieci.
+      - name: Skrypty kontra pulpit zdalny i udostępnianie plików (Windows)
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: |
+          $server = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+          Set-ItemProperty $server fDenyTSConnections 0
+          Start-Service TermService
+          for ($i = 0; $i -lt 30 -and -not (Get-NetTCPConnection -State Listen -LocalPort 3389 -ErrorAction Ignore); $i++) {
+            Start-Sleep 1
+          }
+          python ci/windows_scripts.py
+          $result = $LASTEXITCODE
+          Set-ItemProperty $server fDenyTSConnections 1
+          exit $result
+
       - name: Testy
         run: |
           python -m pip install "pytest>=8.0"

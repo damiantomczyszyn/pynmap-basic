@@ -1,6 +1,6 @@
 # Plan rozwoju
 
-Stan na grudzień 2026, wersja 0.8. Oznaczenia: **[S]** dzień–dwa, **[M]**
+Stan na styczeń 2027, wersja 0.9. Oznaczenia: **[S]** dzień–dwa, **[M]**
 tydzień, **[L]** kilka tygodni, **[XL]** osobny projekt.
 
 **Jest:** 9 z 14 typów skanu portów (`-sS -sT -sU -sA -sW -sF -sN -sX -sM`)
@@ -12,7 +12,7 @@ z nmapem, sprawdzane w CI.
 
 | | Element | Koszt | Po co |
 |---|---|---|---|
-| 1 | [Więcej skryptów](#1-więcej-skryptów-sm) | S–M | mamy 26, nmap ponad 600 |
+| 1 | [Więcej skryptów](#1-więcej-skryptów-sm) | S–M | mamy 34, nmap ponad 600 |
 | 2 | [IPv6 w skanach surowych](#2-ipv6-w-skanach-surowych-m) | M | dziś IPv6 obsługują tylko `-sT` i `-sU` |
 | 3 | [Skany surowe na macOS](#3-skany-surowe-na-macos-m) | M | dziś Linux i Windows |
 | 4 | [Więcej systemów w bazie `-O`](#4-więcej-systemów-w-bazie--o-s) | S | mamy 17 wpisów, nmap ok. 6000 |
@@ -27,11 +27,14 @@ Najbardziej brakuje:
 
 | Skrypt | Koszt | Co powie |
 |---|---|---|
-| `ssl-enum-ciphers` | M | słabe szyfry i stare wersje TLS; trzeba samemu układać ClientHello |
-| `rdp-ntlm-info` | M | nazwa, domena i wersja Windowsa z pulpitu zdalnego |
-| `snmp-info`, `snmp-interfaces` | S | wersja, interfejsy i adresy |
-| `modbus-discover` | S | sterowniki PLC i falowniki; kategoria `intrusive` |
-| `tasmota-info`, `wled-info`, `zigbee2mqtt-info` | S | trzeba sprawdzić na prawdziwym urządzeniu |
+| `ssh2-enum-algos`, `ssh-auth-methods` | S | stare algorytmy SSH i czy serwer wpuszcza na samo hasło |
+| `smb-protocols` | S | czy Windows albo NAS mówi jeszcze starym SMBv1 |
+| `rtsp-methods` | S | kamery IP |
+| `mysql-info`, `ntp-info` | S | wersja bazy danych i serwera czasu |
+| mostek Philips Hue | S | trzeba sprawdzić na prawdziwym urządzeniu |
+
+Na urządzeniach warto też sprawdzić `tasmota-info`, `wled-info` i `shelly-info`, bo
+powstały bez nich.
 
 W samym silniku nie ma zależności między skryptami (`dependencies` w nmapie),
 skryptów uruchamianych przed całym skanem (`prerule`) i po nim. Pierwsze przydałyby
@@ -123,3 +126,14 @@ dobrze i nie chroniły niczego, oraz opcje bez żadnego testu:
 Druga lekcja: najwięcej błędów znalazło porównanie z prawdziwym nmapem i skan
 całej sieci, a nie testy jednostkowe. Test jednostkowy sprawdza to, o czym
 autor pomyślał.
+
+Trzecia: udawany serwer wie o protokole tyle, co jego autor, więc zgadza się także
+z jego pomyłkami. Tego nie powiedział żaden udawany:
+
+| Co robi prawdziwy | Skąd to wiemy |
+|---|---|
+| urządzenie SNMP numeruje adresy IP 1, 2, 3, choć wiersz ma się nazywać jak adres | nagrania z urządzeń |
+| w polu na adres MAC bywa numer portu | nagrania z urządzeń |
+| pyModbusTCP na pierwsze pytanie `modbus-discover` zrywa połączenie | uruchomiona biblioteka |
+| pymodbus pod numerem 0 podstawia pierwsze lepsze urządzenie | uruchomiona biblioteka |
+| Zigbee2MQTT bez hasła przyjmuje i uruchamia cudzy kod | uruchomiony program |

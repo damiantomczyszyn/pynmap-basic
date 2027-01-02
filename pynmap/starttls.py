@@ -30,25 +30,54 @@ _PORTS = {21: "ftp", 25: "smtp", 110: "pop3", 143: "imap", 587: "smtp", 3389: "m
 _starttls = port_or_service(_PORTS, [*_IN_TEXT, *_IN_BINARY, "submission"])
 
 
+class NoEncryption(NoAnswer):
+    """Na tym porcie na pewno nie da się porozmawiać przez TLS."""
+
+
 def can_encrypt(host: Host, port: Port) -> bool:
     """Port, na którym da się porozmawiać przez TLS: od razu albo po prośbie."""
     return tls(host, port) or _starttls(host, port)
 
 
+def _service_to_ask(net: Net) -> str | None:
+    """Jakim protokołem poprosić tu o szyfrowanie. None, gdy rozmowa od razu zaczyna się od TLS."""
+    port = net.port
+    if port.protocol != "tcp":
+        raise NoEncryption("szyfrowanie datagramów to DTLS, a tego nie znamy")
+    if tls(net.host, port) or not _starttls(net.host, port):
+        return None
+    known = port.service in _IN_TEXT or port.service in _IN_BINARY
+    return port.service if known else _PORTS.get(port.number, "smtp")
+
+
 @asynccontextmanager
-async def encrypted_connection(net: Net, alpn: Sequence[str] = ()) -> AsyncIterator[Connection]:
-    """Szyfrowane połączenie z badanym portem. NoAnswer, gdy serwer odmówi."""
-    at_once = tls(net.host, net.port)
-    async with net.connect(encrypted=at_once, alpn=alpn) as connection:
-        if not at_once:
-            await _ask(connection, net.port)
+async def encrypted_connection(
+    net: Net, alpn: Sequence[str] = (), service: str | None = None
+) -> AsyncIterator[Connection]:
+    """
+    Szyfrowane połączenie z badanym portem. NoAnswer, gdy serwer odmówi.
+
+    Kto wie, jaka usługa tam działa, może podać ją w `service`. Inaczej decydują -sV i numer portu.
+    """
+    service = service or _service_to_ask(net)
+    async with net.connect(encrypted=service is None, alpn=alpn) as connection:
+        if service:
+            await _ask(connection, service)
             await connection.start_tls(alpn)
         yield connection
 
 
-async def _ask(connection: Connection, port: Port) -> None:
-    known = port.service in _IN_TEXT or port.service in _IN_BINARY
-    service = port.service if known else _PORTS.get(port.number, "smtp")
+@asynccontextmanager
+async def connection_before_tls(net: Net) -> AsyncIterator[Connection]:
+    """Zwykłe połączenie, na którym serwer czeka już na początek TLS, czyli ClientHello."""
+    service = _service_to_ask(net)
+    async with net.connect(encrypted=False) as connection:
+        if service:
+            await _ask(connection, service)
+        yield connection
+
+
+async def _ask(connection: Connection, service: str) -> None:
     if service in _IN_TEXT:
         hello, question, consent = _IN_TEXT[service]
         await _reply(connection)                             # powitanie serwera
@@ -62,7 +91,7 @@ async def _ask(connection: Connection, port: Port) -> None:
         await connection.send(bytes.fromhex(question))
         agreed = (await connection.read_exactly(size))[position] == consent
     if not agreed:
-        raise NoAnswer("serwer nie chce szyfrować")
+        raise NoEncryption("serwer nie chce szyfrować")
 
 
 async def _reply(connection: Connection) -> bytes:

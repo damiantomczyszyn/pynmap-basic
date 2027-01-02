@@ -10,10 +10,12 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
-from .links import NoAnswer
+from .links import Connection, NoAnswer
 
 BOOLEAN, INTEGER, BIT_STRING, OCTET_STRING, NULL, OID = 1, 2, 3, 4, 5, 6
 SEQUENCE, SET = 0x30, 0x31
+
+_MAX_SIZE = 1 << 20                            # dłuższego nikt nam uczciwie nie wyśle
 
 
 class Element(NamedTuple):
@@ -21,8 +23,12 @@ class Element(NamedTuple):
     content: bytes
     raw: bytes                 # razem ze znacznikiem i długością
 
-    def children(self) -> list[Element]:
-        return parse_all(self.content)
+    def children(self, at_least: int = 0) -> list[Element]:
+        """Elementy w środku. NoAnswer, gdy jest ich mniej, niż musi być."""
+        found = parse_all(self.content)
+        if len(found) < at_least:
+            raise NoAnswer("za mało elementów ASN.1")
+        return found
 
     @property
     def integer(self) -> int:
@@ -62,6 +68,18 @@ def _parse_at(data: bytes, start: int) -> tuple[Element, int]:
 def parse(data: bytes) -> Element:
     """Pierwszy element z danych."""
     return _parse_at(data, 0)[0]
+
+
+async def read(connection: Connection) -> Element:
+    """Następny element, choćby przychodził po kawałku."""
+    header = await connection.read_exactly(2)
+    size = header[1]
+    if size & 0x80:
+        long_size = await connection.read_exactly(size & 0x7F)
+        header, size = header + long_size, int.from_bytes(long_size, "big")
+    if size > _MAX_SIZE:
+        raise NoAnswer("za długi element ASN.1")
+    return parse(header + await connection.read_exactly(size))
 
 
 def parse_all(data: bytes) -> list[Element]:

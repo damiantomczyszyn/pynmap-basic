@@ -15,6 +15,7 @@ portrule = http
 async def action(host, port, net):
     if "<title>Home Assistant</title>" not in (await net.http_get("/")).text:
         return None                              # innych serwerów WWW o nic nie pytamy
+    net.identify_app("Home Assistant", cpe="cpe:/a:home-assistant:home-assistant")
     steps = (await net.http_get("/api/onboarding")).json()
     if isinstance(steps, list) and any(step == {"step": "user", "done": False} for step in steps):
         return {"WARNING": "Not set up yet: whoever opens it first becomes the owner"}

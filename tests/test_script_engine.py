@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import json
 import os
 import signal
 import subprocess
@@ -12,6 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from modbus_server import METER, Line
 from servers import MemoryTls, Web, page, report_of
 
 from pynmap.constants import PortState, Protocol
@@ -28,9 +30,11 @@ from pynmap.script_engine import (
     parse_arguments,
     script_scan,
 )
-from pynmap.scripting import Port, http, port_or_service, tls
+from pynmap.scripting import Port, http, pick, port_or_service, tls
 from pynmap.services import ServiceInfo
 from pynmap.timing import TIMING_TEMPLATES
+
+ROOT = Path(__file__).parent.parent
 
 # ---------------------------------------------------------------------------
 # Wczytywanie
@@ -79,12 +83,13 @@ def test_file_that_is_not_a_script(tmp_path, text, message):
 def test_built_in_scripts():
     """Każdy ma opis, kategorie i nazwę zgodną z plikiem. Domyślne muszą być bezpieczne."""
     scripts = load_directory(BUILTIN_SCRIPTS)
-    assert len(scripts) >= 26
-    known = {"auth", "default", "discovery", "safe", "vuln"}
+    assert len(scripts) >= 27
+    known = {"auth", "default", "discovery", "intrusive", "safe", "vuln"}
     for script in scripts:
         assert script.description.partition("\n")[0].endswith("."), script.id
         assert script.categories and script.categories <= known, script.id
         assert "default" not in script.categories or "safe" in script.categories, script.id
+        assert not {"safe", "intrusive"} <= script.categories, script.id
         assert asyncio.iscoroutinefunction(script.action), script.id
 
 
@@ -296,6 +301,88 @@ def test_what_a_script_can_return(network, value, output, data):
     assert (result.id, result.output, result.data) == ("moj", output, data)
 
 
+FROM_VERSION_SCAN = ServiceInfo("http", "nginx", "1.0", "Debian", ostype="Linux", cpe=("cpe:/a:f5:nginx:1.0",))
+UNKNOWN = ServiceInfo(confidence=3, unknown_reply=("NULL", b"?"))
+
+
+@pytest.mark.parametrize("known, told, expected", [
+    (None, {"name": "http", "product": "Kamera", "version": "1.0", "extrainfo": "HD", "cpe": "cpe:/a:x:y"},
+     ServiceInfo("http", "Kamera", "1.0", "HD", cpe=("cpe:/a:x:y:1.0",))),
+    (UNKNOWN, {"name": "kamera", "cpe": "cpe:/a:x:y"}, ServiceInfo("kamera", cpe=("cpe:/a:x:y",))),
+    # To, czego skrypt nie wie, zostaje z -sV
+    (FROM_VERSION_SCAN, {"version": "2.0", "cpe": "cpe:/a:f5:nginx"}, replace(
+        FROM_VERSION_SCAN, version="2.0", cpe=("cpe:/a:f5:nginx:1.0", "cpe:/a:f5:nginx:2.0"))),
+    (FROM_VERSION_SCAN, {"version": "1.0", "cpe": "cpe:/a:f5:nginx"}, FROM_VERSION_SCAN),
+    (ServiceInfo("http", tls=True), {"product": "Kamera"}, ServiceInfo("http", "Kamera", tls=True)),
+    (FROM_VERSION_SCAN, {"name": None, "product": "", "version": " ", "extrainfo": 0}, FROM_VERSION_SCAN),
+    (UNKNOWN, {"cpe": "cpe:/a:x:y"}, UNKNOWN), (None, {}, None),
+    # Wersję podaje obcy serwer, więc może być czymkolwiek
+    (None, {"version": "1.0 \x1b[31m\n", "cpe": "cpe:/a:x:y"},
+     ServiceInfo(version="1.0 .[31m.", cpe=("cpe:/a:x:y:1.0_.%5B31m.",))),
+    (None, {"version": ["1", 2]}, ServiceInfo(version="['1', 2]")),
+    (None, {"product": "x" * 1000}, ServiceInfo(product="x" * 75 + "...")),
+])
+def test_what_a_script_can_tell_about_the_service(network, known, told, expected):
+    async def tell(net):
+        net.identify(**told)
+
+    network.tcp[80] = None
+    network.scan(_asks(tell), known=known)
+    assert network.report.results[0].service == expected
+
+
+@pytest.mark.parametrize("known, app, expected", [
+    (None, ("Zigbee2MQTT", "2.15"), "http Zigbee2MQTT 2.15"), (None, ("Tasmota", "1", "ESP32"), "http Tasmota 1 (ESP32)"),
+    (UNKNOWN, ("Home Assistant",), "http Home Assistant"),
+    # Za serwerem, który tylko pośredniczy
+    (ServiceInfo("http-proxy", "nginx", "1.24"), ("Zigbee2MQTT", "2.15", "x"), "http nginx 1.24 (Zigbee2MQTT 2.15)"),
+    (ServiceInfo("http", "nginx", "1.24", "Ubuntu"), ("WLED", "0.15"), "http nginx 1.24 (Ubuntu; WLED 0.15)"),
+    (ServiceInfo("http", "nginx", "1.24", "Ubuntu; Zigbee2MQTT"), ("Zigbee2MQTT", "2.15"),
+     "http nginx 1.24 (Ubuntu; Zigbee2MQTT 2.15)"),
+    (ServiceInfo("http", "nginx", None, "Zigbee2MQTT 2.15"), ("Zigbee2MQTT", "2.15"), "http nginx (Zigbee2MQTT 2.15)"),
+    (ServiceInfo("http", "aiohttp", "3.11", "Python 3.13; Home Assistant"), ("Home Assistant",),
+     "http aiohttp 3.11 (Python 3.13; Home Assistant)"),
+    # Ten sam program, więc liczy się to, co dokładniejsze
+    (ServiceInfo("http", "WLED"), ("WLED", "0.15"), "http WLED 0.15"),
+    (ServiceInfo("http", "Shelly httpd", "1.0"), ("Shelly SNSW-001", "1.4"), "http Shelly SNSW-001 1.4"),
+    (ServiceInfo("http", "Shelly httpd", "1.0"), ("Shelly",), "http Shelly httpd 1.0"),
+    (ServiceInfo("http", "Home Assistant", None, "not set up yet"), ("Home Assistant",),
+     "http Home Assistant (not set up yet)"),
+])
+def test_program_behind_a_website(network, known, app, expected):
+    async def tell(net):
+        net.identify_app(*app, cpe="cpe:/a:x:y")
+
+    network.tcp[80] = None
+    network.scan(_asks(tell), known=known)
+    assert network.service == expected
+    info = network.report.results[0].service
+    assert info.cpe == (f"cpe:/a:x:y:{app[1]}" if len(app) > 1 else "cpe:/a:x:y",) and info.recognised
+
+
+@pytest.mark.parametrize("known, expected", [(None, None), (ServiceInfo("http", "nginx", "1.24"), "http nginx 1.24")])
+def test_program_without_a_name(network, known, expected):
+    async def tell(net):
+        net.identify_app(None, "2.15", "x", "cpe:/a:x:y")
+
+    network.tcp[80] = None
+    network.scan(_asks(tell), known=known)
+    assert network.service == expected
+
+
+@pytest.mark.parametrize("encrypted, expected", [(True, "ssl/http Kamera"), (False, "http Kamera")])
+def test_encrypted_website(network, encrypted, expected):
+    async def tell(net):
+        await net.http_get()
+        net.identify_app("Kamera")
+
+    network.tcp[443] = Web({"/": "x"})
+    if encrypted:
+        network.encrypted[443] = MemoryTls()
+    network.scan(_asks(tell))
+    assert network.service == expected
+
+
 @pytest.mark.parametrize("value", [None, "", " \n", {}, [], {"a": None}, (None, ""), ([], None)])
 def test_nothing_to_say(network, value):
     network.tcp[80] = None
@@ -330,6 +417,14 @@ def test_only_ports_that_may_be_open(network, state, runs):
     network.udp[53] = None
     report = network.scan(_script("moj", _returns("ok")), state=state)
     assert bool(_outputs(report)) is runs
+
+
+@pytest.mark.parametrize("path, value", [
+    ((), {"wifi": {"ssid": "Dom"}, "leds": 0}), (("leds",), 0), (("wifi", "ssid"), "Dom"),
+    (("wifi", "nie ma"), None), (("leds", "count"), None), (("wifi", "ssid", "x"), None), (("nie ma", "x"), None)])
+def test_pick(path, value):
+    """Odpowiedź układa obcy serwer, więc po drodze może być cokolwiek."""
+    assert pick({"wifi": {"ssid": "Dom"}, "leds": 0}, *path) == value
 
 
 def test_forced_script_ignores_its_rule(network):
@@ -376,6 +471,7 @@ def test_service_that_does_not_want_to_talk_is_not_an_error(network, exc):
 
 def test_ordinary_function_runs_in_its_own_thread(network):
     """Skrypt bez async może czekać na sieć po swojemu i nie zatrzymuje reszty."""
+    network.new_loop = asyncio.new_event_loop
     both = threading.Barrier(2, timeout=5)
 
     def action(host, port, net):
@@ -390,6 +486,7 @@ def test_exception_in_an_ordinary_function(network):
     def action(host, port, net):
         raise LookupError("nie ma")
 
+    network.new_loop = asyncio.new_event_loop
     network.tcp[80] = None
     assert "LookupError: nie ma" in network.run(_script("moj", action)).output
 
@@ -408,6 +505,7 @@ def _blocks(host, port, net):
 @pytest.mark.parametrize("action", [_sleeps, _blocks])
 def test_time_limit(network, action):
     """O przerwanym skrypcie mówimy, żeby nie wyglądało, że nie miał nic do powiedzenia."""
+    network.new_loop = asyncio.new_event_loop
     network.tcp[80] = None
     started = time.monotonic()
     result = network.run(_script("moj", action), timeout_s=0.1)
@@ -417,7 +515,7 @@ def test_time_limit(network, action):
 
 def test_no_time_limit(network):
     async def action(host, port, net):
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(3600)
         return "ok"
 
     network.tcp[80] = None
@@ -427,11 +525,10 @@ def test_no_time_limit(network):
 def test_host_timeout_covers_scripts(network):
     """Gdy kończy się czas hosta, a nie skryptu, wyniku po prostu nie ma."""
     network.tcp[80] = None
-    opts = ScanOptions(host_timeout_s=0.2)
-    started = time.monotonic()
+    opts = ScanOptions(host_timeout_s=2)
     assert network.run(_script("moj", _sleeps), opts=opts) is None
+    assert 2 <= network.waited_s < 5
     assert network.run(_script("moj", _returns("ok")), opts=opts).output == "ok"
-    assert time.monotonic() - started < 3
 
 
 @pytest.mark.parametrize("opts, most", [
@@ -453,11 +550,9 @@ def test_how_many_at_once(network, opts, most):
     assert highest == most
 
 
-def test_progress(network, monkeypatch):
-    monkeypatch.setattr("pynmap.script_engine.CHECK_EVERY_S", 0.05)
-
+def test_progress(network):
     async def action(host, port, net):
-        await asyncio.sleep(0.05 * port.number)
+        await asyncio.sleep(port.number)
 
     seen = []
     network.tcp.update(dict.fromkeys(range(1, 9)))
@@ -555,8 +650,7 @@ def test_hanging_up_is_not_an_answer(network):
                      "moj 10.0.0.5 80/tcp: koniec: rozłączenie bez odpowiedzi"]
 
 
-def test_lost_datagram_is_sent_again(network, monkeypatch):
-    monkeypatch.setattr("pynmap.scripting._UDP_WAITS_S", (0.05, 0.1, 0.2))
+def test_lost_datagram_is_sent_again(network):
     heard = []
 
     async def answers_the_third(say, listen):
@@ -568,10 +662,10 @@ def test_lost_datagram_is_sent_again(network, monkeypatch):
     network.udp[161] = answers_the_third
     assert network.run(_asks(lambda net: net.ask("halo"))).output == "jestem"
     assert heard == [b"halo"] * 3
+    assert network.waited_s == 1 + 2
 
 
-def test_udp_silence_ends_the_script(network, monkeypatch):
-    monkeypatch.setattr("pynmap.scripting._UDP_WAITS_S", (0.02, 0.02))
+def test_udp_silence_ends_the_script(network):
     heard = []
 
     async def silent(say, listen):
@@ -580,7 +674,8 @@ def test_udp_silence_ends_the_script(network, monkeypatch):
 
     network.udp[161] = silent
     assert network.run(_asks(lambda net: net.ask("halo"))) is None
-    assert heard == [b"halo"] * 2
+    assert heard == [b"halo"] * 3
+    assert network.waited_s == 1 + 2 + 4
 
 
 def test_encryption_follows_the_port(network):
@@ -689,6 +784,27 @@ def test_real_sockets(servers, udp_server, closed_port):
     script_scan([report], ScanOptions(), ScriptOptions(
         [_asks(lambda net: net.ask("halo"))], lambda port, _protocol: None))
     assert _outputs(report) == {port: {"moj": "HALO"}, udp: {"moj": "olah"}}
+
+
+@pytest.mark.parametrize("options, table, service", [
+    ((), ["PORT STATE SERVICE", "{}/tcp open modbus"], 'name="modbus" method="probed" conf="10"'),
+    (("-sV", "--version-intensity", "0"), ["PORT STATE SERVICE VERSION", "{}/tcp open modbus"], 'name="modbus"'),
+])
+def test_service_told_by_a_script_is_in_every_format(servers, tmp_path, options, table, service):
+    """Kolumna VERSION należy do -sV, ale w plikach jest wszystko, jak w nmapie."""
+    port = servers.tcp(Line({1: METER}))
+    done = subprocess.run(
+        [sys.executable, "-m", "pynmap", "-sT", "-Pn", "-n", "-p", str(port), *options, "--script",
+         "+modbus-discover", "-oX", "x", "-oG", "g", "-oJ", "j", "127.0.0.1"], capture_output=True, text=True,
+        timeout=60, cwd=tmp_path, env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(ROOT)},
+        encoding="utf-8")
+    shown = [" ".join(line.split()) for line in done.stdout.splitlines()]
+    at = shown.index(table[0])
+    assert shown[at + 1].startswith(table[1].format(port)), done.stdout
+    assert service in (tmp_path / "x").read_text(encoding="utf-8")
+    assert f"{port}/open/tcp//modbus//" in (tmp_path / "g").read_text(encoding="utf-8")
+    (host,) = json.loads((tmp_path / "j").read_text(encoding="utf-8"))["hosts"]
+    assert host["ports"][0]["service"] == "modbus" and host["ports"][0]["version"]["recognised"]
 
 
 def test_blocked_script_does_not_hold_the_program(tmp_path, listener):

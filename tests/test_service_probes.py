@@ -217,9 +217,9 @@ def test_landmarks(pattern, expected):
 def test_hostile_reply_does_not_hang_the_scanner():
     """Bez filtra ten wzorzec sprawdza tu miliardy kombinacji."""
     line = r"match http m|^A.*B.*C.*D.*E.*koniec|s"
-    started = time.perf_counter()
+    started = time.process_time()
     assert _match(line, b"A" + b"BCDE" * 1000) is None
-    assert time.perf_counter() - started < 0.1
+    assert time.process_time() - started < 0.1
 
 
 def _example(tree, rng, groups):

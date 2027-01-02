@@ -7,7 +7,7 @@ czujniki przez MQTT. Prawdziwy Home Assistant i ESPHome w sieci testowej:
 ```
 $ sudo python3 -m pynmap -sS -sU -n -p T:6053,8123,U:5353 -sC 10.98.0.2
 PORT     STATE SERVICE
-6053/tcp open  x11
+6053/tcp open  esphome
 | esphome-info: 
 |   Name: kuchnia
 |   Friendly name: Czujnik w kuchni
@@ -18,7 +18,7 @@ PORT     STATE SERVICE
 |   MAC address: 98:35:69:AB:F6:79
 |   Encryption: no
 |_  WARNING: Anyone on the network can control this device without a password
-8123/tcp open  polipo
+8123/tcp open  http
 | home-assistant-info: 
 |   Login methods: 
 |_    Home Assistant Local
@@ -43,7 +43,7 @@ Działa na każdym systemie i bez uprawnień większych, niż wymaga sam skan.
 ## Jak wybrać skrypty
 
 ```bash
-# urządzenia w domu: strony WWW, Home Assistant, ESPHome, MQTT, dyski sieciowe
+# urządzenia w domu: strony WWW, Home Assistant, Zigbee2MQTT, ESPHome, MQTT, dyski sieciowe
 python3 -m pynmap -sT -sC --open -T4 -p 22,80,443,445,1883,6053,8080,8123 192.168.1.0/24
 ```
 
@@ -89,8 +89,11 @@ Pogrubione należą do domyślnych (`-sC`).
 | Skrypt | Co mówi |
 |---|---|
 | **`home-assistant-info`** | sposoby logowania, brak konta właściciela, logowanie bez hasła |
+| **`zigbee2mqtt-info`** | wersja, koordynator, liczba urządzeń i czy panel ma hasło; bez niego każdy uruchomi na serwerze własny kod |
 | **`esphome-info`** | nazwa, płytka i wersja ESPHome; czy rozmowa jest szyfrowana |
+| **`tasmota-info`** | nazwa, wersja, broker MQTT i czy ustawiono hasło |
 | **`shelly-info`** | model, wersja i czy ustawiono hasło |
+| **`wled-info`** | nazwa, wersja i liczba diod sterownika taśm LED, który hasła nie zna |
 | **`dns-service-discovery`** | co urządzenie ogłasza przez mDNS; stąd wersja Home Assistanta |
 | **`upnp-info`** | nazwa, producent i model routera, telewizora, głośnika |
 | `mqtt-subscribe` | tematy brokera MQTT i ostatnie wartości |
@@ -102,22 +105,34 @@ Pogrubione należą do domyślnych (`-sC`).
 | **`http-generator`** | WordPress, Joomla, Hugo… |
 | `http-headers` | wszystkie nagłówki odpowiedzi |
 | **`ssl-cert`** | certyfikat: dla kogo i do kiedy; także SMTP, IMAP, POP3, FTP, PostgreSQL i RDP |
+| `ssl-enum-ciphers` | wersje TLS i szyfry z ocenami od A do F; tam, gdzie `ssl-cert` |
 | **`tls-alpn`** | protokoły wewnątrz TLS: `h2`, `http/1.1`, `mqtt` |
 | **`ssh-hostkey`** | odciski kluczy SSH |
 | **`ftp-anon`** | czy FTP wpuszcza każdego i co wtedy widać |
 | **`smtp-commands`** | rozszerzenia serwera poczty |
 | **`vnc-info`** | czy pulpit VNC wymaga hasła |
 | `redis-info` | wersja i klienci Redisa, jeśli wpuszcza bez hasła |
+| `modbus-discover` | sterowniki, falowniki i liczniki energii na porcie 502: numer, model, wersja |
 | **`smb2-security-mode`** | czy Windows albo Samba wymaga podpisywania |
 | **`smb2-time`** | zegar serwera plików |
+| **`rdp-ntlm-info`** | nazwa, domena, wersja i zegar Windowsa z pulpitu zdalnego |
 | **`nbstat`** | nazwa komputera, grupa robocza i MAC z NetBIOS-u |
 | **`snmp-sysdescr`** | opis i czas pracy, jeśli SNMP zna słowo `public` |
+| **`snmp-interfaces`** | karty sieciowe z adresami, prędkością i ruchem, też przez SNMP |
+| **`snmp-info`** | producent i czas od restartu z SNMP v3, bez hasła |
 | **`dns-recursion`** | czy DNS odpowiada na dowolne pytania |
 | `banner` | pierwsze słowa usługi, która przedstawia się sama |
 
-Trzy pierwsze nie mają odpowiednika w nmapie. `home-assistant-info`
-i `esphome-info` są sprawdzone na prawdziwych programach. `shelly-info` powstał
-według dokumentacji i integracji z Home Assistanta, bez urządzenia pod ręką.
+Skrypt, który rozpozna usługę, poprawia też kolumnę SERVICE, a razem z `-sV` także
+VERSION. Stąd na początku tej strony `esphome` i `http`. Same numery portów mówią
+`x11` i `polipo`.
+
+Sześć pierwszych nie ma odpowiednika w nmapie. `home-assistant-info`,
+`esphome-info` i `zigbee2mqtt-info` są sprawdzone na prawdziwych programach,
+ten ostatni w czterech wydaniach od 1.18 do 2.15, z udawanym radiem.
+`shelly-info`, `tasmota-info` i `wled-info` powstały według opisów protokołu
+i bibliotek, które z tymi urządzeniami rozmawiają, bez urządzenia pod ręką.
+Gdyby coś się nie zgadzało, całą rozmowę pokaże `--script-trace`.
 
 ---
 
@@ -227,10 +242,13 @@ Jedno pytanie i jedna odpowiedź, na przykład przez UDP, mieszczą się w wiers
 | `net.http_request(metoda, ścieżka, nagłówki, treść)` | dowolne zapytanie HTTP |
 | `net.connect()` | połączenie: `send`, `receive`, `read_line`, `read_until`, `read_exactly` |
 | `net.ask(pytanie)` | wyślij i odbierz jedną odpowiedź |
+| `net.identify_app("Stacja", "2.1")` | jaki program stoi za stroną WWW: do kolumn SERVICE i VERSION, do `-oX`, `-oG` i `-oJ` |
+| `net.identify("mqtt", version="5.0")` | to samo, gdy usługa nie jest stroną WWW |
 | `net.arg("nazwa", domyślnie)` | wartość z `--script-args`; `net.seconds(...)`, gdy to czas, np. `30s` |
+| `pick(dane, "wifi", "ssid")` | wartość z zagnieżdżonego JSON-a albo `None`, gdy czegoś brakuje; z `pynmap.scripting`, jak reguły |
 
-- Wynikiem może być tekst, słownik, lista albo para `(dane, tekst)`. `None` znaczy
-  „nic ciekawego" i nic nie wypisuje.
+- Wynikiem może być tekst, słownik, lista albo para `(dane, tekst)`, gdy w tabeli ma być
+  co innego niż w `-oX`. `None` znaczy „nic ciekawego" i nic nie wypisuje.
 - Ciszy, odmowy i zerwanego połączenia nie trzeba obsługiwać: skrypt po prostu
   się kończy.
 - TLS włącza się sam na znanych portach i tam, gdzie wykryło go `-sV`.
@@ -255,6 +273,8 @@ wybrać, nawet z `--script-help`, żeby jego kod się wykonał.
   naprawdę się loguje.
 - **Nic nie zmieniamy.** Wbudowane skrypty czytają, a przez HTTP wysyłają tylko
   GET, HEAD i OPTIONS. nmap w `http-methods` próbuje też POST.
+- **`ssl-enum-ciphers` to 20–40 połączeń**, jedno po drugim. Serwer sam nie powie, jakie
+  zna szyfry, więc trzeba je po kolei skreślać z listy, aż odmówi.
 - **OpenSSH się broni.** Od wersji 9.8 po kilkunastu połączeniach bez logowania
   blokuje adres na kilkanaście sekund. Po kilku skanach pod rząd `ssh-hostkey` może
   więc nic nie pokazać. Odczekaj minutę.
@@ -267,9 +287,9 @@ wybrać, nawet z `--script-help`, żeby jego kod się wykonał.
 
 ## Różnice względem nmapa
 
-23 skrypty mają w nmapie odpowiednik o tej samej nazwie i dają ten sam wynik, co do
+28 skryptów ma w nmapie odpowiednik o tej samej nazwie i daje ten sam wynik, co do
 znaku. Pilnuje tego `ci/nmap_diff.py`: porównuje tekst i dane z `-oX` z nmapem 7.98
-na serwerze, który mówi 15 protokołami. Starszy nmap układa inaczej wyniki czterech
+na serwerze, który mówi 17 protokołami. Starszy nmap układa inaczej wyniki czterech
 z nich (`ssl-cert`, `smb2-security-mode`, `dns-service-discovery`, `upnp-info`).
 
 Świadome różnice:
@@ -281,6 +301,18 @@ z nich (`ssl-cert`, `smb2-security-mode`, `dns-service-discovery`, `upnp-info`).
   `ssh-hostkey.format=sha256` daje zapis znany ze współczesnego klienta SSH.
 - `ssl-cert` umie zapytać pulpit zdalny (RDP), a z rozszerzeń certyfikatu pokazuje
   tylko nazwy, dla których go wydano.
+- `ssl-enum-ciphers` mówi, gdy serwer w połowie pytań zamilkł i lista może być niepełna.
+  Pokazuje też serwery z szyframi SRP albo GOST, przy których nmap 7.98 nie wypisuje nic.
+  Słaby klucz eksportowy to u nas `rsa 512`, a w nmapie `rsa 64`, bo liczy go w bajtach.
+- `snmp-interfaces` wypisuje wszystkie adresy karty, a nmap tylko ostatni. Zna też prędkości
+  powyżej 4,29 Gb/s: port 10 Gb/s ma w nmapie `Speed: 4 Gbps`, bo więcej nie mieści się
+  w polu, o które pyta. Na switchu z 1317 portami kończy w sekundę zamiast po minucie.
+  Inne słowo niż `public` podaje się jak w nmapie: `creds.snmp=:słowo`.
+- `redis-info` rozpoznaje Valkeya, następcę Redisa. nmap bierze go za Redisa 7.2.4, bo taką
+  wersję Valkey podaje dla zgodności.
+- `modbus-discover` znajduje urządzenie za bramą, także gdy nie ma numeru 1. nmap kończy
+  na odpowiedzi „pod tym numerem nikogo nie ma”. Gdy urządzenie milczy, wszystkie numery
+  sprawdza w półtorej minuty zamiast w dwanaście minut. Zna też numery 0, 247 i 255.
 - `http-title` zamienia `&oacute;` na „ó", a polskie litery zostają literami. nmap
   pisze zamiast nich `\xC4\x85`.
 - `http-cookie-flags` zna też `connect.sid`, ciasteczko aplikacji w Node.js.

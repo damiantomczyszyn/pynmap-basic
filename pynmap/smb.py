@@ -9,15 +9,15 @@ from __future__ import annotations
 
 import os
 import struct
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from typing import NamedTuple
 
 from .links import NoAnswer
+from .ntlm import windows_time
 from .scripting import Host, Net
 
 PORTS = (445, 139)
 _DIALECTS = (0x0202, 0x0210, 0x0300, 0x0302, 0x0311)
-_EPOCH = datetime(1601, 1, 1, tzinfo=timezone.utc)          # od tego roku liczy Windows
 
 
 class Negotiated(NamedTuple):
@@ -55,18 +55,11 @@ async def negotiate(net: Net, port: int) -> Negotiated:
         raise NoAnswer("to nie SMB 2")
     _size, mode, dialect = struct.unpack_from("<HHH", answer, 64)
     system_time, boot_time = struct.unpack_from("<QQ", answer, 64 + 40)
-    return Negotiated(".".join(f"{dialect:03x}"), mode, _time(system_time), _time(boot_time))
+    return Negotiated(".".join(f"{dialect:03x}"), mode, windows_time(system_time),
+                      windows_time(boot_time))
 
 
 def _netbios_name(name: bytes, kind: int) -> bytes:
     """Każdy znak jako dwie litery od A do P, po cztery bity."""
     padded = name.ljust(15) + bytes([kind])
     return bytes(half + 0x41 for byte in padded for half in (byte >> 4, byte & 15))
-
-
-def _time(ticks: int) -> datetime | None:
-    """Czas Windowsa: ile razy minęło 100 ns. Zero = nie podano."""
-    try:
-        return _EPOCH + timedelta(microseconds=ticks // 10) if ticks else None
-    except OverflowError:
-        return None

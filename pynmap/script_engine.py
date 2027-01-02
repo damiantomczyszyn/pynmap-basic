@@ -44,6 +44,7 @@ from .links import (
 from .ports import PortResult, ScriptResult
 from .progress import CHECK_EVERY_S
 from .scripting import Host, Net, Port, tls
+from .services import ServiceInfo
 from .targets import Target
 from .webclient import USER_AGENT, Website
 
@@ -357,7 +358,7 @@ class ScriptRunner:
         async with turn:
             left, limit = self._clock.left(report), self.options.timeout_s or None
             host_ends_first = left is not None and (limit is None or left < limit)
-            net = self._net(script, report.target, host, port)
+            net = self._net(script, report.target, host, port, result)
             work = asyncio.ensure_future(_call(script.action, host, port, net))
             work.add_done_callback(lambda done: done.cancelled() or done.exception())
             try:
@@ -387,7 +388,8 @@ class ScriptRunner:
 
     # -- sieć dla skryptu ---------------------------------------------------
 
-    def _net(self, script: Script, target: Target, host: Host, port: Port | None) -> Net:
+    def _net(self, script: Script, target: Target, host: Host, port: Port | None,
+             result: PortResult | None) -> Net:
         def trace(direction: str, data: bytes) -> None:
             self._trace(script, host, port, f"{direction} {_shown(data)}")
 
@@ -428,7 +430,10 @@ class ScriptRunner:
                 )
             return self._websites[key]
 
-        return Net(script.id, host, port, connect, website, self.options.arguments,
+        def describe(change: Callable[[ServiceInfo], ServiceInfo]) -> None:
+            result.service = change(result.service or ServiceInfo())
+
+        return Net(script.id, host, port, connect, website, describe, self.options.arguments,
                    self.options.verbose + script.by_name)
 
     def _trace(self, script: Script, host: Host, port: Port | None, text: str) -> None:
